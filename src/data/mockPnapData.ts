@@ -1,4 +1,5 @@
 import { 
+  ProvinceId,
   ProvinceProfile, 
   ProvinceStatistics, 
   EstablishmentProfile, 
@@ -482,6 +483,412 @@ export const PROVINCE_STATISTICS: Record<string, ProvinceStatistics> = {
   }
 };
 
+// Helper para estruturar pavilhões/blocos/celas iniciais do catálogo institucional (substituível via Provisionamento Admin)
+function buildCatalogPavilions(
+  estPrefix: string,
+  genderPolicy: 'MASCULINO' | 'FEMININO' | 'MISTO',
+  isHospital = false
+) {
+  if (isHospital) {
+    return [
+      {
+        pavilionId: `${estPrefix}-pav-hosp`,
+        name: 'Ala Hospitalar & Isolamento Clínico',
+        pavilhaoTipo: 'ENFERMARIA' as const,
+        securityType: 'HOSPITALAR' as const,
+        genderScope: 'MISTO' as const,
+        allowedLegalStatus: 'MISTO' as const,
+        blocks: [
+          {
+            blockId: `${estPrefix}-blk-h1`,
+            name: 'Bloco A (Internamento Sanitário)',
+            blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+            cells: [
+              { cellId: `${estPrefix}-cel-h01`, code: 'ENF-01', capacity: 6, currentOccupants: 2, securityLevel: 'MEDIA' as const, inmateIds: [] },
+              { cellId: `${estPrefix}-cel-h02`, code: 'ISO-01', capacity: 2, currentOccupants: 0, securityLevel: 'DISCIPLINAR' as const, inmateIds: [] }
+            ]
+          }
+        ]
+      }
+    ];
+  }
+
+  if (genderPolicy === 'FEMININO') {
+    return [
+      {
+        pavilionId: `${estPrefix}-pav-fem-rec`,
+        name: 'Pavilhão Recepção & Observação Feminina (30d)',
+        pavilhaoTipo: 'RECEPCAO_OBSERVACAO' as const,
+        securityType: 'FECHADO' as const,
+        genderScope: 'F' as const,
+        sexoPermitido: 'F' as const,
+        allowedLegalStatus: 'PREVENTIVO' as const,
+        estatutoPermitido: 'PREVENTIVO' as const,
+        faixaEtaria: 'ADULTO_21_MAIS' as const,
+        blocks: [
+          {
+            blockId: `${estPrefix}-blk-frec`,
+            name: 'Bloco Triagem (30 dias)',
+            blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+            cells: [
+              { cellId: `${estPrefix}-cel-fr01`, code: 'FR-01', capacity: 4, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'F' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+            ]
+          }
+        ]
+      },
+      {
+        pavilionId: `${estPrefix}-pav-fem-prev`,
+        name: 'Pavilhão Feminino Preventivo (Ordinário)',
+        pavilhaoTipo: 'ORDINARIO' as const,
+        securityType: 'ORDINARIO' as const,
+        genderScope: 'F' as const,
+        sexoPermitido: 'F' as const,
+        allowedLegalStatus: 'PREVENTIVO' as const,
+        estatutoPermitido: 'PREVENTIVO' as const,
+        faixaEtaria: 'ADULTO_21_MAIS' as const,
+        blocks: [
+          {
+            blockId: `${estPrefix}-blk-fa`,
+            name: 'Bloco A (Crimes contra Pessoas)',
+            blocoFamiliaDelitiva: 'PESSOAS' as const,
+            cells: [
+              { cellId: `${estPrefix}-cel-f101`, code: 'F-101', capacity: 4, currentOccupants: 1, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'F' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const },
+              { cellId: `${estPrefix}-cel-f102`, code: 'F-102', capacity: 4, currentOccupants: 0, securityLevel: 'MINIMA' as const, inmateIds: [], sexoPermitido: 'F' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+            ]
+          },
+          {
+            blockId: `${estPrefix}-blk-fb-prev`,
+            name: 'Bloco B (Propriedade)',
+            blocoFamiliaDelitiva: 'PROPRIEDADE' as const,
+            cells: [
+              { cellId: `${estPrefix}-cel-f103`, code: 'F-103', capacity: 4, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'F' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+            ]
+          }
+        ]
+      },
+      {
+        pavilionId: `${estPrefix}-pav-fem-cond`,
+        name: 'Pavilhão Feminino Condenadas (Semiaberto)',
+        pavilhaoTipo: 'SEMIABERTO' as const,
+        securityType: 'SEMIABERTO' as const,
+        genderScope: 'F' as const,
+        sexoPermitido: 'F' as const,
+        allowedLegalStatus: 'CONDENADO' as const,
+        estatutoPermitido: 'CONDENADO' as const,
+        faixaEtaria: 'ADULTO_21_MAIS' as const,
+        blocks: [
+          {
+            blockId: `${estPrefix}-blk-fb`,
+            name: 'Bloco B (Misto / Reinserção)',
+            blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+            cells: [
+              { cellId: `${estPrefix}-cel-f201`, code: 'F-201', capacity: 6, currentOccupants: 2, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'F' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+            ]
+          }
+        ]
+      },
+      {
+        pavilionId: `${estPrefix}-pav-fem-mat`,
+        name: 'Ala Materno-Infantil Feminina (Art. 15.º)',
+        pavilhaoTipo: 'MATERNO_INFANTIL' as const,
+        securityType: 'SEMIABERTO' as const,
+        genderScope: 'F' as const,
+        sexoPermitido: 'F' as const,
+        allowedLegalStatus: 'MISTO' as const,
+        blocks: [
+          {
+            blockId: `${estPrefix}-blk-fmat`,
+            name: 'Bloco Materno-Infantil',
+            blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+            cells: [
+              { cellId: `${estPrefix}-cel-fm01`, code: 'MI-01', capacity: 4, currentOccupants: 0, securityLevel: 'MINIMA' as const, inmateIds: [], sexoPermitido: 'F' as const }
+            ]
+          }
+        ]
+      },
+      {
+        pavilionId: `${estPrefix}-pav-fem-enf`,
+        name: 'Enfermaria & Isolamento Sanitário',
+        pavilhaoTipo: 'ENFERMARIA' as const,
+        securityType: 'HOSPITALAR' as const,
+        genderScope: 'F' as const,
+        sexoPermitido: 'F' as const,
+        allowedLegalStatus: 'MISTO' as const,
+        blocks: [
+          {
+            blockId: `${estPrefix}-blk-fenf`,
+            name: 'Bloco Sanitário',
+            blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+            cells: [
+              { cellId: `${estPrefix}-cel-fe01`, code: 'SAN-F1', capacity: 2, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'F' as const }
+            ]
+          }
+        ]
+      }
+    ];
+  }
+
+  return [
+    {
+      pavilionId: `${estPrefix}-pav-rec`,
+      name: 'Pavilhão Recepção & Observação (30 dias)',
+      pavilhaoTipo: 'RECEPCAO_OBSERVACAO' as const,
+      securityType: 'FECHADO' as const,
+      genderScope: 'M' as const,
+      sexoPermitido: 'M' as const,
+      allowedLegalStatus: 'PREVENTIVO' as const,
+      estatutoPermitido: 'PREVENTIVO' as const,
+      faixaEtaria: 'ADULTO_21_MAIS' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-rec1`,
+          name: 'Bloco Triagem Adultos (Preventivos)',
+          blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-r01`, code: 'REC-01', capacity: 6, currentOccupants: 1, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-a`,
+      name: 'Pavilhão A · Ordinário (Preventivos)',
+      pavilhaoTipo: 'ORDINARIO' as const,
+      securityType: 'ORDINARIO' as const,
+      genderScope: 'M' as const,
+      sexoPermitido: 'M' as const,
+      allowedLegalStatus: 'PREVENTIVO' as const,
+      estatutoPermitido: 'PREVENTIVO' as const,
+      faixaEtaria: 'ADULTO_21_MAIS' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-a1`,
+          name: 'Bloco A (Crimes contra Pessoas)',
+          blocoFamiliaDelitiva: 'PESSOAS' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-101`, code: 'C-101', capacity: 4, currentOccupants: 2, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const },
+            { cellId: `${estPrefix}-cel-102`, code: 'C-102', capacity: 4, currentOccupants: 4, securityLevel: 'MAXIMA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        },
+        {
+          blockId: `${estPrefix}-blk-a2`,
+          name: 'Bloco B (Propriedade / Património)',
+          blocoFamiliaDelitiva: 'PROPRIEDADE' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-103`, code: 'C-103', capacity: 6, currentOccupants: 1, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        },
+        {
+          blockId: `${estPrefix}-blk-a3`,
+          name: 'Bloco C (Ordem e Tranquilidade)',
+          blocoFamiliaDelitiva: 'ORDEM_TRANQUILIDADE' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-104`, code: 'C-104', capacity: 6, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-b`,
+      name: 'Pavilhão B · Ordinário / Segurança (Condenados)',
+      pavilhaoTipo: 'ORDINARIO' as const,
+      securityType: 'ORDINARIO' as const,
+      genderScope: 'M' as const,
+      sexoPermitido: 'M' as const,
+      allowedLegalStatus: 'CONDENADO' as const,
+      estatutoPermitido: 'CONDENADO' as const,
+      faixaEtaria: 'ADULTO_21_MAIS' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-b1`,
+          name: 'Bloco A (Crimes contra Pessoas)',
+          blocoFamiliaDelitiva: 'PESSOAS' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-201`, code: 'C-201', capacity: 6, currentOccupants: 3, securityLevel: 'MAXIMA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const },
+            { cellId: `${estPrefix}-cel-202`, code: 'C-202', capacity: 4, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        },
+        {
+          blockId: `${estPrefix}-blk-b2`,
+          name: 'Bloco B (Propriedade)',
+          blocoFamiliaDelitiva: 'PROPRIEDADE' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-203`, code: 'C-203', capacity: 6, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        },
+        {
+          blockId: `${estPrefix}-blk-b3`,
+          name: 'Bloco C (Ordem e Tranquilidade)',
+          blocoFamiliaDelitiva: 'ORDEM_TRANQUILIDADE' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-204`, code: 'C-204', capacity: 6, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-seg`,
+      name: 'Pavilhão de Segurança (Regime Fechado)',
+      pavilhaoTipo: 'SEGURANCA' as const,
+      securityType: 'FECHADO' as const,
+      genderScope: 'M' as const,
+      sexoPermitido: 'M' as const,
+      allowedLegalStatus: 'CONDENADO' as const,
+      estatutoPermitido: 'CONDENADO' as const,
+      faixaEtaria: 'ADULTO_21_MAIS' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-seg1`,
+          name: 'Bloco Segurança Máxima',
+          blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-seg01`, code: 'SEG-01', capacity: 4, currentOccupants: 0, securityLevel: 'MAXIMA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-semi`,
+      name: 'Pavilhão Semiaberto (Condenados)',
+      pavilhaoTipo: 'SEMIABERTO' as const,
+      securityType: 'SEMIABERTO' as const,
+      genderScope: 'M' as const,
+      sexoPermitido: 'M' as const,
+      allowedLegalStatus: 'CONDENADO' as const,
+      estatutoPermitido: 'CONDENADO' as const,
+      faixaEtaria: 'ADULTO_21_MAIS' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-semi1`,
+          name: 'Bloco Oficinas & Produção',
+          blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-sa01`, code: 'SA-01', capacity: 6, currentOccupants: 0, securityLevel: 'MINIMA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-aberto`,
+      name: 'Pavilhão Aberto (Reinserção)',
+      pavilhaoTipo: 'ABERTO' as const,
+      securityType: 'ABERTO' as const,
+      genderScope: 'M' as const,
+      sexoPermitido: 'M' as const,
+      allowedLegalStatus: 'CONDENADO' as const,
+      estatutoPermitido: 'CONDENADO' as const,
+      faixaEtaria: 'ADULTO_21_MAIS' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-ab1`,
+          name: 'Bloco Regime Aberto',
+          blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-ab01`, code: 'AB-01', capacity: 8, currentOccupants: 0, securityLevel: 'MINIMA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-juv`,
+      name: 'Pavilhão Jovens Adultos (16–21 anos)',
+      pavilhaoTipo: 'ORDINARIO' as const,
+      securityType: 'ORDINARIO' as const,
+      genderScope: 'M' as const,
+      sexoPermitido: 'M' as const,
+      allowedLegalStatus: 'MISTO' as const,
+      ageScope: 'JOVEM_16_21' as const,
+      faixaEtaria: 'JOVEM_ADULTO_16_21' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-juv1`,
+          name: 'Bloco Jovem Adulto (Misto Proteção)',
+          blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-jv01`, code: 'JV-P01', capacity: 4, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'JOVEM_ADULTO_16_21' as const },
+            { cellId: `${estPrefix}-cel-jv02`, code: 'JV-C01', capacity: 4, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'M' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'JOVEM_ADULTO_16_21' as const }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-fem`,
+      name: 'Ala Feminina (Ordinária & Materno-Infantil)',
+      pavilhaoTipo: 'ORDINARIO' as const,
+      securityType: 'ORDINARIO' as const,
+      genderScope: 'F' as const,
+      sexoPermitido: 'F' as const,
+      allowedLegalStatus: 'MISTO' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-f1`,
+          name: 'Bloco A (Proteção Feminina)',
+          blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-f01`, code: 'F-01', capacity: 4, currentOccupants: 1, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'F' as const, estatutoPermitido: 'PREVENTIVO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const },
+            { cellId: `${estPrefix}-cel-f02`, code: 'F-02', capacity: 4, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [], sexoPermitido: 'F' as const, estatutoPermitido: 'CONDENADO' as const, faixaEtaria: 'ADULTO_21_MAIS' as const }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-mat`,
+      name: 'Ala Materno-Infantil (Art. 15.º Lei 8/08)',
+      pavilhaoTipo: 'MATERNO_INFANTIL' as const,
+      securityType: 'SEMIABERTO' as const,
+      genderScope: 'F' as const,
+      sexoPermitido: 'F' as const,
+      allowedLegalStatus: 'MISTO' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-mat1`,
+          name: 'Bloco Materno-Infantil',
+          blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-mi01`, code: 'MI-01', capacity: 4, currentOccupants: 0, securityLevel: 'MINIMA' as const, inmateIds: [], sexoPermitido: 'F' as const }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-enf`,
+      name: 'Ala Enfermaria & Isolamento Sanitário',
+      pavilhaoTipo: 'ENFERMARIA' as const,
+      securityType: 'HOSPITALAR' as const,
+      genderScope: 'MISTO' as const,
+      allowedLegalStatus: 'MISTO' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-enf1`,
+          name: 'Bloco Clínico / Contágio',
+          blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-san01`, code: 'SAN-01', capacity: 2, currentOccupants: 0, securityLevel: 'MEDIA' as const, inmateIds: [] }
+          ]
+        }
+      ]
+    },
+    {
+      pavilionId: `${estPrefix}-pav-iso`,
+      name: 'Ala Isolamento Disciplinar',
+      pavilhaoTipo: 'ISOLAMENTO_DISCIPLINAR' as const,
+      securityType: 'FECHADO' as const,
+      genderScope: 'MISTO' as const,
+      allowedLegalStatus: 'MISTO' as const,
+      blocks: [
+        {
+          blockId: `${estPrefix}-blk-s1`,
+          name: 'Bloco Disciplinar (Cautelar / Reflexão)',
+          blocoFamiliaDelitiva: 'MISTO_PROTECAO' as const,
+          cells: [
+            { cellId: `${estPrefix}-cel-s01`, code: 'S-01', capacity: 2, currentOccupants: 0, securityLevel: 'DISCIPLINAR' as const, inmateIds: [] }
+          ]
+        }
+      ]
+    }
+  ];
+}
+
 // Estabelecimentos Prisionais de Luanda & Outras Províncias
 export const ESTABLISHMENTS_DATA: Record<string, EstablishmentProfile[]> = {
   luanda: [
@@ -492,10 +899,12 @@ export const ESTABLISHMENTS_DATA: Record<string, EstablishmentProfile[]> = {
       code: 'EPV-01',
       type: 'COMARCA',
       securityLevel: 'MAXIMA',
+      genderPolicy: 'MISTO',
       directorName: 'Superintendente Mor Ernesto Caxita',
       address: 'Município de Viana, Estrada Direita de Viana, Luanda',
       totalCapacity: 2800,
-      activeInmatesCount: 2710
+      activeInmatesCount: 2710,
+      pavilions: buildCatalogPavilions('epv01', 'MISTO')
     },
     {
       establishmentId: 'cadeia-central-luanda',
@@ -504,10 +913,12 @@ export const ESTABLISHMENTS_DATA: Record<string, EstablishmentProfile[]> = {
       code: 'CCL-02',
       type: 'PENITENCIARIA',
       securityLevel: 'MAXIMA',
+      genderPolicy: 'MASCULINO',
       directorName: 'Subcomissário Prisional Pedro Kassoma',
       address: 'Distrito Urbano do Rangel / São Paulo, Luanda',
       totalCapacity: 1600,
-      activeInmatesCount: 1540
+      activeInmatesCount: 1540,
+      pavilions: buildCatalogPavilions('ccl02', 'MASCULINO').filter((p) => p.genderScope !== 'F')
     },
     {
       establishmentId: 'hospital-sao-paulo',
@@ -516,10 +927,12 @@ export const ESTABLISHMENTS_DATA: Record<string, EstablishmentProfile[]> = {
       code: 'HPSP-03',
       type: 'HOSPITAL_PRISIONAL',
       securityLevel: 'MEDIA',
+      genderPolicy: 'MISTO',
       directorName: 'Dra. Maria Antonieta Quitembo',
       address: 'Rua de São Paulo, Bairro Operário, Luanda',
       totalCapacity: 400,
-      activeInmatesCount: 380
+      activeInmatesCount: 380,
+      pavilions: buildCatalogPavilions('hpsp03', 'MISTO', true)
     },
     {
       establishmentId: 'comarca-feminina-luanda',
@@ -528,10 +941,12 @@ export const ESTABLISHMENTS_DATA: Record<string, EstablishmentProfile[]> = {
       code: 'EPFL-04',
       type: 'COMARCA',
       securityLevel: 'MEDIA',
+      genderPolicy: 'FEMININO',
       directorName: 'Superintendente Teresa Dinis',
       address: 'Cacuaco, Zona Industrial, Luanda',
       totalCapacity: 1400,
-      activeInmatesCount: 1210
+      activeInmatesCount: 1210,
+      pavilions: buildCatalogPavilions('epfl04', 'FEMININO')
     }
   ],
   huambo: [
@@ -542,10 +957,12 @@ export const ESTABLISHMENTS_DATA: Record<string, EstablishmentProfile[]> = {
       code: 'EPH-01',
       type: 'PENITENCIARIA',
       securityLevel: 'MAXIMA',
+      genderPolicy: 'MISTO',
       directorName: 'Superintendente Silvestre Nangolo',
       address: 'Bairro Kaluquembe, Cidade Alta, Huambo',
       totalCapacity: 1500,
-      activeInmatesCount: 1390
+      activeInmatesCount: 1390,
+      pavilions: buildCatalogPavilions('eph01', 'MISTO')
     },
     {
       establishmentId: 'comarca-baila',
@@ -554,10 +971,12 @@ export const ESTABLISHMENTS_DATA: Record<string, EstablishmentProfile[]> = {
       code: 'CPB-02',
       type: 'COMARCA',
       securityLevel: 'MEDIA',
+      genderPolicy: 'MISTO',
       directorName: 'Intendente Prisional Lucas Sapi',
       address: 'Vila do Bailundo, Huambo',
       totalCapacity: 900,
-      activeInmatesCount: 760
+      activeInmatesCount: 760,
+      pavilions: buildCatalogPavilions('cpb02', 'MISTO')
     }
   ],
   benguela: [
@@ -568,13 +987,83 @@ export const ESTABLISHMENTS_DATA: Record<string, EstablishmentProfile[]> = {
       code: 'EPC-01',
       type: 'PENITENCIARIA',
       securityLevel: 'MAXIMA',
+      genderPolicy: 'MISTO',
       directorName: 'Superintendente Fernando Candido',
       address: 'Vale do Cavaco, Benguela',
       totalCapacity: 1800,
-      activeInmatesCount: 1720
+      activeInmatesCount: 1720,
+      pavilions: buildCatalogPavilions('epc01', 'MISTO')
+    },
+    {
+      establishmentId: 'comarca-lobito',
+      provinceId: 'benguela',
+      name: 'Comarca do Lobito',
+      code: 'CPL-02',
+      type: 'COMARCA',
+      securityLevel: 'MEDIA',
+      genderPolicy: 'MISTO',
+      directorName: 'Intendente Prisional Mateus Katumbela',
+      address: 'Bairro da Luz, Lobito, Benguela',
+      totalCapacity: 950,
+      activeInmatesCount: 890,
+      pavilions: buildCatalogPavilions('cpl02', 'MISTO')
+    },
+    {
+      establishmentId: 'centro-cubal',
+      provinceId: 'benguela',
+      name: 'Unidade Prisional do Cubal',
+      code: 'UPC-03',
+      type: 'COMARCA',
+      securityLevel: 'COMUM',
+      genderPolicy: 'MISTO',
+      directorName: 'Inspector Prisional Adelino Sessa',
+      address: 'Estrada Nacional, Cubal, Benguela',
+      totalCapacity: 550,
+      activeInmatesCount: 510,
+      pavilions: buildCatalogPavilions('upc03', 'MISTO')
     }
   ]
 };
+
+// Completa estabelecimentos para todas as 21 províncias RDPA 2024 mantendo consistência com PROVINCE_STATISTICS
+Object.keys(PROVINCES_DATA).forEach((provKey) => {
+  if (ESTABLISHMENTS_DATA[provKey]?.length) return;
+  const prov = PROVINCES_DATA[provKey];
+  const stats = PROVINCE_STATISTICS[provKey];
+  const count = Math.max(1, stats?.establishmentsCount || 1);
+  const totalCap = stats?.totalCapacity || 600;
+  const totalActive = stats?.activeInmates || 420;
+  const list: EstablishmentProfile[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const isLast = i === count - 1;
+    const prevCap = list.reduce((acc, item) => acc + item.totalCapacity, 0);
+    const prevAct = list.reduce((acc, item) => acc + item.activeInmatesCount, 0);
+    const cap = isLast ? Math.max(100, totalCap - prevCap) : Math.round(totalCap / count);
+    const act = isLast ? Math.max(0, totalActive - prevAct) : Math.round(totalActive / count);
+    const isPrimary = i === 0;
+    const estId = `ep-${provKey}-${i + 1}`;
+    list.push({
+      establishmentId: estId,
+      provinceId: provKey as ProvinceId,
+      name: isPrimary
+        ? `Estabelecimento Prisional de ${prov.capital}`
+        : i === 1
+        ? `Comarca Provincial de ${prov.name}`
+        : `Unidade Prisional Auxiliar de ${prov.name}`,
+      code: `${prov.shortCode}-0${i + 1}`,
+      type: isPrimary ? 'PENITENCIARIA' : 'COMARCA',
+      securityLevel: isPrimary ? 'MAXIMA' : i === 1 ? 'MEDIA' : 'COMUM',
+      genderPolicy: 'MISTO',
+      directorName: isPrimary ? `Superintendente Dir. ${prov.capital}` : `Intendente Dir. ${prov.shortCode}`,
+      address: `${prov.capital}, Província de ${prov.name}`,
+      totalCapacity: cap,
+      activeInmatesCount: Math.min(cap, act),
+      pavilions: buildCatalogPavilions(`${prov.shortCode.toLowerCase()}${i + 1}`, 'MISTO')
+    });
+  }
+  ESTABLISHMENTS_DATA[provKey] = list;
+});
 
 // Reclusos Completos (Detalhes clínicos, jurídicos, disciplinares, registados em cada província)
 export const INMATES_LOCAL_DB: Inmate[] = [
@@ -714,7 +1203,8 @@ export const INMATES_LOCAL_DB: Inmate[] = [
       mandateNumber: 'MAND-1190/24',
       custodyReason: 'Prisão Preventiva',
       initialPavilionId: 'pav-b',
-      intakeOfficer: 'Inspetor Prisional Carlos Morais'
+      intakeOfficer: 'Inspetor Prisional Carlos Morais',
+      preventiveDetentionDeadline: new Date(Date.now() + 4 * 24 * 3600 * 1000).toISOString().split('T')[0]
     },
     legal: {
       legalStatus: 'PREVENTIVO',
@@ -1199,6 +1689,78 @@ export const MOCK_USERS: PnapUser[] = [
     }
   },
   {
+    uid: 'user-eph-dir',
+    profile: {
+      uid: 'user-eph-dir',
+      fullName: 'Superintendente Silvestre Nangolo',
+      badgeNumber: 'PNAP-EPH-001',
+      rank: 'Director do Estabelecimento Prisional do Huambo (EPH-01)',
+      phone: '+244 924 600 001',
+      email: 'direcao.eph@pnap.gov.ao',
+      status: 'active'
+    },
+    assignments: {
+      role: 'ESTABLISHMENT_DIRECTOR',
+      assignedProvinceId: 'huambo',
+      assignedEstablishmentId: 'penitenciaria-huambo',
+      permissions: ['manage_intake_release', 'approve_release', 'query_national_index']
+    }
+  },
+  {
+    uid: 'user-eph-penal',
+    profile: {
+      uid: 'user-eph-penal',
+      fullName: 'Oficial Penal Joaquim Chissingui',
+      badgeNumber: 'PNAP-EPH-210',
+      rank: 'Controlo Penal / Secretaria EPH-01 (Huambo)',
+      phone: '+244 924 600 210',
+      email: 'penal.eph@pnap.gov.ao',
+      status: 'active'
+    },
+    assignments: {
+      role: 'PENAL_CONTROL',
+      assignedProvinceId: 'huambo',
+      assignedEstablishmentId: 'penitenciaria-huambo',
+      permissions: ['manage_intake_release', 'manage_legal_processes', 'query_national_index']
+    }
+  },
+  {
+    uid: 'user-eph-gate',
+    profile: {
+      uid: 'user-eph-gate',
+      fullName: 'Subinspetor Benjamim Calueio',
+      badgeNumber: 'PNAP-EPH-402',
+      rank: 'Portaria & Escolta EPH-01 (Huambo)',
+      phone: '+244 924 600 402',
+      email: 'portaria.eph@pnap.gov.ao',
+      status: 'active'
+    },
+    assignments: {
+      role: 'GATE_SECURITY',
+      assignedProvinceId: 'huambo',
+      assignedEstablishmentId: 'penitenciaria-huambo',
+      permissions: ['manage_visitors', 'register_movements']
+    }
+  },
+  {
+    uid: 'user-cpb-02',
+    profile: {
+      uid: 'user-cpb-02',
+      fullName: 'Intendente Lucas Sapi',
+      badgeNumber: 'PNAP-CPB-001',
+      rank: 'Director / Receção Comarca do Bailundo (CPB-02)',
+      phone: '+244 924 700 001',
+      email: 'direcao.cpb02@pnap.gov.ao',
+      status: 'active'
+    },
+    assignments: {
+      role: 'ESTABLISHMENT_DIRECTOR',
+      assignedProvinceId: 'huambo',
+      assignedEstablishmentId: 'comarca-baila',
+      permissions: ['manage_intake_release', 'approve_release', 'query_national_index']
+    }
+  },
+  {
     uid: 'user-auditor-01',
     profile: {
       uid: 'user-auditor-01',
@@ -1217,8 +1779,100 @@ export const MOCK_USERS: PnapUser[] = [
   }
 ];
 
+export function buildProvincialCommandUser(provinceId: ProvinceId): PnapUser {
+  const existing = MOCK_USERS.find(
+    (u) => u.assignments.role === 'PROVINCIAL_COMMAND' && u.assignments.assignedProvinceId === provinceId
+  );
+  if (existing) return existing;
+
+  const prov = PROVINCES_DATA[provinceId];
+  const provName = prov?.name || provinceId.toUpperCase();
+  const shortCode = prov?.shortCode || provinceId.slice(0, 3).toUpperCase();
+
+  return {
+    uid: `user-cmd-${provinceId}`,
+    profile: {
+      uid: `user-cmd-${provinceId}`,
+      fullName: prov?.delegadoProvincial || `Comando Provincial de ${provName}`,
+      badgeNumber: `PNAP-${shortCode}-0001`,
+      rank: `Comando Provincial · ${provName}`,
+      phone: prov?.contactEmergency || '+244 222 000 000',
+      email: `comando.${provinceId}@pnap.gov.ao`,
+      status: 'active'
+    },
+    assignments: {
+      role: 'PROVINCIAL_COMMAND',
+      assignedProvinceId: provinceId,
+      permissions: [
+        `view_${provinceId}_establishments`,
+        `manage_${provinceId}_inmates`,
+        `admit_release_${provinceId}`,
+        'query_national_index',
+        `view_${provinceId}_logs`
+      ]
+    }
+  };
+}
+
 // Histórico de Transferências (Inter-Provincial / Estabelecimentos)
 export const MOCK_TRANSFERS: TransferRecord[] = [
+  {
+    transferId: 'trf-2024-003',
+    inmateId: 'inm-la-002',
+    inmateName: 'Domingos Sebastião Gaspar',
+    matricula: 'LA-2024-0198',
+    originProvinceId: 'luanda',
+    originEstablishmentId: 'comarca-viana',
+    destinationProvinceId: 'huambo',
+    destinationEstablishmentId: 'penitenciaria-huambo',
+    transferModality: 'DEFINITIVA',
+    legalReason: 'ORDEM_JUDICIAL',
+    determiningAuthority: 'DIRETOR_GERAL',
+    dispatchReferenceNumber: 'OF-DGSP-1124/2026',
+    dispatchDocumentName: 'Despacho_Judicial_CartaPrecatoria_388_2024.pdf',
+    requestDate: '2026-11-12',
+    status: 'PENDENTE',
+    stage: 'REQUESTED',
+    requestedByUid: 'user-penal-01',
+    requestedByName: 'Oficial Penal Carlos Morais',
+    bulletinAttached: true,
+    bulletinSummary: 'FUR LA-2024-0198 · Proc. 388/2024 · Burla por Defraudação Qualificada',
+    biographicBulletinSnapshot: {
+      fullName: 'Domingos Sebastião Gaspar',
+      matricula: 'LA-2024-0198',
+      biNumber: '004912345LA041',
+      dateOfBirth: '1989-07-19',
+      fatherName: 'Sebastião Gaspar',
+      motherName: 'Teresa Domingos',
+      processNumber: '388/2024',
+      legalStatus: 'CONDENADO'
+    },
+    escortPlan: {
+      escortLeaderRank: 'Subinspetor Prisional',
+      escortLeaderName: 'André Kiala',
+      escortLeaderBadge: 'PNAP-PRT-419',
+      escortTeam: 'Equipa BIRP / Escolta Interprovincial Centro-Sul (6 agentes)',
+      despActivated: false,
+      vehicleCount: 1,
+      vehicleType: 'Viatura Celular Blindada',
+      vehiclePlate: 'LD-44-89-PN',
+      vehicleCapacity: 8,
+      vehicleOrMode: 'Viatura Celular Blindada · LD-44-89-PN',
+      armamentsAndSecurity: '4x Espingardas AKM-47, 2x Pistolas 9mm, Coletes Nível IIIA',
+      handcuffsCount: 4,
+      batonsCount: 4,
+      commsEquipment: 'Rádio TETRA Canal Nacional 04 + GPS Viatura',
+      k9UnitUsed: false,
+      plannedDepartureDate: '2026-11-28T06:00',
+      plannedArrivalDate: '2026-11-28T15:30',
+      isUrgentTransfer: false,
+      routeNotes: 'Rota Luanda ➔ Quibala ➔ Huambo (Posto de Controlo Km 210)'
+    },
+    routeIncidents: [],
+    justification: 'Cumprimento de carta precatória e transferência por determinação judicial de jurisdição',
+    securityEscort: 'Equipa BIRP / Escolta Interprovincial Centro-Sul (Chefe: Subinspetor Prisional André Kiala)',
+    authorizedBy: 'Aguarda Homologação da Direção'
+  },
   {
     transferId: 'trf-2024-001',
     inmateId: 'inm-bg-088',
@@ -1228,11 +1882,55 @@ export const MOCK_TRANSFERS: TransferRecord[] = [
     originEstablishmentId: 'comarca-cavaco',
     destinationProvinceId: 'luanda',
     destinationEstablishmentId: 'comarca-viana',
+    transferModality: 'TEMPORARIA',
+    legalReason: 'ORDEM_JUDICIAL',
+    determiningAuthority: 'MAGISTRADO_JUDICIAL',
+    dispatchReferenceNumber: 'MAND-TS-098/2026',
+    dispatchDocumentName: 'Mandado_Conducao_Tribunal_Supremo.pdf',
     requestDate: '2026-11-10',
-    status: 'AUTORIZADO_CENTRAL',
+    status: 'AUTORIZADA',
+    stage: 'APPROVED',
+    requestedByUid: 'user-cmd-benguela',
+    requestedByName: 'Secretaria Penal EPC-01 (Benguela)',
+    bulletinAttached: true,
+    bulletinSummary: 'FUR BG-2024-0711 · Audiência no Tribunal Supremo de Luanda',
+    biographicBulletinSnapshot: {
+      fullName: 'Albano Catumbela Tchissola',
+      matricula: 'BG-2024-0711',
+      biNumber: '002318790BG039',
+      processNumber: '112/2025-TS',
+      legalStatus: 'CONDENADO'
+    },
+    escortPlan: {
+      escortLeaderRank: 'Inspetor Prisional',
+      escortLeaderName: 'Adelino Sessa',
+      escortLeaderBadge: 'PNAP-BGU-118',
+      escortTeam: 'Brigada de Intervenção Rápida Prisional (BIRP)',
+      despActivated: true,
+      vehicleCount: 2,
+      vehicleType: 'Coluna Celular + Viatura de Apoio DESP',
+      vehiclePlate: 'BG-19-22-PN / BG-19-23-PN',
+      vehicleCapacity: 12,
+      vehicleOrMode: 'Coluna Celular BIRP-02 · BG-19-22-PN',
+      armamentsAndSecurity: '6x Espingardas de Assalto, Escudos Táticos DESP',
+      handcuffsCount: 6,
+      batonsCount: 6,
+      commsEquipment: 'Rádio Criptografado DESP + Satélite',
+      k9UnitUsed: true,
+      plannedDepartureDate: '2026-11-27T05:00',
+      plannedArrivalDate: '2026-11-27T14:00',
+      isUrgentTransfer: false
+    },
+    approvedAt: '2026-11-11T10:15:00Z',
+    approvedBy: 'Direcção Geral PNAP (Comissário-Chefe Vigário)',
+    approvedByUid: 'user-central-01',
+    approvedByRole: 'CENTRAL_ADMIN',
+    dispatchOrderNumber: 'DESP-BEN-2026-0441',
+    digitalSignatureHash: 'ASS-PNAP-8F3C109A',
+    routeIncidents: [],
     justification: 'Comparecimento a audiência no Tribunal Supremo de Luanda',
     securityEscort: 'Brigada de Intervenção Rápida Prisional (BIRP)',
-    authorizedBy: 'Direcção Geral PNAP (Comissário-Chefe Vigário)'
+    authorizedBy: 'Direcção Geral PNAP (ASS-PNAP-8F3C109A)'
   },
   {
     transferId: 'trf-2024-002',
@@ -1243,15 +1941,39 @@ export const MOCK_TRANSFERS: TransferRecord[] = [
     originEstablishmentId: 'comarca-viana',
     destinationProvinceId: 'luanda',
     destinationEstablishmentId: 'hospital-sao-paulo',
+    transferModality: 'TEMPORARIA',
+    legalReason: 'RAZOES_MEDICAS',
+    determiningAuthority: 'DIRETOR_ESTABELECIMENTO',
+    dispatchReferenceNumber: 'DESP-EPV-2026-089',
     requestDate: '2026-11-08',
     status: 'CONCLUIDO',
+    stage: 'RECEIVED',
+    guiaMarchaNumber: 'GM-LUA-2026-0192',
+    originCheckout: {
+      physicalDigitalProcessChecked: true,
+      disciplinaryRecordChecked: true,
+      medicalChartChecked: true,
+      personalBelongings: '1x Relógio Casio, 1x Óculos graduados, Documentação clínica selada',
+      inmateAccountBalanceAoa: 14500,
+      financialTransferConfirmed: true
+    },
+    receivedAt: '2026-11-08T16:40:00Z',
+    receivedBy: 'Dra. Maria Antonieta Quitembo',
+    checkInVerification: {
+      identityVerified: true,
+      guiaMarchaChecked: true,
+      belongingsChecked: true,
+      individualProcessChecked: true,
+      accountBalanceVerified: true,
+      belongingsNotes: 'Espólio clínico, saldo 14.500 AOA e prontuário médico conferidos sem alterações.'
+    },
     justification: 'Internamento médico especializado para cirurgia programada',
     securityEscort: 'Escolta Local Comarca de Viana',
     authorizedBy: 'Superintendente Mor Ernesto Caxita'
   }
 ];
 
-// Histórico de Admissões
+// Histórico de Admissões (Fluxo Operacional em 5 Etapas · Lei n.º 8/08 & NEP SLA 72h)
 export const MOCK_ADMISSIONS: AdmissionRecord[] = [
   {
     admissionId: 'adm-rec-01',
@@ -1262,8 +1984,136 @@ export const MOCK_ADMISSIONS: AdmissionRecord[] = [
     establishmentId: 'comarca-viana',
     courtName: 'Tribunal da Comarca de Viana',
     crime: 'Burla por Defraudação Qualificada',
-    timestamp: '2026-11-11T14:32:00Z',
-    registeredBy: 'Inspetor Prisional Carlos Morais'
+    timestamp: new Date(Date.now() - 18 * 3600 * 1000).toISOString(),
+    registeredBy: 'Inspetor Prisional Carlos Morais',
+    livroEntradaNumber: 'LE-LUA-2026-0412',
+    processoIndividualNumber: 'PI-LUA-2026-0412',
+    boletimBiograficoNumber: 'BB-LUA-2026-0412',
+    modelo4Number: 'MOD4-LUA-2026-0412',
+    modelo4ANumber: 'MOD4A-LUA-2026-0412',
+    admissionModality: 'MANDADO_JUDICIAL_MP',
+    warrantIssuerType: 'TRIBUNAL',
+    disposalAuthority: '2.ª Secção Criminal · Tribunal da Comarca de Viana',
+    mandateNumber: 'MAND-TCV-2026-884',
+    mandateIssueDate: '2026-11-10',
+    processNumber: 'PROC-TCV-2026-0198',
+    crimeFamily: 'CONTRA_PATRIMONIO',
+    legalStatusAtEntry: 'PREVENTIVO',
+    detentionCategory: 'DETIDO_PREVENTIVO',
+    inmateGender: 'M',
+    inmateDateOfBirth: '1989-04-14',
+    inmateAgeAtEntry: 37,
+    nationality: 'Angolana',
+    isForeigner: false,
+    familyNotifiedBy: 'RECLUSO',
+    integrityCheck: {
+      hasVisibleInjuries: false,
+      medicalOriginCertificateAttached: false,
+      escortingOfficerName: 'Agente PN Mateus Bento',
+      escortingOfficerRank: 'Subchefe',
+      escortingOfficerOrgan: 'PN · 18.ª Esquadra Viana',
+      warrantReverseEndorsed: true,
+      checkedAt: new Date(Date.now() - 18 * 3600 * 1000).toISOString(),
+      checkedByUid: 'usr-lua-penal',
+      checkedByName: 'Inspetor Prisional Carlos Morais'
+    },
+    stage: 'EXAME_MEDICO_CONCLUIDO',
+    triageAllocation: {
+      pavilionId: 'pav-viana-a',
+      pavilionName: 'Pavilhão A (Preventivos)',
+      blockId: 'blk-viana-a1',
+      cellId: 'cel-viana-a1-02',
+      allocationType: 'DEFINITIVA',
+      physicalLocationLabel: 'Pavilhão A · Bloco 1 · Cela A1-02',
+      updatedAt: new Date(Date.now() - 17 * 3600 * 1000).toISOString(),
+      updatedBy: 'Inspetor Prisional Carlos Morais'
+    },
+    intakeProperty: {
+      receiptNumber: 'ESP-LUA-2026-0412',
+      uniformAutoNumber: 'UNF-LUA-2026-0412',
+      modelo12_17Number: 'M12-LUA-2026-0412',
+      clothingItems: '1x Camisa azul, 1x Calça ganga, 1x Par ténis',
+      personalObjects: '1x Relógio metálico, 1x Carteira couro',
+      mobilePhones: '1x Samsung A15 (desligado / arrecadação)',
+      cashAoa: 12500,
+      propertyItems: [
+        { description: 'Relógio metálico', quantity: 1, condition: 'Bom estado', destination: 'ARRECADO' },
+        { description: 'Samsung A15', quantity: 1, condition: 'Desligado / selado', destination: 'ARRECADO' }
+      ],
+      stateIssuance: {
+        uniformDelivered: true,
+        uniformColor: 'Castanho',
+        uniformSetsCount: 2,
+        beddingDelivered: true,
+        hygieneKitDelivered: true,
+        stateGoodsSignedByInmate: true
+      },
+      haircutCompleted: true,
+      haircutWaivedFemale: false,
+      postHaircutPhotoCaptured: true,
+      rightsBookletDelivered: true,
+      isIlliterateOrNonPortuguese: false,
+      signedByInmate: true,
+      internalIdCardNumber: 'CID-LUA26-00412',
+      biometricsCaptured: true,
+      leftProfileCaptured: true,
+      rightProfileCaptured: true,
+      fingerprintCaptured: true,
+      collectedAt: new Date(Date.now() - 17.5 * 3600 * 1000).toISOString(),
+      collectedByUid: 'usr-lua-penal',
+      collectedByName: 'Inspetor Prisional Carlos Morais'
+    },
+    psychologyInterview: {
+      psychicState: 'ORIENTADO',
+      selfHarmRisk: false,
+      withdrawalSigns: false,
+      psychoticEpisodeSigns: false,
+      observations: 'Lúcido, discurso coerente, colaborante na receção.',
+      referredToRehabilitation: true,
+      interviewedAt: new Date(Date.now() - 16 * 3600 * 1000).toISOString(),
+      interviewedByUid: 'usr-lua-rehab',
+      interviewedByName: 'Dra. Beatriz Kiala'
+    },
+    rehabilitationIntake: {
+      familyEnvironment: 'Reside com cônjuge e dois filhos em Viana.',
+      effectiveEducation: 'Ensino Médio Concluído',
+      workAptitude: 'Contabilidade e logística comercial',
+      socioEconomicStatus: 'Trabalhador por conta própria',
+      observationPavilion30DaysConfirmed: true,
+      observationEndDate: new Date(Date.now() + 29 * 24 * 3600 * 1000).toISOString().split('T')[0],
+      recommendedDefinitiveBlock: 'BLOCO_B_PROPRIEDADE',
+      isPrimaryOffender: true,
+      mandatorySeparationsApplied: ['Separado de condenados', 'Primário'],
+      recordedAt: new Date(Date.now() - 15 * 3600 * 1000).toISOString(),
+      recordedByUid: 'usr-lua-rehab',
+      recordedByName: 'Dr. Rui Cassoma'
+    },
+    medicalTriage72h: {
+      status: 'CONCLUIDO',
+      immediateRequired: false,
+      dueAt: new Date(Date.now() + 54 * 3600 * 1000).toISOString(),
+      completedAt: new Date(Date.now() - 6 * 3600 * 1000).toISOString(),
+      specialCondition: 'NENHUMA',
+      criminologicalExamCompleted: true,
+      initialOpinionAttached: true,
+      initialOpinionSummary: 'Apto para convivência comum em ala de preventivos; sem restrições de segurança ou mobilidade.',
+      operationalRiskAlerts: [],
+      pharmacyMedicationDeposited: false,
+      recordedByRole: 'HEALTH_SPECIALIST',
+      recordedByName: 'Dra. Helena Caxito'
+    },
+    courtRequestTask: {
+      status: 'PENDENTE',
+      dueAt15Days: new Date(Date.now() + 14 * 24 * 3600 * 1000).toISOString(),
+      dueAt30Days: new Date(Date.now() + 29 * 24 * 3600 * 1000).toISOString()
+    },
+    observationConclusionAct: {
+      status: 'PENDENTE',
+      dueAt30Days: new Date(Date.now() + 29 * 24 * 3600 * 1000).toISOString()
+    },
+    processPreparedByOperator: true,
+    processPreparedAt: new Date(Date.now() - 4 * 3600 * 1000).toISOString(),
+    processPreparedByName: 'Inspetor Prisional Carlos Morais'
   },
   {
     admissionId: 'adm-rec-02',
@@ -1274,13 +2124,369 @@ export const MOCK_ADMISSIONS: AdmissionRecord[] = [
     establishmentId: 'comarca-viana',
     courtName: 'Tribunal da Comarca de Luanda',
     crime: 'Roubo Qualificado em Concurso com Posse de Arma',
-    timestamp: '2026-11-10T09:12:00Z',
-    registeredBy: 'Subinspetor Prisional André Kiala'
+    timestamp: '2026-10-20T09:12:00Z',
+    registeredBy: 'Subinspetor Prisional André Kiala',
+    livroEntradaNumber: 'LE-LUA-2026-0398',
+    processoIndividualNumber: 'PI-LUA-2026-0398',
+    boletimBiograficoNumber: 'BB-LUA-2026-0398',
+    modelo4Number: 'MOD4-LUA-2026-0398',
+    modelo4ANumber: 'MOD4A-LUA-2026-0398',
+    admissionModality: 'MANDADO_JUDICIAL_MP',
+    warrantIssuerType: 'TRIBUNAL',
+    disposalAuthority: '1.ª Secção Criminal · Tribunal da Comarca de Luanda',
+    mandateNumber: 'MAND-TCL-2026-501',
+    processNumber: 'PROC-TCL-2024-0012',
+    crimeFamily: 'CONTRA_PESSOAS',
+    legalStatusAtEntry: 'CONDENADO',
+    detentionCategory: 'CONDENADO',
+    penaltyQuarterDate: '2028-04-20',
+    penaltyHalfDate: '2029-10-20',
+    endOfSentenceDate: '2032-10-20',
+    inmateGender: 'M',
+    inmateDateOfBirth: '1992-08-19',
+    inmateAgeAtEntry: 34,
+    nationality: 'Angolana',
+    isForeigner: false,
+    familyNotifiedBy: 'DIRECAO',
+    stage: 'HOMOLOGADO',
+    triageAllocation: {
+      pavilionId: 'pav-viana-b',
+      pavilionName: 'Pavilhão B (Condenados)',
+      blockId: 'blk-viana-b1',
+      cellId: 'cel-viana-b1-01',
+      allocationType: 'DEFINITIVA',
+      physicalLocationLabel: 'Pavilhão B · Bloco 1 · Cela B1-01',
+      updatedAt: '2026-10-20T10:00:00Z',
+      updatedBy: 'Subinspetor Prisional André Kiala'
+    },
+    intakeProperty: {
+      receiptNumber: 'ESP-LUA-2026-0398',
+      uniformAutoNumber: 'UNF-LUA-2026-0398',
+      modelo12_17Number: 'M12-LUA-2026-0398',
+      clothingItems: '1x T-shirt branca, 1x Calça preta',
+      personalObjects: 'Sem objetos de valor',
+      mobilePhones: 'Nenhum',
+      cashAoa: 0,
+      stateIssuance: {
+        uniformDelivered: true,
+        uniformColor: 'Regulamentar',
+        uniformSetsCount: 2,
+        beddingDelivered: true,
+        hygieneKitDelivered: true,
+        stateGoodsSignedByInmate: true
+      },
+      haircutCompleted: true,
+      haircutWaivedFemale: false,
+      postHaircutPhotoCaptured: true,
+      rightsBookletDelivered: true,
+      signedByInmate: true,
+      internalIdCardNumber: 'CID-LUA26-00398',
+      biometricsCaptured: true,
+      leftProfileCaptured: true,
+      rightProfileCaptured: true,
+      fingerprintCaptured: true,
+      collectedAt: '2026-10-20T09:40:00Z',
+      collectedByUid: 'usr-lua-penal',
+      collectedByName: 'Subinspetor Prisional André Kiala'
+    },
+    psychologyInterview: {
+      psychicState: 'ORIENTADO',
+      selfHarmRisk: false,
+      withdrawalSigns: false,
+      psychoticEpisodeSigns: false,
+      observations: 'Adaptado às normas; requer acompanhamento comportamental regular.',
+      referredToRehabilitation: true,
+      interviewedAt: '2026-10-20T11:15:00Z',
+      interviewedByUid: 'usr-lua-rehab',
+      interviewedByName: 'Dra. Beatriz Kiala'
+    },
+    rehabilitationIntake: {
+      familyEnvironment: 'Contacto regular com irmã residente no Cazenga.',
+      effectiveEducation: 'I Ciclo (8.ª Classe)',
+      workAptitude: 'Carpintaria / Marcenaria',
+      socioEconomicStatus: 'Construção civil',
+      observationPavilion30DaysConfirmed: true,
+      observationEndDate: '2026-11-19',
+      recommendedDefinitiveBlock: 'BLOCO_A_PESSOAS',
+      isPrimaryOffender: false,
+      mandatorySeparationsApplied: ['Separado de primários', 'Bloco A'],
+      recordedAt: '2026-10-20T12:00:00Z',
+      recordedByUid: 'usr-lua-rehab',
+      recordedByName: 'Dr. Rui Cassoma'
+    },
+    medicalTriage72h: {
+      status: 'CONCLUIDO',
+      dueAt: '2026-10-23T09:12:00Z',
+      completedAt: '2026-10-20T15:30:00Z',
+      specialCondition: 'NENHUMA',
+      criminologicalExamCompleted: true,
+      initialOpinionAttached: true,
+      initialOpinionSummary: 'Perfil de vigilância reforçada; integrado em regime fechado.',
+      operationalRiskAlerts: ['Vigilância Reforçada'],
+      recordedByRole: 'HEALTH_SPECIALIST',
+      recordedByName: 'Dra. Helena Caxito'
+    },
+    courtRequestTask: {
+      status: 'RESPONDIDO',
+      dueAt15Days: '2026-11-04T09:12:00Z',
+      dueAt30Days: '2026-11-19T09:12:00Z',
+      oficioNumber: 'OF-LUA-2026-142',
+      sentAt: '2026-10-25T10:00:00Z',
+      courtResponseReceivedAt: '2026-11-02T14:20:00Z',
+      courtConfirmationNotes: 'Certidão de acórdão transitado apensa ao PI.',
+      handledByName: 'Inspetor Prisional Carlos Morais'
+    },
+    observationConclusionAct: {
+      status: 'CONCLUIDA',
+      dueAt30Days: '2026-11-19T09:12:00Z',
+      actNumber: 'ACTA30-LUA-2026-308',
+      interviewDate: '2026-11-19',
+      summaryNotes: 'Observação concluída sem incidentes disciplinares; encaminhado para Bloco A.',
+      signedByDirector: true,
+      signedBySpecialists: true,
+      signedByInmate: true,
+      sentToProvincialDirectorate: true,
+      provincialDispatchRef: 'GUIA-DPL-2026-991',
+      completedAt: '2026-11-19T16:00:00Z',
+      completedByName: 'Inspector-Chefe Paulo Quifuxi'
+    },
+    individualPlan: {
+      planType: 'REABILITACAO_CONDENADO',
+      status: 'ATIVO',
+      planNumber: 'PIR-LUA-2026-205',
+      recommendedRegime: 'FECHADO',
+      workshopOrWork: 'Oficina de Marcenaria',
+      mandatorySchoolingRequired: false,
+      schoolingGradeOrCourse: '9.ª Classe (Ensino de Adultos)',
+      trainingActivities: 'Curso Técnico de Carpintaria',
+      leisureOccupation: 'Leitura e torneio desportivo interno',
+      inmateSignedOrFingerprint: true,
+      createdAt: '2026-11-20T10:30:00Z',
+      createdByUid: 'usr-lua-rehab',
+      createdByName: 'Dr. Rui Cassoma',
+      createdByRole: 'REHABILITATION'
+    },
+    processPreparedByOperator: true,
+    processPreparedAt: '2026-10-20T16:00:00Z',
+    processPreparedByName: 'Oficial Penal Carlos Morais',
+    homologation: {
+      initialRegime: 'FECHADO',
+      homologatedAt: '2026-10-20T17:15:00Z',
+      homologatedByUid: 'usr-lua-dir',
+      homologatedByName: 'Inspector-Chefe Paulo Quifuxi',
+      digitalSignatureHash: 'SIG-LUA-9F42A1B8'
+    }
+  },
+  {
+    admissionId: 'adm-rec-03',
+    inmateId: 'inm-hb-045',
+    fullName: 'Mateus Chissingui Calueio',
+    matricula: 'HB-2024-0312',
+    provinceId: 'huambo',
+    establishmentId: 'est-huambo-1',
+    courtName: 'Tribunal da Comarca do Huambo',
+    crime: 'Furto Qualificado e Resistência à Autoridade',
+    timestamp: new Date(Date.now() - 20 * 3600 * 1000).toISOString(),
+    registeredBy: 'Oficial Penal Joaquim Chissingui',
+    livroEntradaNumber: 'LE-HUA-2026-0119',
+    processoIndividualNumber: 'PI-HUA-2026-0119',
+    boletimBiograficoNumber: 'BB-HUA-2026-0119',
+    modelo4Number: 'MOD4-HUA-2026-0119',
+    modelo4ANumber: 'MOD4A-HUA-2026-0119',
+    admissionModality: 'MANDADO_JUDICIAL_MP',
+    warrantIssuerType: 'PGR',
+    disposalAuthority: 'Procuradoria da Comarca do Huambo',
+    mandateNumber: 'MAND-PGR-HUA-2026-077',
+    processNumber: 'PROC-HUA-2026-0312',
+    crimeFamily: 'CONTRA_PATRIMONIO',
+    legalStatusAtEntry: 'PREVENTIVO',
+    detentionCategory: 'DETIDO_PREVENTIVO',
+    inmateGender: 'M',
+    inmateDateOfBirth: '2003-06-12',
+    inmateAgeAtEntry: 23,
+    nationality: 'Angolana',
+    isForeigner: false,
+    familyNotifiedBy: 'RECLUSO',
+    stage: 'CELA_TRIAGEM_ATRIBUIDA',
+    triageAllocation: {
+      pavilionId: 'pav-hua-a',
+      pavilionName: 'Pavilhão A (Triagem / Preventivos)',
+      blockId: 'blk-hua-a1',
+      cellId: 'cel-hua-a1-01',
+      allocationType: 'DEFINITIVA',
+      physicalLocationLabel: 'Pavilhão A · Bloco 1 · Cela H1-01',
+      updatedAt: new Date(Date.now() - 19 * 3600 * 1000).toISOString(),
+      updatedBy: 'Oficial Penal Joaquim Chissingui'
+    },
+    intakeProperty: {
+      receiptNumber: 'ESP-HUA-2026-0119',
+      uniformAutoNumber: 'UNF-HUA-2026-0119',
+      modelo12_17Number: 'M12-HUA-2026-0119',
+      clothingItems: '1x Casaco bege, 1x Calça castanha',
+      personalObjects: '1x Chave residência',
+      mobilePhones: '1x Tecno Spark (arrecadação)',
+      cashAoa: 4000,
+      stateIssuance: {
+        uniformDelivered: true,
+        uniformColor: 'Castanho',
+        uniformSetsCount: 2,
+        beddingDelivered: true,
+        hygieneKitDelivered: true,
+        stateGoodsSignedByInmate: true
+      },
+      haircutCompleted: true,
+      haircutWaivedFemale: false,
+      postHaircutPhotoCaptured: true,
+      rightsBookletDelivered: true,
+      signedByInmate: true,
+      internalIdCardNumber: 'CID-HUA26-00119',
+      biometricsCaptured: true,
+      leftProfileCaptured: true,
+      rightProfileCaptured: false,
+      fingerprintCaptured: true,
+      collectedAt: new Date(Date.now() - 19.5 * 3600 * 1000).toISOString(),
+      collectedByUid: 'usr-hua-penal',
+      collectedByName: 'Oficial Penal Joaquim Chissingui'
+    },
+    medicalTriage72h: {
+      status: 'PENDENTE',
+      dueAt: new Date(Date.now() + 52 * 3600 * 1000).toISOString(),
+      operationalRiskAlerts: []
+    },
+    courtRequestTask: {
+      status: 'PENDENTE',
+      dueAt15Days: new Date(Date.now() + 14 * 24 * 3600 * 1000).toISOString(),
+      dueAt30Days: new Date(Date.now() + 29 * 24 * 3600 * 1000).toISOString()
+    },
+    observationConclusionAct: {
+      status: 'PENDENTE',
+      dueAt30Days: new Date(Date.now() + 29 * 24 * 3600 * 1000).toISOString()
+    }
   }
 ];
 
-// Histórico de Solturas (Releases)
+// Histórico de Solturas & Fluxo NEP (Saídas Legais, Evasões e Óbitos)
 export const MOCK_RELEASES: ReleaseRecord[] = [
+  {
+    releaseId: 'rel-2026-10',
+    inmateId: 'inm-la-002',
+    fullName: 'Domingos Sebastião Gaspar',
+    matricula: 'LA-2024-0198',
+    provinceId: 'luanda',
+    establishmentId: 'comarca-viana',
+    alvaraNumber: 'ALV-PROV-412/2026',
+    judgeName: 'Dr. Mateus Cazevo (2.ª Secção Criminal · Tribunal da Comarca de Viana)',
+    releaseDate: new Date().toISOString().split('T')[0],
+    reason: 'LIBERDADE_PROVISORIA',
+    resultingStatus: 'PENDENTE_ASSINATURA',
+    workflowStage: 'SOLTURA_INSTRUIDA_AGUARDA_ASSINATURA',
+    registeredBy: 'Inspetor Prisional Carlos Morais',
+    registeredAt: new Date(Date.now() - 3 * 3600 * 1000).toISOString(),
+    instructedByName: 'Inspetor Prisional Carlos Morais',
+    instructedAt: new Date(Date.now() - 3 * 3600 * 1000).toISOString(),
+    exitChecklist: {
+      warrantSignedAndStamped: true,
+      warrantAttachmentRef: 'MAND-SOLT-TCV-412-2026.pdf',
+      orderIssueDate: new Date().toISOString().split('T')[0],
+      issuingAuthorityOrgan: 'Tribunal da Comarca de Viana',
+      magistrateName: 'Dr. Mateus Cazevo',
+      portariaBiometricVerified: true,
+      propertyLiquidated: true,
+      propertyReturnTermSignedByInmate: true,
+      peculioBalanceAoa: 8500,
+      peculioClosedAndDelivered: true,
+      stateUniformAndBeddingReturned: true
+    },
+    stageHistory: [
+      {
+        stage: 'SOLTURA_INSTRUIDA_AGUARDA_ASSINATURA',
+        timestamp: new Date(Date.now() - 3 * 3600 * 1000).toISOString(),
+        actorUid: 'usr-lua-penal',
+        actorName: 'Inspetor Prisional Carlos Morais',
+        actorRole: 'PENAL_CONTROL',
+        detail: 'Mandado autenticado anexado e conferência de espólio/pecúlio preparada.'
+      }
+    ]
+  },
+  {
+    releaseId: 'rel-2026-11',
+    inmateId: 'inm-bg-088',
+    fullName: 'Albano Catumbela Tchissola',
+    matricula: 'BG-2024-0711',
+    provinceId: 'benguela',
+    establishmentId: 'comarca-cavaco',
+    alvaraNumber: 'AUTO-EV-BEN-019/2026',
+    judgeName: 'Subinspetor Benjamim Calueio (Chefe de Equipa de Escolta)',
+    releaseDate: new Date(Date.now() - 24 * 3600 * 1000).toISOString().split('T')[0],
+    reason: 'EVASAO',
+    resultingStatus: 'EVADIDO',
+    workflowStage: 'EVASAO_REGISTADA_AGUARDA_HOMOLOGACAO',
+    registeredBy: 'Subinspetor Benjamim Calueio',
+    registeredAt: new Date(Date.now() - 18 * 3600 * 1000).toISOString(),
+    escapeData: {
+      escapeMode: 'CONDUCAO_EXTERNA',
+      occurredAt: new Date(Date.now() - 19 * 3600 * 1000).toISOString().slice(0, 16),
+      exactLocation: 'Saída Sul · Tribunal Provincial de Benguela',
+      circumstancesAndMeans: 'Fuga aproveitando manobra de viatura após leitura de despacho.',
+      dutyOfficersOrEscort: 'Subinspetor Benjamim Calueio e 2 guardas de escolta',
+      sentenceCountSuspendedAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString().split('T')[0],
+      alertsDispatchedTo: ['Direção Provincial', 'Direção-Geral', 'PGR', 'Polícia Nacional / SIC'],
+      captureWarrantBulletinNumber: 'MCAP-BEN-2026-3104',
+      internalInquiryNumber: 'INQ-BEN-2026-3104'
+    },
+    stageHistory: [
+      {
+        stage: 'EVASAO_REGISTADA_AGUARDA_HOMOLOGACAO',
+        timestamp: new Date(Date.now() - 18 * 3600 * 1000).toISOString(),
+        actorUid: 'usr-ben-gate',
+        actorName: 'Subinspetor Benjamim Calueio',
+        actorRole: 'GATE_SECURITY',
+        detail: 'Mandado Captura MCAP-BEN-2026-3104 e Inquérito INQ-BEN-2026-3104 emitidos.'
+      }
+    ]
+  },
+  {
+    releaseId: 'rel-2026-12',
+    inmateId: 'inm-hl-019',
+    fullName: 'Joaquim Tyipinge Ndafenhoso',
+    matricula: 'HL-2024-0091',
+    provinceId: 'huila',
+    establishmentId: 'penitenciaria-lubango',
+    alvaraNumber: 'CERT-OB-HUL-088/2026',
+    judgeName: 'Dra. Helena Caxito (OM-AO 4412)',
+    releaseDate: new Date(Date.now() - 12 * 3600 * 1000).toISOString().split('T')[0],
+    reason: 'OBITO',
+    resultingStatus: 'PENDENTE_ASSINATURA',
+    workflowStage: 'OBITO_ATESTADO_AGUARDA_OFICIOS',
+    registeredBy: 'Dra. Helena Caxito',
+    registeredAt: new Date(Date.now() - 10 * 3600 * 1000).toISOString(),
+    deathData: {
+      apparentCause: 'MORTE_NATURAL',
+      deathDateTime: new Date(Date.now() - 12 * 3600 * 1000).toISOString().slice(0, 16),
+      deathLocationType: 'HOSPITAL_EXTERNO',
+      deathLocationDetail: 'Hospital Central do Lubango · Internamento Prolongado',
+      attestingDoctorName: 'Dra. Helena Caxito',
+      attestingDoctorOrderNumber: 'OM-AO-4412',
+      healthUnitName: 'Hospital Central do Lubango',
+      deathCertificateNumber: 'CERT-OB-HUL-088/2026',
+      deathCertificateAttached: true,
+      prolongedHospitalNaturalDeathConfirmed: true,
+      autopsyMandatoryRequired: false,
+      medicalAttestedAt: new Date(Date.now() - 10 * 3600 * 1000).toISOString(),
+      medicalAttestedByUid: 'user-health-01',
+      medicalAttestedByName: 'Dra. Helena Caxito'
+    },
+    stageHistory: [
+      {
+        stage: 'OBITO_ATESTADO_AGUARDA_OFICIOS',
+        timestamp: new Date(Date.now() - 10 * 3600 * 1000).toISOString(),
+        actorUid: 'user-health-01',
+        actorName: 'Dra. Helena Caxito',
+        actorRole: 'HEALTH_SPECIALIST',
+        detail: 'Certificado Médico CERT-OB-HUL-088/2026 anexado. Aguarda ofícios ao Tribunal/PGR/Registo Civil.'
+      }
+    ]
+  },
   {
     releaseId: 'rel-2024-09',
     inmateId: 'inm-la-099',
@@ -1292,7 +2498,28 @@ export const MOCK_RELEASES: ReleaseRecord[] = [
     judgeName: 'Dr. Afonso Ndala (Juiz Presidente 3ª Vara)',
     releaseDate: '2026-11-11',
     reason: 'CUMPRIMENTO_PENA',
-    registeredBy: 'Oficial de Mandados EPV'
+    resultingStatus: 'LIBERTADO',
+    workflowStage: 'SOLTURA_HOMOLOGADA_CONCLUIDA',
+    registeredBy: 'Oficial de Mandados EPV',
+    registeredAt: '2026-11-11T10:30:00Z',
+    approvedByDirector: 'Superintendente Prisional Paulo Quifuxi',
+    validatedDirectorAt: '2026-11-11T11:00:00Z',
+    releaseGuideNumber: 'GS-LUA-2026-44102',
+    exitChecklist: {
+      warrantSignedAndStamped: true,
+      orderIssueDate: '2026-11-11',
+      issuingAuthorityOrgan: '3.ª Vara Criminal · Tribunal da Comarca de Luanda',
+      magistrateName: 'Dr. Afonso Ndala',
+      effectiveExitDateTime: '2026-11-11T11:15',
+      portariaBiometricVerified: true,
+      propertyLiquidated: true,
+      propertyReturnTermSignedByInmate: true,
+      peculioBalanceAoa: 0,
+      peculioClosedAndDelivered: true,
+      stateUniformAndBeddingReturned: true,
+      freedomCertificateNumber: 'CL-LUA-2026-44102',
+      courtExecutionNoticeNumber: 'OFC-EX-LUA-4410'
+    }
   }
 ];
 

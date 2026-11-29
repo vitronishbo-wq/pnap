@@ -7,6 +7,8 @@ import {
   registerLegalTransitionViaApi
 } from '../services/apiClient';
 import { InmateSmartFinder } from './shared/InmateSmartFinder';
+import { ModalBackButton } from './shared/ModalBackButton';
+import { computeSentenceLiquidation } from '../utils/penalDeadlinesEngine';
 import { Scale, X, CheckCircle2, Clock, AlertCircle, UserCheck, RefreshCw } from 'lucide-react';
 
 interface TransicaoModalProps {
@@ -14,21 +16,17 @@ interface TransicaoModalProps {
   currentUser: PnapUser;
   apiActive?: boolean;
   onClose: () => void;
+  onBack?: () => void;
+  backLabel?: string;
 }
-
-const addMonthsToIso = (baseDateStr: string, monthsToAdd: number): string => {
-  if (!baseDateStr || monthsToAdd <= 0) return '—';
-  const d = new Date(baseDateStr);
-  if (Number.isNaN(d.getTime())) return '—';
-  d.setMonth(d.getMonth() + monthsToAdd);
-  return d.toISOString().split('T')[0];
-};
 
 export const TransicaoModal: React.FC<TransicaoModalProps> = ({
   currentProvinceId,
   currentUser,
   apiActive = false,
-  onClose
+  onClose,
+  onBack,
+  backLabel
 }) => {
   const [, setStoreTick] = useState(0);
   const [selectedInmate, setSelectedInmate] = useState<Inmate | null>(null);
@@ -48,6 +46,10 @@ export const TransicaoModal: React.FC<TransicaoModalProps> = ({
   const [transitDate, setTransitDate] = useState('');
   const [years, setYears] = useState('');
   const [months, setMonths] = useState('');
+  const [diasDetracao, setDiasDetracao] = useState('');
+  const [diasPerdao, setDiasPerdao] = useState('');
+  const [crimeInadmissivelLc, setCrimeInadmissivelLc] = useState(false);
+  const [crimeGraveTwoThirds, setCrimeGraveTwoThirds] = useState(false);
   const [regime, setRegime] = useState<'FECHADO' | 'SEMI_ABERTO'>('FECHADO');
   const [judgeName, setJudgeName] = useState('');
 
@@ -101,22 +103,51 @@ export const TransicaoModal: React.FC<TransicaoModalProps> = ({
     }
   };
 
-  const totalSentenceMonths =
-    (Math.max(0, parseInt(years || '0', 10) || 0) * 12) +
-    Math.max(0, Math.min(11, parseInt(months || '0', 10) || 0));
+  const parsedYears = Math.max(0, parseInt(years || '0', 10) || 0);
+  const parsedMonths = Math.max(0, Math.min(11, parseInt(months || '0', 10) || 0));
+  const totalSentenceMonths = parsedYears * 12 + parsedMonths;
+  const parsedDetracao = Math.max(0, parseInt(diasDetracao || '0', 10) || 0);
+  const parsedPerdao = Math.max(0, parseInt(diasPerdao || '0', 10) || 0);
 
-  const computedEndDate = selectedInmate
-    ? addMonthsToIso(selectedInmate.admission.admissionDate, totalSentenceMonths)
+  const liquidationPreview = selectedInmate && totalSentenceMonths > 0
+    ? computeSentenceLiquidation({
+        startDate:
+          selectedInmate.admission.sentenceCountStartDate ||
+          selectedInmate.admission.admissionDate,
+        penaAnos: parsedYears,
+        penaMeses: parsedMonths,
+        diasDetracao: parsedDetracao,
+        diasPerdao: parsedPerdao,
+        crimeInadmissivelLc,
+        crimeGraveTwoThirds
+      })
+    : null;
+
+  const computedEndDate = liquidationPreview?.dataTermoPena || '—';
+  const computedParoleDate = liquidationPreview
+    ? liquidationPreview.lcRuleApplied === 'VEDADA_ART_63'
+      ? 'VEDADA (ART. 63)'
+      : liquidationPreview.dataLc || '—'
     : '—';
-  const computedParoleDate = selectedInmate
-    ? addMonthsToIso(
-        selectedInmate.admission.admissionDate,
-        totalSentenceMonths > 0 ? Math.max(1, Math.floor(totalSentenceMonths / 2)) : 0
-      )
-    : '—';
+  const computedLicenseDate = liquidationPreview?.dataLicenca14 || '—';
   const remainingMonths = selectedInmate
     ? Math.max(0, totalSentenceMonths - selectedInmate.legal.timeServedMonths)
     : 0;
+
+  const resetForm = () => {
+    setSelectedInmate(null);
+    setSentenceAcordao('');
+    setCourtName('');
+    setSentenceDate('');
+    setTransitDate('');
+    setYears('');
+    setMonths('');
+    setDiasDetracao('');
+    setDiasPerdao('');
+    setCrimeInadmissivelLc(false);
+    setCrimeGraveTwoThirds(false);
+    setJudgeName('');
+  };
 
   const handleSubmitTransition = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -132,24 +163,21 @@ export const TransicaoModal: React.FC<TransicaoModalProps> = ({
         sentenceAcordaoNumber: sentenceAcordao,
         sentenceDate,
         transitDate,
-        totalSentenceYears: parseInt(years || '0', 10) || 0,
-        totalSentenceMonths: parseInt(months || '0', 10) || 0,
+        totalSentenceYears: parsedYears,
+        totalSentenceMonths: parsedMonths,
         regime,
         judgeName,
-        endOfSentenceDate: computedEndDate !== '—' ? computedEndDate : undefined,
-        eligibleParoleDate: computedParoleDate !== '—' ? computedParoleDate : undefined
+        crimeInadmissivelLc,
+        crimeGraveTwoThirds,
+        diasDetracao: parsedDetracao || undefined,
+        diasPerdao: parsedPerdao || undefined,
+        endOfSentenceDate: liquidationPreview?.dataTermoPena || undefined,
+        eligibleParoleDate: liquidationPreview?.dataLc || undefined
       });
 
       if (result.success) {
         setFeedback({ type: 'ok', text: result.message });
-        setSelectedInmate(null);
-        setSentenceAcordao('');
-        setCourtName('');
-        setSentenceDate('');
-        setTransitDate('');
-        setYears('');
-        setMonths('');
-        setJudgeName('');
+        resetForm();
       } else {
         setFeedback({ type: 'err', text: result.message });
       }
@@ -164,22 +192,19 @@ export const TransicaoModal: React.FC<TransicaoModalProps> = ({
         sentenceAcordaoNumber: sentenceAcordao,
         sentenceDate,
         transitDate,
-        totalSentenceYears: parseInt(years || '0', 10) || 0,
-        totalSentenceMonths: parseInt(months || '0', 10) || 0,
+        totalSentenceYears: parsedYears,
+        totalSentenceMonths: parsedMonths,
         regime,
         judgeName,
+        crimeInadmissivelLc,
+        crimeGraveTwoThirds,
+        diasDetracao: parsedDetracao || undefined,
+        diasPerdao: parsedPerdao || undefined,
         expectedVersion: selectedInmate.version
       });
       if (res.inmate) pnapStore.upsertLiveInmate(res.inmate);
       setFeedback({ type: 'ok', text: res.message });
-      setSelectedInmate(null);
-      setSentenceAcordao('');
-      setCourtName('');
-      setSentenceDate('');
-      setTransitDate('');
-      setYears('');
-      setMonths('');
-      setJudgeName('');
+      resetForm();
     } catch (err) {
       if (err instanceof ApiClientError && err.code === 'VERSION_CONFLICT') {
         setConflictRefreshNeeded(true);
@@ -194,7 +219,12 @@ export const TransicaoModal: React.FC<TransicaoModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-sm">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) (onBack || onClose)();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-sm"
+    >
       <div className="bg-[#0b192c] text-white w-full max-w-3xl rounded-2xl sm:rounded-3xl shadow-2xl border border-blue-900/80 overflow-hidden flex flex-col max-h-[92dvh]">
         {/* HEADER */}
         <div className="bg-[#10233f] px-3 py-3 sm:px-5 sm:py-4 border-b border-blue-800 flex items-center justify-between gap-2 shrink-0">
@@ -214,14 +244,21 @@ export const TransicaoModal: React.FC<TransicaoModalProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar"
-            className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center cursor-pointer transition-colors shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <ModalBackButton
+              onClick={onBack || onClose}
+              label={onBack ? (backLabel ? `Voltar · ${backLabel}` : 'Voltar') : 'Voltar'}
+              title={onBack ? `Regressar a ${backLabel || 'ecrã anterior'}` : 'Voltar ao ecrã anterior'}
+            />
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar"
+              className="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center cursor-pointer transition-colors shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* FEEDBACK */}
@@ -419,18 +456,77 @@ export const TransicaoModal: React.FC<TransicaoModalProps> = ({
                       className="w-full bg-[#0b192c] border border-blue-800/80 rounded-xl px-2.5 py-2 text-white placeholder:text-slate-500"
                     />
                   </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="number"
+                      min={0}
+                      value={diasDetracao}
+                      onChange={(e) => setDiasDetracao(e.target.value)}
+                      placeholder="Detração (dias)"
+                      aria-label="Dias de detração"
+                      className="w-full bg-[#0b192c] border border-blue-800/80 rounded-xl px-2.5 py-2 text-white placeholder:text-slate-500"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      value={diasPerdao}
+                      onChange={(e) => setDiasPerdao(e.target.value)}
+                      placeholder="Perdão / Indulto (dias)"
+                      aria-label="Dias de perdão"
+                      className="w-full bg-[#0b192c] border border-blue-800/80 rounded-xl px-2.5 py-2 text-white placeholder:text-slate-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-4 flex-wrap text-[11px] bg-[#0b192c] px-3 py-2 rounded-xl border border-blue-900/50">
+                  <label className="flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={crimeInadmissivelLc}
+                      onChange={(e) => {
+                        setCrimeInadmissivelLc(e.target.checked);
+                        if (e.target.checked) setCrimeGraveTwoThirds(false);
+                      }}
+                      className="accent-rose-500"
+                    />
+                    <span>Crime Inadmissível LC (Art. 63.º CP)</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={crimeGraveTwoThirds}
+                      disabled={crimeInadmissivelLc}
+                      onChange={(e) => setCrimeGraveTwoThirds(e.target.checked)}
+                      className="accent-amber-500"
+                    />
+                    <span>Crime Grave 2/3 (Art. 59.º, n.º 4 CP)</span>
+                  </label>
                 </div>
 
                 {/* Cálculo Automático do Tempo de Cumprimento na Ficha Única */}
                 {totalSentenceMonths > 0 && (
-                  <div className="grid grid-cols-3 gap-2 bg-[#0b192c] p-2.5 rounded-xl border border-emerald-700/40 text-[11px]">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-[#0b192c] p-2.5 rounded-xl border border-emerald-700/40 text-[11px]">
                     <div>
                       <span className="text-slate-500 block">Restante</span>
                       <strong className="text-amber-300 font-mono">{remainingMonths} meses</strong>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Condicional (1/2)</span>
-                      <strong className="text-blue-300 font-mono">{computedParoleDate}</strong>
+                      <span className="text-slate-500 block">
+                        LC ({crimeGraveTwoThirds ? '2/3' : '1/2'})
+                      </span>
+                      <strong
+                        className={`font-mono ${
+                          liquidationPreview?.lcRuleApplied === 'VEDADA_ART_63'
+                            ? 'text-rose-400'
+                            : 'text-blue-300'
+                        }`}
+                      >
+                        {computedParoleDate}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Licença (1/4)</span>
+                      <strong className="text-cyan-300 font-mono">{computedLicenseDate}</strong>
                     </div>
                     <div>
                       <span className="text-slate-500 block">Termo da Pena</span>

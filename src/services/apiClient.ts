@@ -1,26 +1,62 @@
 import { getFirebaseIdToken } from '../firebase';
 import type {
+  AdmissionIntakeProperty,
+  AdmissionPhysicalIntegrityCheck,
+  AdmissionPropertyItem,
   AdmissionRecord,
+  AdmissionSpecialMedicalCondition,
+  AdmissionStateIssuance,
   AuditLogEvent,
+  DeathApparentCause,
+  DeathRecordData,
+  DefinitiveBlockCode,
+  DetentionInterval,
+  EscapeIncidentData,
   EstablishmentProfile,
+  EscortRiskLevel,
+  ExitChecklistData,
+  ExitLicenseRequestData,
   ExitModality,
+  ExternalConductionEquipment,
+  ExternalConductionRecord,
+  ExternalConductionStatus,
+  ExternalConductionType,
+  ExternalConductionVehicle,
   HealthAlertSummary,
   HealthRecord,
   Inmate,
   InmateIncident,
+  InmatePrecheckResult,
   InmateVisit,
   InmateVisitor,
+  InternalMovementType,
   JudicialProcess,
+  LegalStatus,
   LegalTransitionRecord,
+  MovementOperationCategory,
   MovementRecord,
   MovementType,
   NationalInmateIndexItem,
   PnapCatalog,
   PnapUser,
+  PrisonRegime,
+  ProcessMilestoneTarget,
+  ProcessPhaseStatus,
   ProvinceId,
   ProvinceStatistics,
+  PsychicStateClassification,
+  RecaptureDocumentsBundle,
+  RecaptureStructuredPayload,
   ReleaseRecord,
+  SentenceLiquidationRecalculation,
+  TransferCheckInVerification,
+  TransferDeterminingAuthority,
+  TransferEscortPlan,
+  TransferLegalReason,
+  TransferModality,
+  TransferOriginCheckoutData,
   TransferRecord,
+  TransferRouteIncident,
   VisitRecord,
   VisitorRecord
 } from '../types/pnap';
@@ -169,14 +205,32 @@ export async function fetchNationalIndexViaApi(
   );
 }
 
+export async function precheckInmateViaApi(query: {
+  inmateId?: string;
+  biNumber?: string;
+  matricula?: string;
+  fullName?: string;
+  dateOfBirth?: string;
+  fatherName?: string;
+  motherName?: string;
+}) {
+  return apiRequest<InmatePrecheckResult>('/api/pnap/inmates/precheck', {
+    method: 'POST',
+    body: query
+  });
+}
+
 export async function fetchInmateByIdViaApi(
   inmateId: string,
   mode: 'default' | 'reentry' = 'default'
 ) {
   const qs = mode === 'reentry' ? '?mode=reentry' : '';
-  return apiRequest<{ inmate: Inmate; mode?: string }>(
-    `/api/pnap/inmates/${encodeURIComponent(inmateId)}${qs}`
-  );
+  return apiRequest<{
+    inmate: Inmate;
+    mode?: string;
+    processes?: JudicialProcess[];
+    pendingTransfer?: TransferRecord | null;
+  }>(`/api/pnap/inmates/${encodeURIComponent(inmateId)}${qs}`);
 }
 
 export async function saveDraftEstablishmentViaApi(
@@ -207,7 +261,22 @@ export async function homologateEstablishmentViaApi(
 // --- ADMISSÃO, SAÍDA, RECAPTURA & TRANSIÇÃO (FASE 2) ---
 
 export async function admitInmateViaApi(
-  payload: Partial<Inmate> & { reentry?: boolean }
+  payload: Partial<Inmate> & {
+    reentry?: boolean;
+    reentryReason?:
+      | 'REINTERNAMENTO_APOS_LIBERTACAO'
+      | 'NOVO_CRIME_NOVO_PROCESSO'
+      | 'REVOGACAO_LIBERDADE_CONDICIONAL';
+    identityValidated?: boolean;
+    identityValidationMethod?: string;
+    linkedParoleProcessId?: string;
+    revocationOrderNumber?: string;
+    judicialRecidivismDeclared?: boolean;
+    judicialRecidivismSentenceRef?: string;
+    intakeProperty?: Partial<AdmissionIntakeProperty>;
+    integrityCheck?: Partial<AdmissionPhysicalIntegrityCheck>;
+    notes?: string;
+  }
 ) {
   return apiRequest<{
     success: boolean;
@@ -215,6 +284,227 @@ export async function admitInmateViaApi(
     admission: AdmissionRecord;
     process: JudicialProcess;
   }>('/api/pnap/inmates/admission', { method: 'POST', body: payload });
+}
+
+export async function fetchAdmissionsViaApi() {
+  return apiRequest<{ admissions: AdmissionRecord[] }>('/api/pnap/admissions');
+}
+
+export async function collectAdmissionBiometricsPropertyViaApi(
+  admissionId: string,
+  payload: {
+    clothingItems: string;
+    personalObjects?: string;
+    mobilePhones?: string;
+    cashAoa?: number;
+    propertyItems?: AdmissionPropertyItem[];
+    stateIssuance?: AdmissionStateIssuance;
+    haircutCompleted?: boolean;
+    postHaircutPhotoCaptured?: boolean;
+    rightsBookletDelivered?: boolean;
+    isIlliterateOrNonPortuguese?: boolean;
+    oralTranslationReadConfirmed?: boolean;
+    signedByInmate?: boolean;
+    biometricsCaptured?: boolean;
+    leftProfileCaptured?: boolean;
+    rightProfileCaptured?: boolean;
+    fingerprintCaptured?: boolean;
+    distinguishingMarks?: string;
+    leftProfilePhotoUrl?: string;
+    rightProfilePhotoUrl?: string;
+    postHaircutPhotoUrl?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/admissions/${encodeURIComponent(admissionId)}/biometrics-property`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function assignAdmissionTriageCellViaApi(
+  admissionId: string,
+  payload: {
+    mode: 'ASSIGN_CELL' | 'REQUEST_ISOLATION';
+    pavilionId?: string;
+    blockId?: string;
+    cellId?: string;
+    allocationType?: 'DEFINITIVA' | 'PROVISORIA';
+    provisionalLocationLabel?: string;
+    provisionalReason?: string;
+    directorOverrideReason?: string;
+    isolationReason?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/admissions/${encodeURIComponent(admissionId)}/triage-cell`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function recordAdmissionMedicalExam72hViaApi(
+  admissionId: string,
+  payload: {
+    bloodType?: string;
+    bloodPressure?: string;
+    vitalSigns?: string;
+    personalFamilyHistory?: string;
+    infectiousScreeningResult?: string;
+    physicalMentalAnomalies?: string;
+    pharmacyMedicationDeposited?: boolean;
+    clinicalDiagnosis?: string;
+    chronicDiseases?: string[];
+    prescribedMedication?: string[];
+    mentalHealthNotes?: string;
+    clinicalObservations?: string;
+    triageOutcome?: HealthRecord['triageOutcome'];
+    specialCondition?: AdmissionSpecialMedicalCondition;
+    infectiousRisk?: boolean;
+    suicideRisk?: boolean;
+    mobilityRestricted?: boolean;
+    criminologicalNotes?: string;
+    riskLevel?: 'BAIXO' | 'MEDIO' | 'ALTO' | 'MAXIMO';
+    initialOpinionSummary?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+    healthRecord?: HealthRecord;
+  }>(`/api/pnap/admissions/${encodeURIComponent(admissionId)}/medical-exam`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function homologateAdmissionProcessViaApi(
+  admissionId: string,
+  payload: {
+    action: 'PREPARE_PROCESS' | 'ATTACH_OPINION' | 'HOMOLOGATE';
+    initialOpinionSummary?: string;
+    initialRegime?: 'FECHADO' | 'SEMI_ABERTO' | 'ABERTO';
+    notes?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/admissions/${encodeURIComponent(admissionId)}/homologate`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function registerOriginReturnAdmissionViaApi(payload: {
+  provinceId: ProvinceId;
+  establishmentId: string;
+  fullName: string;
+  matricula?: string;
+  mandateNumber: string;
+  courtName: string;
+  escortingOfficerName: string;
+  escortingOfficerRank?: string;
+  escortingOfficerOrgan?: string;
+  directorReturnOrderRef: string;
+  returnReason: string;
+}) {
+  return apiRequest<{ success: boolean; admission: AdmissionRecord }>(
+    '/api/pnap/admissions/return-origin',
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function recordAdmissionPsychRehabViaApi(
+  admissionId: string,
+  payload:
+    | {
+        mode: 'PSYCHOLOGY';
+        psychicState: PsychicStateClassification;
+        selfHarmRisk: boolean;
+        withdrawalSigns: boolean;
+        psychoticEpisodeSigns: boolean;
+        observations: string;
+        referredToRehabilitation: boolean;
+      }
+    | {
+        mode: 'REHABILITATION';
+        familyEnvironment: string;
+        effectiveEducation: string;
+        workAptitude: string;
+        socioEconomicStatus: string;
+        internalConflictsOrCoDefendants?: string;
+        observationPavilion30DaysConfirmed: boolean;
+        recommendedDefinitiveBlock?: DefinitiveBlockCode;
+        isPrimaryOffender?: boolean;
+        isPregnant8thMonth?: boolean;
+        hasChildUnder3Years?: boolean;
+        mandatorySeparationsApplied?: string[];
+      }
+) {
+  return apiRequest<{ success: boolean; admission: AdmissionRecord; inmate: Inmate }>(
+    `/api/pnap/admissions/${encodeURIComponent(admissionId)}/psych-rehab`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function manageAdmissionCourtOficioViaApi(
+  admissionId: string,
+  payload: {
+    action: 'SEND_OFICIO' | 'REITERATE_15D' | 'RECORD_RESPONSE';
+    oficioNumber?: string;
+    courtConfirmationNotes?: string;
+  }
+) {
+  return apiRequest<{ success: boolean; admission: AdmissionRecord; inmate: Inmate }>(
+    `/api/pnap/admissions/${encodeURIComponent(admissionId)}/court-oficio`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function signObservationConclusionActViaApi(
+  admissionId: string,
+  payload: {
+    summaryNotes: string;
+    signedBySpecialists: boolean;
+    signedByInmate: boolean;
+    sentToProvincialDirectorate: boolean;
+    provincialDispatchRef?: string;
+  }
+) {
+  return apiRequest<{ success: boolean; admission: AdmissionRecord; inmate: Inmate }>(
+    `/api/pnap/admissions/${encodeURIComponent(admissionId)}/observation-act`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function createAdmissionIndividualPlanViaApi(
+  admissionId: string,
+  payload: {
+    recommendedRegime: 'FECHADO' | 'SEMI_ABERTO' | 'ABERTO';
+    workshopOrWork: string;
+    schoolingGradeOrCourse: string;
+    trainingActivities: string;
+    leisureOccupation: string;
+    inmateSignedOrFingerprint: boolean;
+  }
+) {
+  return apiRequest<{ success: boolean; admission: AdmissionRecord; inmate: Inmate }>(
+    `/api/pnap/admissions/${encodeURIComponent(admissionId)}/individual-plan`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function fetchReleasesViaApi() {
+  return apiRequest<{ releases: ReleaseRecord[] }>('/api/pnap/releases');
 }
 
 export async function registerInmateExitViaApi(
@@ -226,10 +516,41 @@ export async function registerInmateExitViaApi(
     exitDate: string;
     destinationProvinceId?: ProvinceId;
     destinationEstablishmentId?: string;
+    transferModality?: TransferModality;
+    destinationAddress?: string;
+    returnDueAt?: string;
+    keepProcessActiveOnProvisional?: boolean;
     notes?: string;
-    approvedByDirector?: boolean;
+    approvedByDirector?: boolean | string;
     extinguishProcessId?: string;
+    chainNextProcess?: boolean;
+    instructOnly?: boolean;
+    workflowMode?: 'NEP_SPLIT' | 'DIRECT';
+    exitChecklist?: ExitChecklistData;
+    escapeData?: Partial<EscapeIncidentData>;
+    deathData?: Partial<DeathRecordData>;
+    licenseData?: ExitLicenseRequestData;
     expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    message: string;
+    record?: ReleaseRecord;
+    pendingApproval?: boolean;
+    inmate: Inmate;
+    transfer?: TransferRecord;
+    movement?: MovementRecord;
+  }>(`/api/pnap/inmates/${inmateId}/exit`, { method: 'POST', body: exitData });
+}
+
+export async function signReleaseGuideViaApi(
+  releaseId: string,
+  payload: {
+    exitChecklist?: ExitChecklistData;
+    delegatedByDirectorRef?: string;
+    chainNextProcess?: boolean;
+    notes?: string;
   }
 ) {
   return apiRequest<{
@@ -237,9 +558,76 @@ export async function registerInmateExitViaApi(
     message: string;
     record: ReleaseRecord;
     inmate: Inmate;
-    transfer?: TransferRecord;
-    movement?: MovementRecord;
-  }>(`/api/pnap/inmates/${inmateId}/exit`, { method: 'POST', body: exitData });
+    movement: MovementRecord;
+  }>(`/api/pnap/releases/${encodeURIComponent(releaseId)}/sign-guide`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function homologateEscapeViaApi(
+  releaseId: string,
+  payload: { pgrPnNoticeRef?: string; notes?: string }
+) {
+  return apiRequest<{
+    success: boolean;
+    message: string;
+    record: ReleaseRecord;
+  }>(`/api/pnap/releases/${encodeURIComponent(releaseId)}/homologate-escape`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function attestDeathMedicalViaApi(
+  releaseId: string,
+  payload: {
+    apparentCause: DeathApparentCause;
+    deathDateTime: string;
+    deathLocationType: 'ESTABELECIMENTO_PRISIONAL' | 'HOSPITAL_EXTERNO';
+    deathLocationDetail: string;
+    attestingDoctorName: string;
+    attestingDoctorOrderNumber: string;
+    healthUnitName: string;
+    deathCertificateNumber: string;
+    prolongedHospitalNaturalDeathConfirmed?: boolean;
+    autopsyDispatchedRef?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    message: string;
+    record: ReleaseRecord;
+  }>(`/api/pnap/releases/${encodeURIComponent(releaseId)}/death-attestation`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function finalizeDeathCommunicationsViaApi(
+  releaseId: string,
+  payload: {
+    familyNotifiedAt: string;
+    familyNotificationChannel: string;
+    familyRecipientName: string;
+    familyRecipientBi: string;
+    familyRecipientSigned: boolean;
+    bodyAndPropertyHandoverRef?: string;
+    courtPgrNoticeRef?: string;
+    civilRegistryNoticeRef?: string;
+    provincialNationalNoticeRef?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    message: string;
+    record: ReleaseRecord;
+    inmate: Inmate;
+    movement: MovementRecord;
+  }>(`/api/pnap/releases/${encodeURIComponent(releaseId)}/death-communications`, {
+    method: 'POST',
+    body: payload
+  });
 }
 
 export async function registerLegalTransitionViaApi(
@@ -252,6 +640,11 @@ export async function registerLegalTransitionViaApi(
     transitDate: string;
     totalSentenceYears: number;
     totalSentenceMonths: number;
+    totalSentenceDays?: number;
+    crimeInadmissivelLc?: boolean;
+    crimeGraveTwoThirds?: boolean;
+    diasDetracao?: number;
+    diasPerdao?: number;
     regime: 'FECHADO' | 'SEMI_ABERTO';
     judgeName?: string;
     notes?: string;
@@ -272,11 +665,24 @@ export async function registerLegalTransitionViaApi(
 export async function recaptureInmateViaApi(
   inmateId: string,
   payload: {
+    provinceId: ProvinceId;
+    establishmentId: string;
+    pavilionId?: string;
+    blockId?: string;
+    cellId?: string;
     documentNumber: string;
     authorityOrEscort: string;
-    establishmentId?: string;
-    cellId?: string;
+    identityValidated?: boolean;
     notes?: string;
+    recaptureData?: Partial<RecaptureStructuredPayload>;
+    newProcess?: {
+      processNumber: string;
+      courtName: string;
+      crimeCategory: string;
+      penalCodeArticle?: string;
+      legalStatus?: Exclude<LegalStatus, 'EXTINTO'>;
+      preventiveWarrantRef?: string;
+    };
     expectedVersion?: number;
   }
 ) {
@@ -284,7 +690,116 @@ export async function recaptureInmateViaApi(
     success: boolean;
     inmate: Inmate;
     movement: MovementRecord;
+    liquidation: SentenceLiquidationRecalculation;
+    documents: RecaptureDocumentsBundle;
   }>(`/api/pnap/inmates/${inmateId}/recapture`, { method: 'POST', body: payload });
+}
+
+export async function flagExtrapenalPassOverdueViaApi(
+  inmateId: string,
+  payload: { notes?: string; expectedVersion?: number } = {}
+) {
+  return apiRequest<{
+    success: boolean;
+    inmate: Inmate;
+    movement: MovementRecord;
+  }>(`/api/pnap/inmates/${encodeURIComponent(inmateId)}/extrapenal-pass/overdue`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function approvePendingExitLicenseViaApi(
+  inmateId: string,
+  payload: {
+    decision: 'APPROVE' | 'REJECT';
+    rejectionReason?: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    message: string;
+    inmate: Inmate;
+    record?: ReleaseRecord;
+    movement?: MovementRecord;
+  }>(`/api/pnap/inmates/${encodeURIComponent(inmateId)}/extrapenal-pass/approve-pending`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function revokeExitLicenseToEscapeViaApi(
+  inmateId: string,
+  payload: {
+    reason: string;
+    revocationBanDays?: number;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    message: string;
+    inmate: Inmate;
+    record: ReleaseRecord;
+    movement: MovementRecord;
+  }>(`/api/pnap/inmates/${encodeURIComponent(inmateId)}/extrapenal-pass/revoke-to-escape`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function expireExitLicensesSweepViaApi(payload?: {
+  provinceId?: ProvinceId;
+  establishmentId?: string;
+}) {
+  return apiRequest<{
+    success: boolean;
+    message: string;
+    checkedCount: number;
+    transitionedCount: number;
+    transitionedInmateIds: string[];
+    errors: Array<{ inmateId: string; message: string }>;
+  }>('/api/pnap/cron/expire-exit-licenses', {
+    method: 'POST',
+    body: payload || {}
+  });
+}
+
+export async function returnFromExtrapenalPassViaApi(
+  inmateId: string,
+  payload: {
+    outcome: 'NO_PRAZO' | 'ATRASO_JUSTIFICADO' | 'APRESENTACAO_VOLUNTARIA' | 'CAPTURA';
+    provinceId: ProvinceId;
+    establishmentId: string;
+    pavilionId?: string;
+    blockId?: string;
+    cellId?: string;
+    documentNumber: string;
+    authorityOrEscort: string;
+    identityValidated?: boolean;
+    justificationReason?: string;
+    justificationProofRef?: string;
+    directorApproved?: boolean;
+    notes?: string;
+    newProcess?: {
+      processNumber: string;
+      courtName: string;
+      crimeCategory: string;
+      penalCodeArticle?: string;
+      legalStatus?: Exclude<LegalStatus, 'EXTINTO'>;
+    };
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    inmate: Inmate;
+    movement: MovementRecord;
+  }>(`/api/pnap/inmates/${encodeURIComponent(inmateId)}/extrapenal-pass/return`, {
+    method: 'POST',
+    body: payload
+  });
 }
 
 // --- PROCESSOS JUDICIAIS MÚLTIPLOS ---
@@ -304,8 +819,20 @@ export async function addJudicialProcessViaApi(
     crimeCategory: string;
     penalCodeArticle?: string;
     legalStatus?: JudicialProcess['legalStatus'];
+    processPhaseStatus?: ProcessPhaseStatus;
+    initialDetentionDate?: string;
+    especialComplexidade?: boolean;
+    maxAbstractPenaltyYears?: number;
+    complexityDispatchRef?: string;
+    crimeInadmissivelLc?: boolean;
+    crimeGraveTwoThirds?: boolean;
     totalSentenceYears?: number;
     totalSentenceMonths?: number;
+    totalSentenceDays?: number;
+    diasDetracao?: number;
+    detractionIntervals?: DetentionInterval[];
+    diasPerdao?: number;
+    startDate?: string;
     expectedVersion?: number;
   }
 ) {
@@ -335,16 +862,196 @@ export async function extinguishJudicialProcessViaApi(
   });
 }
 
+export async function advanceProcessPhaseViaApi(
+  inmateId: string,
+  processId: string,
+  payload: {
+    targetMilestone?: ProcessMilestoneTarget;
+    maintenanceDispatchRef?: string;
+    excessJudgeDecisionRef?: string;
+    excessOficioRef?: string;
+    especialComplexidade?: boolean;
+    maxAbstractPenaltyYears?: number;
+    complexityDispatchRef?: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    inmate: Inmate;
+    process: JudicialProcess;
+    message: string;
+  }>(
+    `/api/pnap/inmates/${encodeURIComponent(inmateId)}/processes/${encodeURIComponent(processId)}/advance-phase`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function applySentenceAdjustmentViaApi(
+  inmateId: string,
+  processId: string,
+  payload: {
+    addPerdaoDays?: number;
+    addDetractionDays?: number;
+    detractionInterval?: DetentionInterval;
+    crimeInadmissivelLc?: boolean;
+    crimeGraveTwoThirds?: boolean;
+    dispatchRef: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    inmate: Inmate;
+    process: JudicialProcess;
+    message: string;
+  }>(
+    `/api/pnap/inmates/${encodeURIComponent(inmateId)}/processes/${encodeURIComponent(processId)}/adjust-liquidation`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function registerCumuloJuridicoViaApi(
+  inmateId: string,
+  payload: {
+    selectedProcessIds: string[];
+    newProcessNumber: string;
+    courtName: string;
+    judgeName?: string;
+    acordaoNumber: string;
+    penaUnicaAnos: number;
+    penaUnicaMeses: number;
+    penaUnicaDias?: number;
+    crimeInadmissivelLc?: boolean;
+    crimeGraveTwoThirds?: boolean;
+    startDate?: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    inmate: Inmate;
+    cumuloProcess: JudicialProcess;
+    message: string;
+  }>(`/api/pnap/inmates/${encodeURIComponent(inmateId)}/processes/cumulo`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
 // --- TRANSFERÊNCIA EM DUAS ETAPAS & MOVIMENTAÇÕES TEMPORÁRIAS ---
 
 export async function fetchTransfersViaApi() {
   return apiRequest<{ transfers: TransferRecord[] }>('/api/pnap/transfers');
 }
 
+export async function requestTransferViaApi(payload: {
+  inmateId: string;
+  destinationProvinceId: ProvinceId;
+  destinationEstablishmentId: string;
+  transferModality?: TransferModality;
+  legalReason?: TransferLegalReason;
+  determiningAuthority?: TransferDeterminingAuthority;
+  dispatchReferenceNumber?: string;
+  dispatchDocumentName?: string;
+  dispatchDocumentUrl?: string;
+  justification: string;
+  bulletinAttached: boolean;
+  bulletinSummary?: string;
+  escortPlan: TransferEscortPlan;
+}) {
+  return apiRequest<{
+    success: boolean;
+    transfer: TransferRecord;
+    inmate: Inmate;
+  }>('/api/pnap/transfers/request', {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function approveTransferViaApi(
+  transferId: string,
+  payload: {
+    decision: 'APPROVE' | 'REJECT';
+    dispatchOrderNumber?: string;
+    rejectedReason?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    transfer: TransferRecord;
+    inmate?: Inmate;
+  }>(`/api/pnap/transfers/${encodeURIComponent(transferId)}/approve`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function issueMarchingOrderViaApi(
+  transferId: string,
+  payload: {
+    guiaMarchaNumber?: string;
+    routeNotes?: string;
+    originCheckout?: TransferOriginCheckoutData;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    transfer: TransferRecord;
+    inmate?: Inmate;
+  }>(`/api/pnap/transfers/${encodeURIComponent(transferId)}/marching-order`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function physicalExitTransferViaApi(
+  transferId: string,
+  payload: {
+    exitDate?: string;
+    gateNotes?: string;
+    escortLeaderName?: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    inmate: Inmate;
+    transfer: TransferRecord;
+    movement: MovementRecord;
+  }>(`/api/pnap/transfers/${encodeURIComponent(transferId)}/physical-exit`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function registerTransferIncidentViaApi(
+  transferId: string,
+  payload: {
+    type: TransferRouteIncident['type'];
+    severity: TransferRouteIncident['severity'];
+    location?: string;
+    description: string;
+    actionsTaken: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    transfer: TransferRecord;
+    incident: TransferRouteIncident;
+    inmate?: Inmate;
+  }>(`/api/pnap/transfers/${encodeURIComponent(transferId)}/incident`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
 export async function dispatchTransferViaApi(payload: {
   inmateId: string;
   destinationProvinceId: ProvinceId;
   destinationEstablishmentId: string;
+  transferModality?: TransferModality;
   documentNumber: string;
   securityEscort: string;
   justification: string;
@@ -364,7 +1071,10 @@ export async function dispatchTransferViaApi(payload: {
 export async function receiveTransferViaApi(
   transferId: string,
   payload: {
+    targetPavilionId?: string;
+    targetBlockId?: string;
     targetCellId?: string;
+    checkInVerification?: TransferCheckInVerification;
     notes?: string;
     expectedVersion?: number;
   }
@@ -380,6 +1090,21 @@ export async function receiveTransferViaApi(
   });
 }
 
+export async function fetchMovementsViaApi(params?: {
+  inmateId?: string;
+  provinceId?: ProvinceId;
+  category?: MovementOperationCategory;
+  limit?: number;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.inmateId) qs.set('inmateId', params.inmateId);
+  if (params?.provinceId) qs.set('provinceId', params.provinceId);
+  if (params?.category) qs.set('category', params.category);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiRequest<{ movements: MovementRecord[] }>(`/api/pnap/movements${suffix}`);
+}
+
 export async function fetchInmateMovementsViaApi(inmateId: string) {
   return apiRequest<{ inmateId: string; movements: MovementRecord[] }>(
     `/api/pnap/inmates/${inmateId}/movements`
@@ -391,7 +1116,12 @@ export async function registerMovementViaApi(
   payload: {
     type: Extract<
       MovementType,
-      'SAIDA_DILIGENCIA' | 'RETORNO_DILIGENCIA' | 'HOSPITALIZACAO_EXTERNA' | 'RETORNO_HOSPITAL'
+      | 'SAIDA_DILIGENCIA'
+      | 'RETORNO_DILIGENCIA'
+      | 'HOSPITALIZACAO_EXTERNA'
+      | 'RETORNO_HOSPITAL'
+      | 'SAIDA_ATIVIDADE_PRODUTIVA'
+      | 'RETORNO_ATIVIDADE_PRODUTIVA'
     >;
     documentNumber: string;
     authorityOrEscort: string;
@@ -405,6 +1135,238 @@ export async function registerMovementViaApi(
     inmate: Inmate;
     movement: MovementRecord;
   }>(`/api/pnap/inmates/${inmateId}/movements`, { method: 'POST', body: payload });
+}
+
+export async function relocateInmateCellViaApi(
+  inmateId: string,
+  payload: {
+    targetPavilionId?: string;
+    targetBlockId?: string;
+    targetCellId?: string;
+    allocationType?: 'DEFINITIVA' | 'PROVISORIA';
+    provisionalLocationLabel?: string;
+    provisionalReason?: string;
+    documentNumber: string;
+    authorityOrEscort: string;
+    reason?: string;
+    notes?: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    inmate: Inmate;
+    movement: MovementRecord;
+    capacityWarning?: string;
+  }>(`/api/pnap/inmates/${encodeURIComponent(inmateId)}/relocate-cell`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function executeInternalMovementViaApi(
+  inmateId: string,
+  payload: {
+    movInternaTipo: InternalMovementType;
+    targetPavilionId?: string;
+    targetBlockId?: string;
+    targetCellId?: string;
+    targetRegime?: PrisonRegime;
+    rehabOpinion?: 'FAVORAVEL' | 'NEUTRO' | 'DESFAVORAVEL';
+    dispatchRef?: string;
+    directorYoungAdultOverride?: boolean;
+    directorOverrideReason?: string;
+    isolationAction?: 'ENTRADA' | 'SAIDA';
+    isolationCaseRef?: string;
+    isolationMaxDays?: number;
+    isolationEndReason?: string;
+    allocationType?: 'DEFINITIVA' | 'PROVISORIA';
+    provisionalLocationLabel?: string;
+    provisionalReason?: string;
+    documentNumber: string;
+    authorityOrEscort: string;
+    reason?: string;
+    notes?: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    inmate: Inmate;
+    movement: MovementRecord;
+    capacityWarning?: string;
+  }>(`/api/pnap/inmates/${encodeURIComponent(inmateId)}/internal-movement`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+// --- MÓDULO CONDUÇÕES EXTERNAS & ESCOLTAS (LEI N.º 8/08 & DEC. EXEC. 272/16) ---
+
+export async function fetchExternalConductionsViaApi(params?: {
+  provinceId?: ProvinceId;
+  establishmentId?: string;
+  date?: string;
+  status?: ExternalConductionStatus;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.provinceId) qs.set('provinceId', params.provinceId);
+  if (params?.establishmentId) qs.set('establishmentId', params.establishmentId);
+  if (params?.date) qs.set('date', params.date);
+  if (params?.status) qs.set('status', params.status);
+  const query = qs.toString();
+  return apiRequest<{ conductions: ExternalConductionRecord[] }>(
+    `/api/pnap/conducoes-externas${query ? `?${query}` : ''}`
+  );
+}
+
+export async function createExternalConductionViaApi(payload: {
+  furIds: string[];
+  tipo: ExternalConductionType;
+  urgencia: boolean;
+  medicalPostAttestedBy?: string;
+  destinoEntidade: string;
+  documentoRequisitorioRef?: string;
+  documentoRequisitorioFileUrl?: string;
+  dataHoraSaidaPrevista: string;
+  dataHoraRetornoPrevista: string;
+  nivelRiscoEscolta: EscortRiskLevel;
+  despAcionada?: boolean;
+  chefeEscoltaId: string;
+  chefeEscoltaName?: string;
+  agentesEscoltaIds: string[];
+  agentesEscoltaNames?: string[];
+  viaturas: ExternalConductionVehicle[];
+  armamentoEquipamento?: Partial<ExternalConductionEquipment>;
+  separacaoViaturaConfirmada?: boolean;
+}) {
+  return apiRequest<{
+    success: boolean;
+    conduction: ExternalConductionRecord;
+    alerts: string[];
+  }>('/api/pnap/conducoes-externas', {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function authorizeExternalConductionViaApi(
+  conducaoId: string,
+  notes?: string
+) {
+  return apiRequest<{
+    success: boolean;
+    conduction: ExternalConductionRecord;
+  }>(`/api/pnap/conducoes-externas/${encodeURIComponent(conducaoId)}/authorize`, {
+    method: 'POST',
+    body: { notes }
+  });
+}
+
+export async function departExternalConductionViaApi(conducaoId: string) {
+  return apiRequest<{
+    success: boolean;
+    conduction: ExternalConductionRecord;
+    inmates: Inmate[];
+    movements: MovementRecord[];
+  }>(`/api/pnap/conducoes-externas/${encodeURIComponent(conducaoId)}/depart`, {
+    method: 'POST',
+    body: {}
+  });
+}
+
+export async function hospitalizeExternalConductionViaApi(
+  conducaoId: string,
+  payload: {
+    hospitalUnitName?: string;
+    hospitalAdmissionRef?: string;
+    agentesGuardaHospitalIds: string[];
+    agentesGuardaHospitalNames?: string[];
+    turnoLabel?: string;
+    notes?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    conduction: ExternalConductionRecord;
+    inmates: Inmate[];
+    movements: MovementRecord[];
+  }>(`/api/pnap/conducoes-externas/${encodeURIComponent(conducaoId)}/hospitalize`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function registerHospitalGuardShiftViaApi(
+  conducaoId: string,
+  payload: {
+    turnoLabel: string;
+    agentesGuardaHospitalIds: string[];
+    agentesGuardaHospitalNames?: string[];
+    notes?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    conduction: ExternalConductionRecord;
+  }>(`/api/pnap/conducoes-externas/${encodeURIComponent(conducaoId)}/hospital-shift`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function concludeExternalConductionViaApi(
+  conducaoId: string,
+  payload: {
+    resultadoDiligencia: string;
+    personalSearchOnReturnConfirmed: boolean;
+    judicialSituationChanged?: boolean;
+    returnNotes?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    conduction: ExternalConductionRecord;
+    inmates: Inmate[];
+    movements: MovementRecord[];
+  }>(`/api/pnap/conducoes-externas/${encodeURIComponent(conducaoId)}/return`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function registerExternalConductionEscapeViaApi(
+  conducaoId: string,
+  payload: {
+    escapedFurIds?: string[];
+    occurredAt?: string;
+    exactLocation: string;
+    circumstancesAndMeans: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    conduction: ExternalConductionRecord;
+    inmates: Inmate[];
+    releases: ReleaseRecord[];
+    movements: MovementRecord[];
+  }>(`/api/pnap/conducoes-externas/${encodeURIComponent(conducaoId)}/escape`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function cancelExternalConductionViaApi(
+  conducaoId: string,
+  reason: string
+) {
+  return apiRequest<{
+    success: boolean;
+    conduction: ExternalConductionRecord;
+  }>(`/api/pnap/conducoes-externas/${encodeURIComponent(conducaoId)}/cancel`, {
+    method: 'POST',
+    body: { reason }
+  });
 }
 
 // --- MÓDULOS SETORIAIS (FASE 3: SAÚDE, REABILITAÇÃO, INCIDENTES, VISITAS, CATÁLOGOS) ---
@@ -453,10 +1415,18 @@ export async function updateRehabilitationViaApi(
     conductClassification?: Inmate['rehabilitation']['conductClassification'];
     riskLevel?: Inmate['rehabilitation']['riskLevel'];
     cellCompatibilityFlags?: string[];
+    rehabOpinion?: Inmate['rehabilitation']['rehabOpinion'];
+    rehabOpinionNotes?: string;
+    coarguidosIds?: string[];
+    inimigosDeclaradosIds?: string[];
+    youngAdultAdultCellOverride?: boolean;
+    youngAdultOverrideReason?: string;
     reintegrationPlanStatus?: Inmate['postInstitutional']['reintegrationPlanStatus'];
     familyShelterConfirmed?: boolean;
     assignedSocialWorker?: string;
     vocationalRecommendation?: string;
+    targetPavilionId?: string;
+    targetBlockId?: string;
     targetCellId?: string;
     securityOverride?: boolean;
     expectedVersion?: number;

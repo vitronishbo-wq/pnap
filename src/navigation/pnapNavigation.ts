@@ -1,12 +1,10 @@
+import { isDevLabEnvironment } from '../utils/envGuard';
 import type { UserRole } from '../types/pnap';
 
-export type PrimaryOperationalId = 'entrada_saida' | 'transicao' | 'visitas' | 'consulta';
+export type PrimaryOperationalId = 'movimentacao' | 'visitas' | 'ocorrencias';
 
 export type SecondaryOperationalId =
-  | 'movimentacoes'
-  | 'transferencias'
   | 'espolio'
-  | 'ocorrencias'
   | 'saude'
   | 'reabilitacao'
   | 'controlo_penal'
@@ -14,7 +12,8 @@ export type SecondaryOperationalId =
   | 'relatorios'
   | 'alertas'
   | 'agenda'
-  | 'documentos';
+  | 'documentos'
+  | 'laboratorio_arquivos';
 
 export type OperationalViewId = 'home' | PrimaryOperationalId | SecondaryOperationalId;
 
@@ -65,16 +64,11 @@ export interface AdminSectionMeta {
 
 export const PRIMARY_OPERATIONAL_MODULES: PrimaryModuleMeta[] = [
   {
-    id: 'entrada_saida',
-    label: 'Entrada-Saída',
-    shortLabel: 'Entrada/Saída',
-    description: 'Novo internamento, identificação na FUR e saída definitiva autorizada.'
-  },
-  {
-    id: 'transicao',
-    label: 'Transição Penal',
-    shortLabel: 'Transição',
-    description: 'Alteração do estatuto jurídico de detido preventivo para condenado.'
+    id: 'movimentacao',
+    label: 'Movimentação',
+    shortLabel: 'Movimentação',
+    description:
+      'Entradas, saídas, transferências, deslocações externas, movimentos internos, passes, retornos e situação jurídico-penal.'
   },
   {
     id: 'visitas',
@@ -83,10 +77,10 @@ export const PRIMARY_OPERATIONAL_MODULES: PrimaryModuleMeta[] = [
     description: 'Visitantes autorizados, portaria, check-in/out e restrições.'
   },
   {
-    id: 'consulta',
-    label: 'Consulta',
-    shortLabel: 'Consultar',
-    description: 'Pesquisa por matrícula, nome, BI ou unidade e abertura da FUR.'
+    id: 'ocorrencias',
+    label: 'Ocorrências',
+    shortLabel: 'Ocorrências',
+    description: 'Participação de incidentes operacionais, segurança e encaminhamento disciplinar na FUR.'
   }
 ];
 
@@ -99,30 +93,6 @@ export const SECONDARY_GROUP_LABELS: Record<SecondaryGroupId, string> = {
 export const SECONDARY_OPERATIONAL_MODULES: SecondaryModuleMeta[] = [
   // Grupo A — Operações Complementares
   {
-    id: 'movimentacoes',
-    group: 'operacoes_complementares',
-    label: 'Movimentações',
-    subtitle: 'Movimentos internos e diligências externas',
-    status: 'INTEGRATED_FUR',
-    responsibilities: [
-      'Saídas temporárias para Tribunal, PGR ou Hospital externo',
-      'Controlo de escolta e reserva automática de vaga/cela',
-      'Registo de retorno à unidade prisional'
-    ]
-  },
-  {
-    id: 'transferencias',
-    group: 'operacoes_complementares',
-    label: 'Transferências',
-    subtitle: 'Origem, trânsito e receção entre unidades',
-    status: 'INTEGRATED_FLOW',
-    responsibilities: [
-      'Etapa 1: Despacho e guia de condução na unidade de origem',
-      'Monitorização em trânsito (EM_TRANSITO_TRANSFERENCIA)',
-      'Etapa 2: Conferência física e receção na unidade de destino'
-    ]
-  },
-  {
     id: 'espolio',
     group: 'operacoes_complementares',
     label: 'Espólio',
@@ -132,18 +102,6 @@ export const SECONDARY_OPERATIONAL_MODULES: SecondaryModuleMeta[] = [
       'Inventário de entrada e termo de depósito',
       'Custódia de valores e objetos retidos',
       'Devolução em caso de transferência ou soltura'
-    ]
-  },
-  {
-    id: 'ocorrencias',
-    group: 'operacoes_complementares',
-    label: 'Ocorrências',
-    subtitle: 'Registos de incidentes operacionais',
-    status: 'INTEGRATED_FUR',
-    responsibilities: [
-      'Participação de incidentes internos e tentativas de evasão',
-      'Registo de providências imediatas de segurança',
-      'Encaminhamento para processo disciplinar'
     ]
   },
 
@@ -245,8 +203,27 @@ export const SECONDARY_OPERATIONAL_MODULES: SecondaryModuleMeta[] = [
       'Mandados de condução, acórdãos e alvarás de soltura',
       'Rastreabilidade de emissão e registo'
     ]
+  },
+  {
+    id: 'laboratorio_arquivos',
+    group: 'informacao_acompanhamento',
+    label: 'Lab. Arquivos (DEV)',
+    subtitle: 'Sandbox de testes 9 categorias e 12 cenários',
+    status: 'INTEGRATED_FLOW',
+    responsibilities: [
+      'Massa sintética isolada em memória (50 FURs nas 21 províncias)',
+      'Consulta prévia nacional com classificação EXATA/PROVÁVEL/DUVIDOSA',
+      'Execução dos 12 cenários sem impacto na base oficial'
+    ]
   }
 ];
+
+export function getVisibleSecondaryModules(): SecondaryModuleMeta[] {
+  const showDevLab = isDevLabEnvironment();
+  return SECONDARY_OPERATIONAL_MODULES.filter(
+    (m) => m.id !== 'laboratorio_arquivos' || showDevLab
+  );
+}
 
 export const ADMIN_GROUP_LABELS: Record<AdminGroupId, string> = {
   navegacao: 'NAVEGAÇÃO'

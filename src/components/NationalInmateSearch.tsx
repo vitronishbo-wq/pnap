@@ -1,11 +1,19 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { NationalInmateIndexItem, UserRole } from '../types/pnap';
-import { NATIONAL_INMATE_INDEX } from '../data/mockPnapData';
+import { NATIONAL_INMATE_INDEX, PROVINCES_DATA } from '../data/mockPnapData';
+import { pnapStore } from '../services/pnapStore';
 import { fetchNationalIndexViaApi } from '../services/apiClient';
+import {
+  filterAndRankNationalIndex,
+  inmateToNationalIndexItem,
+  isPassOverdue,
+  resolveIndexCustodyState,
+  type SearchCategory
+} from '../utils/inmateSearch';
+import { ModalBackButton } from './shared/ModalBackButton';
 import {
   Search,
   MapPin,
-  Shield,
   User,
   Phone,
   Home,
@@ -21,35 +29,70 @@ interface NationalInmateSearchProps {
   currentUserRole: UserRole;
   currentUserProvince: string;
   apiActive?: boolean;
+  initialSearchTerm?: string;
   onOpenInmateDossier: (inmateId: string) => void;
   onRequestTransfer: (inmate: NationalInmateIndexItem) => void;
   onClose?: () => void;
 }
 
+const SEARCH_CHIPS: Array<{ id: SearchCategory; label: string }> = [
+  { id: 'all', label: 'Tudo' },
+  { id: 'name', label: 'Nome' },
+  { id: 'matricula', label: 'Matrícula' },
+  { id: 'bi', label: 'ID / BI' },
+  { id: 'process', label: 'Processo' },
+  { id: 'visitor', label: 'Visitante' },
+  { id: 'parent', label: 'Parente' },
+  { id: 'phone', label: 'Telefone' },
+  { id: 'neighborhood', label: 'Bairro' },
+  { id: 'province', label: 'Província' },
+  { id: 'crime', label: 'Crime' },
+  { id: 'pavilion', label: 'Pavilhão / Cela' }
+];
+
 export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
   currentUserRole,
   currentUserProvince,
   apiActive = false,
+  initialSearchTerm = '',
   onOpenInmateDossier,
   onRequestTransfer,
   onClose
 }) => {
-  const [searchTerm, setSearchTerm] = useState('');
-  const [selectedFilterCategory, setSelectedFilterCategory] = useState<'all' | 'name' | 'matricula' | 'bi' | 'parent' | 'phone' | 'neighborhood' | 'province' | 'crime' | 'pavilion'>('all');
+  const [searchTerm, setSearchTerm] = useState(initialSearchTerm);
+  const [selectedFilterCategory, setSelectedFilterCategory] = useState<SearchCategory>('all');
   const [liveResults, setLiveResults] = useState<NationalInmateIndexItem[] | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [storeTick, setStoreTick] = useState(0);
+
+  useEffect(() => {
+    return pnapStore.subscribe(() => setStoreTick((t) => t + 1));
+  }, []);
 
   useEffect(() => {
     if (!apiActive) {
       setLiveResults(null);
+      setSearchError(null);
       return;
     }
     let mounted = true;
     const timer = setTimeout(() => {
-      fetchNationalIndexViaApi(searchTerm, selectedFilterCategory)
+      setSearchError(null);
+      fetchNationalIndexViaApi({
+        q: searchTerm,
+        category: selectedFilterCategory,
+        limit: 50
+      })
         .then((res) => {
           if (mounted) setLiveResults(res.results);
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (mounted) {
+            setSearchError(
+              err instanceof Error ? err.message : 'Erro ao consultar o índice nacional no servidor.'
+            );
+          }
+        });
     }, 200);
     return () => {
       mounted = false;
@@ -57,48 +100,30 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
     };
   }, [apiActive, searchTerm, selectedFilterCategory]);
 
-  // Motor de busca federado multi-critério sobre o nationalInmateIndex
-  const filteredInmates = useMemo(() => {
-    if (liveResults !== null) return liveResults;
-    if (!searchTerm.trim()) return NATIONAL_INMATE_INDEX;
-
-    const term = searchTerm.toLowerCase().trim();
-
-    return NATIONAL_INMATE_INDEX.filter((inmate) => {
-      const matchName = inmate.fullName.toLowerCase().includes(term) || (inmate.alias && inmate.alias.toLowerCase().includes(term));
-      const matchMatricula = inmate.matricula.toLowerCase().includes(term);
-      const matchBi = inmate.biNumber.toLowerCase().includes(term);
-      const matchParent = inmate.parentName.toLowerCase().includes(term) || inmate.emergencyContactName.toLowerCase().includes(term);
-      const matchPhone = inmate.emergencyPhone.toLowerCase().includes(term);
-      const matchNeighborhood = inmate.neighborhood.toLowerCase().includes(term);
-      const matchProvince = inmate.provinceName.toLowerCase().includes(term) || inmate.provinceId.toLowerCase().includes(term);
-      const matchCrime = inmate.crimeCategory.toLowerCase().includes(term) || inmate.penalCodeArticle.toLowerCase().includes(term);
-      const matchPavilion = inmate.pavilionName.toLowerCase().includes(term) || inmate.cellCode.toLowerCase().includes(term);
-
-      if (selectedFilterCategory === 'name') return matchName;
-      if (selectedFilterCategory === 'matricula') return matchMatricula;
-      if (selectedFilterCategory === 'bi') return matchBi;
-      if (selectedFilterCategory === 'parent') return matchParent;
-      if (selectedFilterCategory === 'phone') return matchPhone;
-      if (selectedFilterCategory === 'neighborhood') return matchNeighborhood;
-      if (selectedFilterCategory === 'province') return matchProvince;
-      if (selectedFilterCategory === 'crime') return matchCrime;
-      if (selectedFilterCategory === 'pavilion') return matchPavilion;
-
-      // 'all' busca em qualquer um dos campos
-      return (
-        matchName ||
-        matchMatricula ||
-        matchBi ||
-        matchParent ||
-        matchPhone ||
-        matchNeighborhood ||
-        matchProvince ||
-        matchCrime ||
-        matchPavilion
-      );
+  // Motor de busca federado multi-critério (combina FURs em memória + Índice Nacional)
+  const localFiltered = useMemo(() => {
+    const mergedById = new Map<string, NationalInmateIndexItem>();
+    NATIONAL_INMATE_INDEX.forEach((item) => {
+      mergedById.set(item.inmateId, item);
     });
-  }, [liveResults, searchTerm, selectedFilterCategory]);
+    pnapStore.getInmates().forEach((inm) => {
+      const estList = pnapStore.getEstablishments(inm.provinceId);
+      const estName =
+        estList.find((e) => e.establishmentId === inm.establishmentId)?.name ||
+        inm.establishmentId;
+      const provName = PROVINCES_DATA[inm.provinceId]?.name || inm.provinceId;
+      mergedById.set(inm.inmateId, inmateToNationalIndexItem(inm, estName, provName));
+    });
+
+    return filterAndRankNationalIndex(Array.from(mergedById.values()), {
+      q: searchTerm,
+      category: selectedFilterCategory,
+      custodyScope: 'ALL',
+      limit: 60
+    }).results;
+  }, [storeTick, searchTerm, selectedFilterCategory]);
+
+  const filteredInmates = liveResults !== null ? liveResults : localFiltered;
 
   // Checar se o utilizador tem jurisdição direta ou é consulta transversal
   const isDirectJurisdiction = (inmate: NationalInmateIndexItem) => {
@@ -127,30 +152,7 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
           </div>
         </div>
 
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-slate-400 hover:text-white text-xs bg-slate-800/80 px-3 py-1.5 rounded-xl border border-slate-700"
-          >
-            Fechar
-          </button>
-        )}
-      </div>
-
-      {/* Informativo de Jurisdição Ativa */}
-      <div className="mb-4 bg-blue-950/60 border border-blue-800/60 p-3 rounded-2xl flex items-start gap-2.5 text-xs">
-        <Shield className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
-        <div className="text-slate-300">
-          <strong className="text-white">Perfil Ativo: </strong>
-          {currentUserRole === 'CENTRAL_ADMIN' ? (
-            <span className="text-emerald-400 font-semibold">Administração Geral (Acesso Completo Nacional)</span>
-          ) : (
-            <span>
-              Comando Provincial de <strong className="text-blue-300 capitalize">{currentUserProvince}</strong>. Pode pesquisar reclusos em qualquer província (como Huambo ou Benguela) por Nome, Matrícula, ID, Parente, Telefone, Bairro, Crime ou Pavilhão.
-            </span>
-          )}
-        </div>
+        {onClose && <ModalBackButton onClick={onClose} label="Voltar" />}
       </div>
 
       {/* Caixa de Pesquisa Principal */}
@@ -162,14 +164,14 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
           type="text"
           value={searchTerm}
           onChange={(e) => setSearchTerm(e.target.value)}
-          placeholder="Pesquisar por Nome, Matrícula (ex: HB-2024-0312), ID, Parente, Telefone, Bairro, Província, Crime..."
-          className="w-full bg-[#10233f] border border-blue-800/60 rounded-2xl pl-10 pr-4 py-3 text-sm text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+          placeholder="Pesquisar por Nome, Matrícula, BI, Processo, Visitante, Parente, Telefone, Bairro, Cela..."
+          className="w-full bg-[#10233f] border border-blue-800/60 rounded-2xl pl-10 pr-16 py-3 text-sm text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
         />
         {searchTerm && (
           <button
             type="button"
             onClick={() => setSearchTerm('')}
-            className="absolute inset-y-0 right-0 pr-3 flex items-center text-xs text-slate-400 hover:text-white"
+            className="absolute inset-y-0 right-0 pr-3 flex items-center text-xs text-slate-400 hover:text-white cursor-pointer"
           >
             Limpar
           </button>
@@ -177,27 +179,16 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
       </div>
 
       {/* Filtros Rápidos por Critério */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-2 text-xs scrollbar-none mb-4">
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-2 text-xs scrollbar-none mb-3">
         <span className="text-slate-400 flex items-center gap-1 pr-1 font-medium">
           <Filter className="w-3 h-3 text-blue-400" /> Filtro:
         </span>
-        {[
-          { id: 'all', label: 'Tudo' },
-          { id: 'name', label: 'Nome' },
-          { id: 'matricula', label: 'Matrícula' },
-          { id: 'bi', label: 'ID / BI' },
-          { id: 'parent', label: 'Parente' },
-          { id: 'phone', label: 'Telefone' },
-          { id: 'neighborhood', label: 'Bairro' },
-          { id: 'province', label: 'Província' },
-          { id: 'crime', label: 'Crime' },
-          { id: 'pavilion', label: 'Pavilhão' }
-        ].map((item) => (
+        {SEARCH_CHIPS.map((item) => (
           <button
             key={item.id}
             type="button"
-            onClick={() => setSelectedFilterCategory(item.id as any)}
-            className={`px-2.5 py-1 rounded-xl whitespace-nowrap transition-all font-medium ${
+            onClick={() => setSelectedFilterCategory(item.id)}
+            className={`px-2.5 py-1 rounded-xl whitespace-nowrap transition-all font-medium cursor-pointer ${
               selectedFilterCategory === item.id
                 ? 'bg-blue-600 text-white shadow-sm'
                 : 'bg-[#132847] text-slate-300 hover:bg-[#1a355d] border border-blue-900/50'
@@ -207,6 +198,13 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
           </button>
         ))}
       </div>
+
+      {searchError && (
+        <div className="mb-3 bg-amber-950/70 border border-amber-700/60 text-amber-200 px-3 py-2 rounded-xl text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{searchError} (a apresentar índice local em cache)</span>
+        </div>
+      )}
 
       {/* Resultados da Busca */}
       <div className="space-y-3">
@@ -222,13 +220,14 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
             <AlertCircle className="w-8 h-8 text-amber-400 mx-auto mb-2" />
             <h4 className="text-sm font-bold text-white">Nenhum registo encontrado</h4>
             <p className="text-xs text-slate-400 max-w-sm mx-auto mt-1">
-              Verifique a grafia do nome, número de matrícula ou tente filtrar apenas pelo bairro ou província.
+              Verifique a grafia ou combine termos como nome, matrícula, cela, processo ou visitante.
             </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {filteredInmates.map((inmate) => {
               const hasDirectAccess = isDirectJurisdiction(inmate);
+              const custodyState = resolveIndexCustodyState(inmate);
 
               return (
                 <div
@@ -242,14 +241,14 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
                   {/* Topo do Card */}
                   <div>
                     <div className="flex items-start justify-between gap-2 mb-2">
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
                         <img
                           src={inmate.photoUrl}
                           alt={inmate.fullName}
                           className="w-11 h-11 rounded-xl object-cover border border-slate-700 shrink-0"
                         />
-                        <div>
-                          <h3 className="text-sm font-bold text-white leading-tight">
+                        <div className="min-w-0">
+                          <h3 className="text-sm font-bold text-white leading-tight truncate">
                             {inmate.fullName}
                           </h3>
                           {inmate.alias && (
@@ -257,14 +256,14 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
                               Alcunha: &quot;{inmate.alias}&quot;
                             </span>
                           )}
-                          <div className="text-[11px] text-slate-400 font-mono">
-                            {inmate.matricula} · BI: {inmate.biNumber}
+                          <div className="text-[11px] text-slate-400 font-mono truncate">
+                            {inmate.matricula} · BI: {inmate.biNumber || 'N/D'}
                           </div>
                         </div>
                       </div>
 
-                      {/* Badge de Jurisdição */}
-                      <div>
+                      {/* Badges de Jurisdição + Custódia */}
+                      <div className="flex flex-col items-end gap-1 shrink-0">
                         {hasDirectAccess ? (
                           <span className="text-[10px] bg-blue-950 text-blue-300 border border-blue-700 px-2 py-0.5 rounded-full font-semibold flex items-center gap-1">
                             <CheckCircle className="w-3 h-3 text-emerald-400" />
@@ -274,6 +273,45 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
                           <span className="text-[10px] bg-purple-950 text-purple-300 border border-purple-700 px-2 py-0.5 rounded-full font-semibold flex items-center gap-1">
                             <Lock className="w-3 h-3 text-purple-400" />
                             {inmate.provinceName} (Externa)
+                          </span>
+                        )}
+                        <span
+                          className={`text-[9px] border px-2 py-0.5 rounded-full font-bold ${
+                            custodyState === 'ATIVO_NA_UNIDADE'
+                              ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
+                              : custodyState === 'EVADIDO'
+                              ? 'bg-rose-950 text-rose-300 border-rose-700'
+                              : custodyState === 'EM_PASSE_EXTRAPENAL'
+                              ? 'bg-amber-950 text-amber-300 border-amber-700'
+                              : custodyState === 'NAO_RETORNADO_PASSE'
+                              ? 'bg-orange-950 text-orange-300 border-orange-600'
+                              : custodyState === 'LIBERTADO'
+                              ? 'bg-blue-950 text-blue-300 border-blue-700'
+                              : custodyState === 'FALECIDO'
+                              ? 'bg-slate-900 text-slate-300 border-slate-600'
+                              : 'bg-purple-950 text-purple-300 border-purple-700'
+                          }`}
+                        >
+                          {custodyState}
+                        </span>
+                        {(custodyState === 'EM_PASSE_EXTRAPENAL' ||
+                          custodyState === 'NAO_RETORNADO_PASSE') &&
+                          inmate.passDueAt && (
+                            <span
+                              className={`text-[9px] font-bold px-2 py-0.5 rounded border ${
+                                isPassOverdue(inmate.passDueAt)
+                                  ? 'bg-orange-950 text-orange-300 border-orange-600'
+                                  : 'bg-amber-950/70 text-amber-200 border-amber-800'
+                              }`}
+                            >
+                              {isPassOverdue(inmate.passDueAt)
+                                ? 'PASSE VENCIDO'
+                                : `Passe até ${inmate.passDueAt.split('T')[0]}`}
+                            </span>
+                          )}
+                        {(inmate.reentryCount || 0) > 0 && (
+                          <span className="text-[9px] bg-blue-950 text-blue-300 border border-blue-800 px-2 py-0.5 rounded font-semibold">
+                            Ciclo #{(inmate.reentryCount || 0) + 1}
                           </span>
                         )}
                       </div>
@@ -290,6 +328,9 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
                       <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
                         <span className="text-slate-200">{inmate.pavilionName}</span> ·{' '}
                         <span className="text-emerald-400 font-semibold">{inmate.cellCode}</span>
+                        {inmate.processNumber && (
+                          <span className="text-slate-400 font-mono"> · Proc. {inmate.processNumber}</span>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
                         <Home className="w-3 h-3 text-amber-400 shrink-0" />
@@ -297,17 +338,22 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
                       </div>
                       <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
                         <User className="w-3 h-3 text-slate-400 shrink-0" />
-                        <span>Parente: <strong className="text-slate-300">{inmate.parentName}</strong></span>
+                        <span>Parente: <strong className="text-slate-300">{inmate.parentName || 'N/D'}</strong></span>
                       </div>
                       <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
                         <Phone className="w-3 h-3 text-slate-400 shrink-0" />
-                        <span>Contacto: {inmate.emergencyPhone}</span>
+                        <span>Contacto: {inmate.emergencyPhone || 'N/D'}</span>
                       </div>
+                      {inmate.visitorKeywords && (
+                        <div className="text-[10px] text-emerald-300/80 truncate">
+                          Visitantes na FUR: {inmate.visitorKeywords}
+                        </div>
+                      )}
                     </div>
 
                     {/* Crime e Status */}
                     <div className="text-[11px] text-slate-300 mb-2">
-                      <div className="text-slate-400">Tipologia de Crime:</div>
+                      <div className="text-slate-400">Tipologia de Crime ({inmate.legalStatus}):</div>
                       <div className="font-medium text-amber-300 line-clamp-1">
                         {inmate.crimeCategory} ({inmate.penalCodeArticle})
                       </div>
@@ -331,14 +377,20 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
                           <Lock className="w-3 h-3 text-purple-400 shrink-0" />
                           <span>Dossier clínico/disciplinar restrito à Comarca do {inmate.provinceName}.</span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => onRequestTransfer(inmate)}
-                          className="w-full bg-purple-700 hover:bg-purple-600 text-white text-xs font-semibold py-2 px-3 rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                        >
-                          <Send className="w-3.5 h-3.5" />
-                          Solicitar Guia de Transferência
-                        </button>
+                        {custodyState === 'FALECIDO' ? (
+                          <div className="text-[10px] text-slate-300 bg-slate-900/90 border border-slate-700 px-3 py-2 rounded-xl text-center font-semibold">
+                            Arquivo Encerrado · Óbito Confirmado
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onRequestTransfer(inmate)}
+                            className="w-full bg-purple-700 hover:bg-purple-600 text-white text-xs font-semibold py-2 px-3 rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            Solicitar Guia de Transferência
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

@@ -1,10 +1,7 @@
 import React from 'react';
 import {
   X,
-  Footprints,
-  Truck,
   Package,
-  AlertTriangle,
   Stethoscope,
   GraduationCap,
   Scale,
@@ -13,14 +10,16 @@ import {
   Bell,
   Calendar,
   FolderOpen,
+  FlaskConical,
   ChevronRight
 } from 'lucide-react';
 import {
   SECONDARY_GROUP_LABELS,
-  SECONDARY_OPERATIONAL_MODULES,
+  getVisibleSecondaryModules,
   type SecondaryGroupId,
   type SecondaryOperationalId
 } from '../../navigation/pnapNavigation';
+import { ModalBackButton } from '../shared/ModalBackButton';
 
 interface OperationalMoreMenuProps {
   onSelectModule: (id: SecondaryOperationalId) => void;
@@ -28,10 +27,7 @@ interface OperationalMoreMenuProps {
 }
 
 const MODULE_ICONS: Record<SecondaryOperationalId, React.ReactNode> = {
-  movimentacoes: <Footprints className="w-4 h-4 text-sky-400" />,
-  transferencias: <Truck className="w-4 h-4 text-amber-400" />,
   espolio: <Package className="w-4 h-4 text-slate-300" />,
-  ocorrencias: <AlertTriangle className="w-4 h-4 text-orange-400" />,
   saude: <Stethoscope className="w-4 h-4 text-rose-400" />,
   reabilitacao: <GraduationCap className="w-4 h-4 text-emerald-400" />,
   controlo_penal: <Scale className="w-4 h-4 text-purple-400" />,
@@ -39,7 +35,8 @@ const MODULE_ICONS: Record<SecondaryOperationalId, React.ReactNode> = {
   relatorios: <FileBarChart2 className="w-4 h-4 text-blue-300" />,
   alertas: <Bell className="w-4 h-4 text-rose-300" />,
   agenda: <Calendar className="w-4 h-4 text-teal-300" />,
-  documentos: <FolderOpen className="w-4 h-4 text-indigo-300" />
+  documentos: <FolderOpen className="w-4 h-4 text-indigo-300" />,
+  laboratorio_arquivos: <FlaskConical className="w-4 h-4 text-amber-400" />
 };
 
 const GROUP_ORDER: SecondaryGroupId[] = [
@@ -53,28 +50,36 @@ export const OperationalMoreMenu: React.FC<OperationalMoreMenuProps> = ({
   onClose
 }) => {
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-sm">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-sm"
+    >
       <div className="bg-[#0b192c] text-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl shadow-2xl border border-blue-900/60 overflow-hidden flex flex-col max-h-[86dvh]">
-        <div className="bg-[#10233f] px-4 py-3 border-b border-blue-800/60 flex items-center justify-between shrink-0">
+        <div className="bg-[#10233f] px-4 py-3 border-b border-blue-800/60 flex items-center justify-between shrink-0 gap-2">
           <div>
             <h2 className="text-sm font-bold text-white">Mais Módulos Operacionais</h2>
             <p className="text-[11px] text-slate-400">
               Continuidade da operação diária por especialidade
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar menu"
-            className="text-slate-400 hover:text-white bg-slate-800/70 p-1.5 rounded-xl cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <ModalBackButton onClick={onClose} label="Voltar" />
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar menu"
+              className="text-slate-400 hover:text-white bg-slate-800/70 p-1.5 rounded-xl cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <div className="p-3.5 overflow-y-auto space-y-4">
           {GROUP_ORDER.map((groupId) => {
-            const items = SECONDARY_OPERATIONAL_MODULES.filter((m) => m.group === groupId);
+            const items = getVisibleSecondaryModules().filter((m) => m.group === groupId);
             return (
               <div key={groupId} className="space-y-1.5">
                 <div className="px-1 text-[10px] font-bold uppercase tracking-wider text-blue-300">

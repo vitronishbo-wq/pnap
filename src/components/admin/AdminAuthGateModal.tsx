@@ -24,6 +24,7 @@ import {
   verifyAdminAccessViaApi,
   type AdminVerificationMethod
 } from '../../services/apiClient';
+import { ModalBackButton } from '../shared/ModalBackButton';
 
 export interface VerifiedAdminSession {
   uid: string;
@@ -291,28 +292,36 @@ export const AdminAuthGateModal: React.FC<AdminAuthGateModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/80 backdrop-blur-sm">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/80 backdrop-blur-sm"
+    >
       <div className="w-full max-w-md bg-[#0b192c] border border-amber-500/40 rounded-2xl shadow-2xl overflow-hidden">
         <div className="px-4 py-3 bg-[#081220] border-b border-amber-500/25 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-400">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-400 shrink-0">
               <ShieldAlert className="w-4 h-4" />
             </div>
-            <div>
-              <h2 className="text-sm font-bold text-white leading-tight">Acesso Administrativo</h2>
-              <p className="text-[11px] text-slate-400">
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-white leading-tight truncate">Acesso Administrativo</h2>
+              <p className="text-[11px] text-slate-400 truncate">
                 Área reservada à Direcção Geral e administradores autorizados
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar acesso administrativo"
-            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <ModalBackButton onClick={onClose} label="Voltar" />
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar acesso administrativo"
+              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <div className="p-4 space-y-3.5 text-xs">
@@ -363,11 +372,6 @@ export const AdminAuthGateModal: React.FC<AdminAuthGateModalProps> = ({
                 {mfaInfo.count > 0 ? `MFA Firebase (${mfaInfo.count})` : 'CENTRAL_ADMIN'}
               </span>
             </div>
-
-            <p className="text-[11px] text-slate-300 leading-relaxed">
-              Sem senha fixa ou universal. Confirme a posse individual da credencial para validar
-              a função <strong className="text-white">CENTRAL_ADMIN</strong> e desbloquear o painel.
-            </p>
 
             <div className="grid grid-cols-1 gap-2">
               {webAuthnAvailable && (

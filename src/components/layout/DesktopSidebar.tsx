@@ -1,14 +1,10 @@
 import React from 'react';
 import {
   Map,
-  UserPlus,
-  ArrowRightLeft,
+  ArrowLeftRight,
   Users,
-  Search,
-  Footprints,
-  Truck,
-  Package,
   AlertTriangle,
+  Package,
   Stethoscope,
   GraduationCap,
   Scale,
@@ -16,12 +12,13 @@ import {
   FileBarChart2,
   Bell,
   Calendar,
-  FolderOpen
+  FolderOpen,
+  FlaskConical
 } from 'lucide-react';
 import {
   PRIMARY_OPERATIONAL_MODULES,
   SECONDARY_GROUP_LABELS,
-  SECONDARY_OPERATIONAL_MODULES,
+  getVisibleSecondaryModules,
   type OperationalViewId,
   type PrimaryOperationalId,
   type SecondaryGroupId,
@@ -36,17 +33,13 @@ interface DesktopSidebarProps {
 }
 
 const PRIMARY_ICONS: Record<PrimaryOperationalId, React.ReactNode> = {
-  entrada_saida: <UserPlus className="w-4 h-4 shrink-0" />,
-  transicao: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
+  movimentacao: <ArrowLeftRight className="w-4 h-4 shrink-0" />,
   visitas: <Users className="w-4 h-4 shrink-0" />,
-  consulta: <Search className="w-4 h-4 shrink-0" />
+  ocorrencias: <AlertTriangle className="w-4 h-4 shrink-0" />
 };
 
 const SECONDARY_ICONS: Record<SecondaryOperationalId, React.ReactNode> = {
-  movimentacoes: <Footprints className="w-4 h-4 shrink-0" />,
-  transferencias: <Truck className="w-4 h-4 shrink-0" />,
   espolio: <Package className="w-4 h-4 shrink-0" />,
-  ocorrencias: <AlertTriangle className="w-4 h-4 shrink-0" />,
   saude: <Stethoscope className="w-4 h-4 shrink-0" />,
   reabilitacao: <GraduationCap className="w-4 h-4 shrink-0" />,
   controlo_penal: <Scale className="w-4 h-4 shrink-0" />,
@@ -54,7 +47,8 @@ const SECONDARY_ICONS: Record<SecondaryOperationalId, React.ReactNode> = {
   relatorios: <FileBarChart2 className="w-4 h-4 shrink-0" />,
   alertas: <Bell className="w-4 h-4 shrink-0" />,
   agenda: <Calendar className="w-4 h-4 shrink-0" />,
-  documentos: <FolderOpen className="w-4 h-4 shrink-0" />
+  documentos: <FolderOpen className="w-4 h-4 shrink-0" />,
+  laboratorio_arquivos: <FlaskConical className="w-4 h-4 shrink-0 text-amber-400" />
 };
 
 const GROUP_ORDER: SecondaryGroupId[] = [
@@ -98,7 +92,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
           </button>
         </div>
 
-        {/* 4 Operações Principais */}
+        {/* Operações Principais */}
         <div>
           <div className="px-2.5 mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
             Operações Principais
@@ -127,7 +121,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
 
         {/* Módulos Complementares & Especializados (Menu Mais) */}
         {GROUP_ORDER.map((groupId) => {
-          const items = SECONDARY_OPERATIONAL_MODULES.filter((m) => m.group === groupId);
+          const items = getVisibleSecondaryModules().filter((m) => m.group === groupId);
           return (
             <div key={groupId}>
               <div className="px-2.5 mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">

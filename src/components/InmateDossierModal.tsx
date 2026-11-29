@@ -1,24 +1,65 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import type {
+  EstablishmentProfile,
   HealthRecord,
   Inmate,
   InmateIncident,
   JudicialProcess,
   MovementRecord,
   MovementType,
-  PnapUser
+  PnapUser,
+  PrisonRegime,
+  ProcessMilestoneTarget,
+  ProcessPhaseStatus
 } from '../types/pnap';
 import { pnapStore } from '../services/pnapStore';
+import { isPassOverdue } from '../utils/inmateSearch';
+import { calculateAgeYears, resolveLocationDisplay } from '../utils/cellAllocation';
+import { redactHealthSummaryForViewer } from '../utils/clinicalConfidentiality';
+import { isTemporarilyAbsentInExternalConduction } from '../utils/externalConductionEngine';
+import {
+  evaluateFurTransition,
+  getAllowedFurCapabilities,
+  type FurEvent
+} from '../utils/furStateMachine';
+import {
+  BLOCO_FAMILIA_LABELS,
+  INTERNAL_MOVEMENT_LABELS,
+  PRISON_REGIME_LABELS,
+  PRISON_REGIME_ORDER,
+  evaluateDisciplinaryIsolationSla,
+  evaluateRegimeChangeEligibility,
+  evaluateRegimeRegressionTrigger,
+  listCompatibleDestinationCells,
+  normalizePrisonRegime
+} from '../utils/internalMovementEngine';
+import {
+  NEXT_PHASE_BY_MILESTONE,
+  PREVENTIVE_PHASE_LIMITS,
+  PROCESS_PHASE_LABELS,
+  computePreventiveDetentionEvaluation,
+  evaluateInmatePenalDeadlinesSummary,
+  todayIsoDate,
+  validateCumuloJuridico
+} from '../utils/penalDeadlinesEngine';
+import { ModalBackButton } from './shared/ModalBackButton';
 import {
   ApiClientError,
   addJudicialProcessViaApi,
+  advanceProcessPhaseViaApi,
+  applySentenceAdjustmentViaApi,
+  executeInternalMovementViaApi,
   extinguishJudicialProcessViaApi,
   fetchHealthRecordsViaApi,
+  fetchInmateByIdViaApi,
   fetchInmateMovementsViaApi,
   fetchInmateProcessesViaApi,
+  fetchProvinceEstablishmentsViaApi,
   fetchProvinceInmatesViaApi,
   recordClinicalEvaluationViaApi,
+  registerCumuloJuridicoViaApi,
   registerIncidentViaApi,
+  registerInmateExitViaApi,
   registerMovementViaApi,
   updateRehabilitationViaApi
 } from '../services/apiClient';
@@ -45,6 +86,7 @@ interface InmateDossierModalProps {
   inmate: Inmate;
   currentUser: PnapUser;
   apiActive?: boolean;
+  initialTab?: 'profile' | 'legal' | 'health' | 'rehabilitation' | 'disciplinary' | 'post' | 'documents';
   onInmateUpdated?: (updated: Inmate) => void;
   onClose: () => void;
 }
@@ -53,13 +95,14 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   inmate: initialInmate,
   currentUser,
   apiActive = false,
+  initialTab = 'profile',
   onInmateUpdated,
   onClose
 }) => {
   const [inmate, setInmate] = useState<Inmate>(initialInmate);
   const [activeTab, setActiveTab] = useState<
     'profile' | 'legal' | 'health' | 'rehabilitation' | 'disciplinary' | 'post' | 'documents'
-  >('profile');
+  >(initialTab);
   const [busy, setBusy] = useState(false);
   const [conflictRefreshNeeded, setConflictRefreshNeeded] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -75,6 +118,51 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   const [procNumber, setProcNumber] = useState('');
   const [procCourt, setProcCourt] = useState('');
   const [procCrime, setProcCrime] = useState('');
+  const [procLegalStatus, setProcLegalStatus] = useState<'PREVENTIVO' | 'CONDENADO'>('PREVENTIVO');
+  const [procInitialDate, setProcInitialDate] = useState(todayIsoDate());
+  const [procYears, setProcYears] = useState('');
+  const [procMonths, setProcMonths] = useState('');
+  const [procCrimeInadmissivel, setProcCrimeInadmissivel] = useState(false);
+  const [procCrimeGrave, setProcCrimeGrave] = useState(false);
+
+  // Motor de Prazos Penais: Painel de ação ativo no separador jurídico
+  const [legalActionPanel, setLegalActionPanel] = useState<
+    null | 'MARCO' | 'DESPACHO_EXCESSO' | 'COMPLEXIDADE' | 'AJUSTE' | 'CUMULO' | 'INSTRUIR_LC' | 'OFICIO_PRINT'
+  >(null);
+  const [targetProcId, setTargetProcId] = useState('');
+  const [nextMilestone, setNextMilestone] = useState<ProcessMilestoneTarget>('ACUSACAO');
+  const [milestoneDispatchRef, setMilestoneDispatchRef] = useState('');
+  const [excessJudgeRef, setExcessJudgeRef] = useState('');
+  const [oficioPreviewText, setOficioPreviewText] = useState('');
+
+  // Especial Complexidade
+  const [complexEnabled, setComplexEnabled] = useState(true);
+  const [complexMaxYears, setComplexMaxYears] = useState('8');
+  const [complexDispatchRef, setComplexDispatchRef] = useState('');
+
+  // Perdão / Detração / Tipificação Art. 63 & 59.4
+  const [adjPerdaoDays, setAdjPerdaoDays] = useState('');
+  const [adjDetractionStart, setAdjDetractionStart] = useState('');
+  const [adjDetractionEnd, setAdjDetractionEnd] = useState('');
+  const [adjDetractionDays, setAdjDetractionDays] = useState('');
+  const [adjInadmissivelLc, setAdjInadmissivelLc] = useState(false);
+  const [adjGraveTwoThirds, setAdjGraveTwoThirds] = useState(false);
+  const [adjDispatchRef, setAdjDispatchRef] = useState('');
+
+  // Cúmulo Jurídico (Art. 78.º CP)
+  const [cumuloSelectedIds, setCumuloSelectedIds] = useState<string[]>([]);
+  const [cumuloProcNumber, setCumuloProcNumber] = useState('');
+  const [cumuloCourtName, setCumuloCourtName] = useState('');
+  const [cumuloAcordao, setCumuloAcordao] = useState('');
+  const [cumuloYears, setCumuloYears] = useState('');
+  const [cumuloMonths, setCumuloMonths] = useState('');
+  const [cumuloDays, setCumuloDays] = useState('');
+
+  // Instruir LC (Liberdade Condicional)
+  const [lcAlvaraNumber, setLcAlvaraNumber] = useState('');
+  const [lcJudgeName, setLcJudgeName] = useState('');
+  const [lcWarrantRef, setLcWarrantRef] = useState('');
+  const [lcExitDate, setLcExitDate] = useState(todayIsoDate());
 
   // Form triagem clínica (exclusivo HEALTH_SPECIALIST)
   const [clinDiagnosis, setClinDiagnosis] = useState('');
@@ -84,7 +172,11 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   const [clinAllergies, setClinAllergies] = useState('');
   const [clinDiet, setClinDiet] = useState('');
 
-  // Form reabilitação + cela
+  // Form reabilitação + cela + incompatibilidades + regime
+  const [unitEstablishment, setUnitEstablishment] = useState<EstablishmentProfile | undefined>(
+    undefined
+  );
+  const [unitInmates, setUnitInmates] = useState<Inmate[]>([]);
   const [rehabRisk, setRehabRisk] = useState<NonNullable<Inmate['rehabilitation']['riskLevel']>>(
     initialInmate.rehabilitation.riskLevel || 'MEDIO'
   );
@@ -92,10 +184,45 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   const [rehabJob, setRehabJob] = useState(initialInmate.rehabilitation.jobAssignment || '');
   const [rehabTargetCell, setRehabTargetCell] = useState('');
   const [rehabOverride, setRehabOverride] = useState(false);
+  const [rehabOpinion, setRehabOpinion] = useState<'FAVORAVEL' | 'NEUTRO' | 'DESFAVORAVEL'>(
+    initialInmate.rehabilitation.rehabOpinion || 'NEUTRO'
+  );
+  const [rehabOpinionNotes, setRehabOpinionNotes] = useState(
+    initialInmate.rehabilitation.rehabOpinionNotes || ''
+  );
+  const [coarguidosIds, setCoarguidosIds] = useState<string[]>(
+    initialInmate.rehabilitation.coarguidosIds || []
+  );
+  const [inimigosDeclaradosIds, setInimigosDeclaradosIds] = useState<string[]>(
+    initialInmate.rehabilitation.inimigosDeclaradosIds || []
+  );
+  const [incompSearch, setIncompSearch] = useState('');
+  const [youngAdultOverride, setYoungAdultOverride] = useState(
+    Boolean(initialInmate.rehabilitation.youngAdultAdultCellOverride)
+  );
+  const [youngAdultOverrideReason, setYoungAdultOverrideReason] = useState(
+    initialInmate.rehabilitation.youngAdultOverrideReason || ''
+  );
+
+  // Painel inline Alteração de Regime
+  const [showRegimePanel, setShowRegimePanel] = useState(false);
+  const [targetRegime, setTargetRegime] = useState<PrisonRegime>(
+    normalizePrisonRegime(initialInmate.admission?.penalRegime)
+  );
+  const [regimeDispatchRef, setRegimeDispatchRef] = useState('');
+  const [regimeReason, setRegimeReason] = useState('');
 
   // Form movimentação temporária
   const [movType, setMovType] = useState<
-    Extract<MovementType, 'SAIDA_DILIGENCIA' | 'RETORNO_DILIGENCIA' | 'HOSPITALIZACAO_EXTERNA' | 'RETORNO_HOSPITAL'>
+    Extract<
+      MovementType,
+      | 'SAIDA_DILIGENCIA'
+      | 'RETORNO_DILIGENCIA'
+      | 'HOSPITALIZACAO_EXTERNA'
+      | 'RETORNO_HOSPITAL'
+      | 'SAIDA_ATIVIDADE_PRODUTIVA'
+      | 'RETORNO_ATIVIDADE_PRODUTIVA'
+    >
   >('SAIDA_DILIGENCIA');
   const [movDoc, setMovDoc] = useState('');
   const [movEscort, setMovEscort] = useState('');
@@ -113,6 +240,13 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
     setRehabRisk(initialInmate.rehabilitation.riskLevel || 'MEDIO');
     setRehabConduct(initialInmate.rehabilitation.conductClassification);
     setRehabJob(initialInmate.rehabilitation.jobAssignment || '');
+    setRehabOpinion(initialInmate.rehabilitation.rehabOpinion || 'NEUTRO');
+    setRehabOpinionNotes(initialInmate.rehabilitation.rehabOpinionNotes || '');
+    setCoarguidosIds(initialInmate.rehabilitation.coarguidosIds || []);
+    setInimigosDeclaradosIds(initialInmate.rehabilitation.inimigosDeclaradosIds || []);
+    setYoungAdultOverride(Boolean(initialInmate.rehabilitation.youngAdultAdultCellOverride));
+    setYoungAdultOverrideReason(initialInmate.rehabilitation.youngAdultOverrideReason || '');
+    setTargetRegime(normalizePrisonRegime(initialInmate.admission?.penalRegime));
   }, [initialInmate]);
 
   const role = currentUser.assignments.role;
@@ -144,6 +278,26 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
     'ESTABLISHMENT_DIRECTOR'
   ].includes(role);
 
+  const furCapabilities = useMemo(() => getAllowedFurCapabilities(inmate), [inmate]);
+  const movTransitionEval = useMemo(() => {
+    if (furCapabilities.isTerminalDeceased) {
+      return evaluateFurTransition('FALECIDO', 'INICIAR_CONDUCAO');
+    }
+    if (
+      movType === 'HOSPITALIZACAO_EXTERNA' &&
+      furCapabilities.custodyState === 'EM_DILIGENCIA_EXTERNA'
+    ) {
+      return {
+        allowed: true,
+        fromStatus: furCapabilities.furStatus,
+        toStatus: 'EM_CONDUCAO_EXTERNA' as const,
+        event: 'INICIAR_CONDUCAO' as const
+      };
+    }
+    const ev: FurEvent = movType.startsWith('RETORNO_') ? 'RETORNAR_CONDUCAO' : 'INICIAR_CONDUCAO';
+    return evaluateFurTransition(furCapabilities.custodyState, ev);
+  }, [furCapabilities, movType]);
+
   const syncUpdatedInmate = (updated: Inmate) => {
     setInmate(updated);
     pnapStore.upsertLiveInmate(updated);
@@ -154,10 +308,8 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
     if (!apiActive) return;
     setBusy(true);
     try {
-      const res = await fetchProvinceInmatesViaApi(inmate.provinceId);
-      pnapStore.syncLiveInmates(inmate.provinceId, res.inmates);
-      const latest = res.inmates.find((i) => i.inmateId === inmate.inmateId);
-      if (latest) syncUpdatedInmate(latest);
+      const res = await fetchInmateByIdViaApi(inmate.inmateId);
+      syncUpdatedInmate(res.inmate);
       setConflictRefreshNeeded(false);
       setFeedback({ type: 'ok', text: 'Ficha Única recarregada com a última versão do servidor.' });
     } catch (err) {
@@ -168,7 +320,38 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   };
 
   useEffect(() => {
-    if (!apiActive) return;
+    setActiveTab(initialTab);
+  }, [initialTab, initialInmate.inmateId]);
+
+  useEffect(() => {
+    const loadOfflineUnitContext = () => {
+      const est = pnapStore
+        .getEstablishments(inmate.provinceId)
+        .find((e) => e.establishmentId === inmate.establishmentId);
+      setUnitEstablishment(est);
+      setUnitInmates(
+        pnapStore
+          .getInmates()
+          .filter(
+            (item) =>
+              item.provinceId === inmate.provinceId &&
+              item.establishmentId === inmate.establishmentId
+          )
+      );
+    };
+
+    if (!apiActive) {
+      if (activeTab === 'legal' && !isHealthSpecialist) {
+        setProcesses(pnapStore.getProcessesForInmateOffline(inmate.inmateId));
+      } else if (activeTab === 'rehabilitation' && !isHealthSpecialist) {
+        setMovements(pnapStore.getMovementsForInmate(inmate.inmateId));
+        loadOfflineUnitContext();
+      } else if (activeTab === 'disciplinary') {
+        loadOfflineUnitContext();
+      }
+      return;
+    }
+
     if (activeTab === 'legal' && !isHealthSpecialist) {
       fetchInmateProcessesViaApi(inmate.inmateId)
         .then((res) => setProcesses(res.processes))
@@ -193,8 +376,22 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
       fetchInmateMovementsViaApi(inmate.inmateId)
         .then((res) => setMovements(res.movements))
         .catch(() => {});
+      Promise.all([
+        fetchProvinceEstablishmentsViaApi(inmate.provinceId),
+        fetchProvinceInmatesViaApi(inmate.provinceId)
+      ])
+        .then(([estRes, inmRes]) => {
+          const foundEst = estRes.establishments.find(
+            (e) => e.establishmentId === inmate.establishmentId
+          );
+          setUnitEstablishment(foundEst);
+          setUnitInmates(
+            inmRes.inmates.filter((item) => item.establishmentId === inmate.establishmentId)
+          );
+        })
+        .catch(() => loadOfflineUnitContext());
     }
-  }, [activeTab, apiActive, inmate.inmateId, isHealthSpecialist]);
+  }, [activeTab, apiActive, inmate.inmateId, inmate.provinceId, inmate.establishmentId, isHealthSpecialist]);
 
   const handleError = (err: unknown, fallback: string) => {
     if (err instanceof ApiClientError && err.code === 'VERSION_CONFLICT') {
@@ -205,17 +402,43 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
 
   const handleAddProcess = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!apiActive || !procNumber.trim() || !procCourt.trim() || !procCrime.trim()) return;
+    if (!procNumber.trim() || !procCourt.trim() || !procCrime.trim()) return;
+    const payload = {
+      processNumber: procNumber.trim(),
+      courtName: procCourt.trim(),
+      crimeCategory: procCrime.trim(),
+      legalStatus: procLegalStatus,
+      initialDetentionDate: procInitialDate || todayIsoDate(),
+      startDate: procInitialDate || todayIsoDate(),
+      ...(procLegalStatus === 'CONDENADO'
+        ? {
+            totalSentenceYears: Math.max(0, parseInt(procYears || '0', 10) || 0),
+            totalSentenceMonths: Math.max(0, parseInt(procMonths || '0', 10) || 0),
+            crimeInadmissivelLc: procCrimeInadmissivel,
+            crimeGraveTwoThirds: procCrimeGrave
+          }
+        : {}),
+      expectedVersion: inmate.version
+    };
+    if (!apiActive) {
+      const res = pnapStore.addJudicialProcessOffline(currentUser, inmate.inmateId, payload);
+      if (!res.success || !res.inmate || !res.process) {
+        setFeedback({ type: 'err', text: res.message });
+        return;
+      }
+      syncUpdatedInmate(res.inmate);
+      setProcesses(pnapStore.getProcessesForInmateOffline(inmate.inmateId));
+      setProcNumber('');
+      setProcCourt('');
+      setProcCrime('');
+      setShowAddProcess(false);
+      setFeedback({ type: 'ok', text: res.message });
+      return;
+    }
     setBusy(true);
     setConflictRefreshNeeded(false);
     try {
-      const res = await addJudicialProcessViaApi(inmate.inmateId, {
-        processNumber: procNumber.trim(),
-        courtName: procCourt.trim(),
-        crimeCategory: procCrime.trim(),
-        legalStatus: 'PREVENTIVO',
-        expectedVersion: inmate.version
-      });
+      const res = await addJudicialProcessViaApi(inmate.inmateId, payload);
       syncUpdatedInmate(res.inmate);
       setProcesses((prev) => [res.process, ...prev]);
       setProcNumber('');
@@ -231,7 +454,19 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   };
 
   const handleExtinguishProcess = async (processId: string) => {
-    if (!apiActive) return;
+    if (!apiActive) {
+      const res = pnapStore.extinguishJudicialProcessOffline(currentUser, inmate.inmateId, processId, {
+        extintionReason: 'Extinção por decisão judicial / cumprimento'
+      });
+      if (!res.success || !res.inmate) {
+        setFeedback({ type: 'err', text: res.message });
+        return;
+      }
+      syncUpdatedInmate(res.inmate);
+      setProcesses(pnapStore.getProcessesForInmateOffline(inmate.inmateId));
+      setFeedback({ type: 'ok', text: res.message });
+      return;
+    }
     setBusy(true);
     setConflictRefreshNeeded(false);
     try {
@@ -244,6 +479,321 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
       setFeedback({ type: 'ok', text: `Processo ${res.process.processNumber} extinto.` });
     } catch (err) {
       handleError(err, 'Erro ao extinguir processo.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const penalSummary = useMemo(
+    () => evaluateInmatePenalDeadlinesSummary(inmate, processes),
+    [inmate, processes]
+  );
+
+  const activePreventiveProcs = useMemo(
+    () =>
+      processes.filter(
+        (p) =>
+          p.isActive &&
+          p.legalStatus !== 'EXTINTO' &&
+          p.processPhaseStatus !== 'ABSORVIDO_CUMULO' &&
+          (p.legalStatus === 'PREVENTIVO' || p.legalStatus === 'RECORRENTE')
+      ),
+    [processes]
+  );
+
+  const activeCondemnedProcs = useMemo(
+    () =>
+      processes.filter(
+        (p) =>
+          p.isActive &&
+          p.legalStatus !== 'EXTINTO' &&
+          p.processPhaseStatus !== 'ABSORVIDO_CUMULO' &&
+          (p.legalStatus === 'CONDENADO' || p.legalStatus === 'TRANSITO_EM_JULGADO')
+      ),
+    [processes]
+  );
+
+  const activeAnyProcs = useMemo(
+    () =>
+      processes.filter(
+        (p) => p.isActive && p.legalStatus !== 'EXTINTO' && p.processPhaseStatus !== 'ABSORVIDO_CUMULO'
+      ),
+    [processes]
+  );
+
+  const cumuloValidationPreview = useMemo(() => {
+    if (legalActionPanel !== 'CUMULO') return null;
+    return validateCumuloJuridico(processes, cumuloSelectedIds, {
+      penaAnos: Math.max(0, parseInt(cumuloYears || '0', 10) || 0),
+      penaMeses: Math.max(0, parseInt(cumuloMonths || '0', 10) || 0),
+      penaDias: Math.max(0, parseInt(cumuloDays || '0', 10) || 0)
+    });
+  }, [legalActionPanel, processes, cumuloSelectedIds, cumuloYears, cumuloMonths, cumuloDays]);
+
+  const executePhaseUpdate = async (
+    processId: string,
+    payload: {
+      targetMilestone?: ProcessMilestoneTarget;
+      maintenanceDispatchRef?: string;
+      excessJudgeDecisionRef?: string;
+      excessOficioRef?: string;
+      especialComplexidade?: boolean;
+      maxAbstractPenaltyYears?: number;
+      complexityDispatchRef?: string;
+    }
+  ) => {
+    if (!apiActive) {
+      const res = pnapStore.advanceProcessPhaseOffline(currentUser, inmate.inmateId, processId, payload);
+      if (!res.success || !res.inmate) {
+        setFeedback({ type: 'err', text: res.message });
+        return false;
+      }
+      syncUpdatedInmate(res.inmate);
+      setProcesses(pnapStore.getProcessesForInmateOffline(inmate.inmateId));
+      setFeedback({ type: 'ok', text: res.message });
+      return true;
+    }
+    setBusy(true);
+    setConflictRefreshNeeded(false);
+    try {
+      const res = await advanceProcessPhaseViaApi(inmate.inmateId, processId, {
+        ...payload,
+        expectedVersion: inmate.version
+      });
+      syncUpdatedInmate(res.inmate);
+      setProcesses((prev) => prev.map((p) => (p.processId === processId ? res.process : p)));
+      setFeedback({ type: 'ok', text: res.message });
+      return true;
+    } catch (err) {
+      handleError(err, 'Erro ao atualizar processo preventivo.');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitMilestone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pid = targetProcId || activePreventiveProcs[0]?.processId;
+    if (!pid) return;
+    const ok = await executePhaseUpdate(pid, {
+      targetMilestone: nextMilestone,
+      maintenanceDispatchRef: milestoneDispatchRef.trim()
+    });
+    if (ok) {
+      setMilestoneDispatchRef('');
+      setLegalActionPanel(null);
+    }
+  };
+
+  const handleSubmitExcessJudgeDecision = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pid = targetProcId || activePreventiveProcs[0]?.processId;
+    if (!pid || !excessJudgeRef.trim()) return;
+    const ok = await executePhaseUpdate(pid, {
+      excessJudgeDecisionRef: excessJudgeRef.trim()
+    });
+    if (ok) {
+      setExcessJudgeRef('');
+      setLegalActionPanel(null);
+    }
+  };
+
+  const handleOpenAndRecordExcessOficio = async () => {
+    const targetProc = activePreventiveProcs[0];
+    if (!targetProc) return;
+    const ev = computePreventiveDetentionEvaluation(targetProc, inmate);
+    const ref = `OFC-PP-${inmate.provinceId.slice(0, 3).toUpperCase()}-${Date.now().toString().slice(-5)}`;
+    const spec = ev ? PREVENTIVE_PHASE_LIMITS[ev.phaseStatus as keyof typeof PREVENTIVE_PHASE_LIMITS] : null;
+    const text = [
+      `REPÚBLICA DE ANGOLA · SERVIÇO PENITENCIÁRIO (${inmate.provinceId.toUpperCase()})`,
+      `OFÍCIO DE REEXAME / EXCEÇÃO DE PRISÃO PREVENTIVA (Art. 283.º CPPA)`,
+      `Ref.ª: ${ref} · Data: ${todayIsoDate()}`,
+      `Exmo. Sr. Juiz de Direito / Procurador da República (${targetProc.courtName})`,
+      `Recluso: ${inmate.profile.fullName} · Matrícula FUR: ${inmate.profile.matricula}`,
+      `Processo: ${targetProc.processNumber} · Fase: ${spec?.label || ev?.phaseStatus || 'Preventivo'}`,
+      `Início Privação Liberdade: ${ev?.initialDetentionDate || inmate.admission.admissionDate} · Limite Legal: ${ev?.mesesLimite || 4}m`,
+      `Vencimento Legal PP: ${ev?.dataVencimentoPp || '—'} · Situação: ${ev?.alertLevel || 'ALERTA'} (${ev ? ev.daysRemaining : 0}d)`,
+      `Solicita-se pronunciamento urgente sobre manutenção ou substituição da medida de coação.`
+    ].join('\n');
+    setOficioPreviewText(text);
+    setLegalActionPanel('OFICIO_PRINT');
+    await executePhaseUpdate(targetProc.processId, { excessOficioRef: ref });
+  };
+
+  const handleSubmitComplexidade = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pid = targetProcId || activePreventiveProcs[0]?.processId;
+    if (!pid) return;
+    const ok = await executePhaseUpdate(pid, {
+      especialComplexidade: complexEnabled,
+      maxAbstractPenaltyYears: Number(complexMaxYears) || 0,
+      complexityDispatchRef: complexDispatchRef.trim()
+    });
+    if (ok) {
+      setComplexDispatchRef('');
+      setLegalActionPanel(null);
+    }
+  };
+
+  const handleSubmitSentenceAdjustment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pid = targetProcId || activeAnyProcs[0]?.processId;
+    if (!pid || !adjDispatchRef.trim()) return;
+    const payload = {
+      addPerdaoDays: Math.max(0, parseInt(adjPerdaoDays || '0', 10) || 0),
+      addDetractionDays: Math.max(0, parseInt(adjDetractionDays || '0', 10) || 0),
+      ...(adjDetractionStart && adjDetractionEnd
+        ? {
+            detractionInterval: {
+              startDate: adjDetractionStart,
+              endDate: adjDetractionEnd,
+              kind: 'PREVENTIVA' as const
+            }
+          }
+        : {}),
+      crimeInadmissivelLc: adjInadmissivelLc,
+      crimeGraveTwoThirds: adjGraveTwoThirds,
+      dispatchRef: adjDispatchRef.trim()
+    };
+    if (!apiActive) {
+      const res = pnapStore.applySentenceAdjustmentOffline(currentUser, inmate.inmateId, pid, payload);
+      if (!res.success || !res.inmate) {
+        setFeedback({ type: 'err', text: res.message });
+        return;
+      }
+      syncUpdatedInmate(res.inmate);
+      setProcesses(pnapStore.getProcessesForInmateOffline(inmate.inmateId));
+      setFeedback({ type: 'ok', text: res.message });
+      setAdjPerdaoDays('');
+      setAdjDetractionDays('');
+      setAdjDetractionStart('');
+      setAdjDetractionEnd('');
+      setAdjDispatchRef('');
+      setLegalActionPanel(null);
+      return;
+    }
+    setBusy(true);
+    setConflictRefreshNeeded(false);
+    try {
+      const res = await applySentenceAdjustmentViaApi(inmate.inmateId, pid, {
+        ...payload,
+        expectedVersion: inmate.version
+      });
+      syncUpdatedInmate(res.inmate);
+      setProcesses((prev) => prev.map((p) => (p.processId === pid ? res.process : p)));
+      setFeedback({ type: 'ok', text: res.message });
+      setAdjPerdaoDays('');
+      setAdjDetractionDays('');
+      setAdjDetractionStart('');
+      setAdjDetractionEnd('');
+      setAdjDispatchRef('');
+      setLegalActionPanel(null);
+    } catch (err) {
+      handleError(err, 'Erro ao ajustar liquidação da pena.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitCumulo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cumuloProcNumber.trim() || !cumuloCourtName.trim() || !cumuloAcordao.trim()) return;
+    const payload = {
+      selectedProcessIds: cumuloSelectedIds,
+      newProcessNumber: cumuloProcNumber.trim(),
+      courtName: cumuloCourtName.trim(),
+      acordaoNumber: cumuloAcordao.trim(),
+      penaUnicaAnos: Math.max(0, parseInt(cumuloYears || '0', 10) || 0),
+      penaUnicaMeses: Math.max(0, parseInt(cumuloMonths || '0', 10) || 0),
+      penaUnicaDias: Math.max(0, parseInt(cumuloDays || '0', 10) || 0)
+    };
+    if (!apiActive) {
+      const res = pnapStore.registerCumuloJuridicoOffline(currentUser, inmate.inmateId, payload);
+      if (!res.success || !res.inmate) {
+        setFeedback({ type: 'err', text: res.message });
+        return;
+      }
+      syncUpdatedInmate(res.inmate);
+      setProcesses(pnapStore.getProcessesForInmateOffline(inmate.inmateId));
+      setFeedback({ type: 'ok', text: res.message });
+      setCumuloProcNumber('');
+      setCumuloAcordao('');
+      setLegalActionPanel(null);
+      return;
+    }
+    setBusy(true);
+    setConflictRefreshNeeded(false);
+    try {
+      const res = await registerCumuloJuridicoViaApi(inmate.inmateId, {
+        ...payload,
+        expectedVersion: inmate.version
+      });
+      syncUpdatedInmate(res.inmate);
+      const refreshed = await fetchInmateProcessesViaApi(inmate.inmateId);
+      setProcesses(refreshed.processes);
+      setFeedback({ type: 'ok', text: res.message });
+      setCumuloProcNumber('');
+      setCumuloAcordao('');
+      setLegalActionPanel(null);
+    } catch (err) {
+      handleError(err, 'Erro ao registar cúmulo jurídico.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitInstructLc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!penalSummary.canInstructLc || !lcAlvaraNumber.trim() || !lcJudgeName.trim()) return;
+    const leadCond = activeCondemnedProcs[0];
+    const isDirector = ['CENTRAL_ADMIN', 'PROVINCIAL_COMMAND', 'ESTABLISHMENT_DIRECTOR'].includes(role);
+    const exitPayload = {
+      modality: 'LIBERDADE_CONDICIONAL' as const,
+      documentNumber: lcAlvaraNumber.trim(),
+      authorityOrDetail: lcJudgeName.trim(),
+      exitDate: lcExitDate || todayIsoDate(),
+      extinguishProcessId: leadCond?.processId,
+      instructOnly: !isDirector,
+      exitChecklist: {
+        warrantSignedAndStamped: true,
+        warrantAttachmentRef: lcWarrantRef.trim() || lcAlvaraNumber.trim(),
+        portariaBiometricVerified: true,
+        propertyReturnSigned: true,
+        peculioClosedAndDelivered: true,
+        stateUniformReturned: true
+      },
+      expectedVersion: inmate.version
+    };
+    if (!apiActive) {
+      const res = pnapStore.registerInmateExit(currentUser, { inmateId: inmate.inmateId, ...exitPayload });
+      if (!res.success) {
+        setFeedback({ type: 'err', text: res.message });
+        return;
+      }
+      if (res.inmate) syncUpdatedInmate(res.inmate);
+      setProcesses(pnapStore.getProcessesForInmateOffline(inmate.inmateId));
+      setFeedback({ type: 'ok', text: res.message });
+      setLcAlvaraNumber('');
+      setLcJudgeName('');
+      setLcWarrantRef('');
+      setLegalActionPanel(null);
+      return;
+    }
+    setBusy(true);
+    setConflictRefreshNeeded(false);
+    try {
+      const res = await registerInmateExitViaApi(inmate.inmateId, exitPayload);
+      syncUpdatedInmate(res.inmate);
+      const refreshed = await fetchInmateProcessesViaApi(inmate.inmateId);
+      setProcesses(refreshed.processes);
+      setFeedback({ type: 'ok', text: res.message });
+      setLcAlvaraNumber('');
+      setLcJudgeName('');
+      setLcWarrantRef('');
+      setLegalActionPanel(null);
+    } catch (err) {
+      handleError(err, 'Erro ao instruir Liberdade Condicional.');
     } finally {
       setBusy(false);
     }
@@ -279,21 +829,133 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
     }
   };
 
+  const currentRegime = normalizePrisonRegime(inmate.admission?.penalRegime);
+  const regressionTrigger = useMemo(() => evaluateRegimeRegressionTrigger(inmate), [inmate]);
+  const isolationSla = useMemo(
+    () => evaluateDisciplinaryIsolationSla(inmate.disciplinary?.disciplinaryIsolation),
+    [inmate.disciplinary?.disciplinaryIsolation]
+  );
+  const inmateAgeYears = useMemo(
+    () => calculateAgeYears(inmate.profile.dateOfBirth),
+    [inmate.profile.dateOfBirth]
+  );
+  const isYoungAdult16To20 =
+    inmateAgeYears !== null && inmateAgeYears >= 16 && inmateAgeYears < 21;
+
+  const previewInmateForCellFilter = useMemo<Inmate>(
+    () => ({
+      ...inmate,
+      rehabilitation: {
+        ...inmate.rehabilitation,
+        coarguidosIds,
+        inimigosDeclaradosIds,
+        youngAdultAdultCellOverride: youngAdultOverride,
+        youngAdultOverrideReason
+      }
+    }),
+    [inmate, coarguidosIds, inimigosDeclaradosIds, youngAdultOverride, youngAdultOverrideReason]
+  );
+
+  const compatibleCellResult = useMemo(
+    () =>
+      listCompatibleDestinationCells({
+        est: unitEstablishment,
+        inmate: previewInmateForCellFilter,
+        allInmatesInUnit: unitInmates,
+        effectiveRegime: currentRegime,
+        movInternaTipo: 'MUDANCA_CELA_PAVILHAO',
+        directorYoungAdultOverride: youngAdultOverride,
+        directorOverrideReason: youngAdultOverrideReason,
+        hasIndividualPlan: Boolean(
+          inmate.admission?.triageIndividualPlanRef ||
+            (inmate.documents || []).some((d) => d.type === 'PLANO_INDIVIDUAL')
+        )
+      }),
+    [
+      unitEstablishment,
+      previewInmateForCellFilter,
+      unitInmates,
+      currentRegime,
+      youngAdultOverride,
+      youngAdultOverrideReason,
+      inmate.admission?.triageIndividualPlanRef,
+      inmate.documents
+    ]
+  );
+
+  const selectedCellOption = useMemo(
+    () => compatibleCellResult.compatibleCells.find((c) => c.cellId === rehabTargetCell),
+    [compatibleCellResult.compatibleCells, rehabTargetCell]
+  );
+
+  const regimeEligibility = useMemo(
+    () =>
+      evaluateRegimeChangeEligibility(inmate, targetRegime, {
+        dispatchRef: regimeDispatchRef,
+        rehabOpinion
+      }),
+    [inmate, targetRegime, regimeDispatchRef, rehabOpinion]
+  );
+
   const handleSaveRehab = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!apiActive) {
-      syncUpdatedInmate({
-        ...inmate,
-        rehabilitation: {
-          ...inmate.rehabilitation,
-          riskLevel: rehabRisk,
-          conductClassification: rehabConduct,
-          jobAssignment: rehabJob.trim()
-        }
+    if (youngAdultOverride && isYoungAdult16To20 && !youngAdultOverrideReason.trim()) {
+      setFeedback({
+        type: 'err',
+        text: 'Exceção etária (16–21 anos) exige fundamentação no Plano Individual pelo Diretor.'
       });
-      setFeedback({ type: 'ok', text: 'Classificação atualizada localmente.' });
       return;
     }
+
+    if (!apiActive) {
+      const updateRes = pnapStore.updateRehabilitationOffline(currentUser, inmate.inmateId, {
+        riskLevel: rehabRisk,
+        conductClassification: rehabConduct,
+        jobAssignment: rehabJob.trim(),
+        rehabOpinion,
+        rehabOpinionNotes: rehabOpinionNotes.trim(),
+        coarguidosIds,
+        inimigosDeclaradosIds,
+        youngAdultAdultCellOverride: youngAdultOverride,
+        youngAdultOverrideReason: youngAdultOverrideReason.trim() || undefined
+      });
+      if (!updateRes.success || !updateRes.inmate) {
+        setFeedback({ type: 'err', text: updateRes.message });
+        return;
+      }
+
+      let baseInmate = updateRes.inmate;
+      if (rehabTargetCell.trim()) {
+        const relocRes = pnapStore.executeInternalMovementOffline(currentUser, inmate.inmateId, {
+          movInternaTipo: 'MUDANCA_CELA_PAVILHAO',
+          targetPavilionId: selectedCellOption?.pavilionId,
+          targetBlockId: selectedCellOption?.blockId,
+          targetCellId: rehabTargetCell.trim(),
+          directorYoungAdultOverride: youngAdultOverride,
+          directorOverrideReason: youngAdultOverrideReason.trim() || undefined,
+          reason: 'Reclassificação / Alteração de Alojamento (Reabilitação)'
+        });
+        if (!relocRes.success || !relocRes.inmate) {
+          syncUpdatedInmate({ ...baseInmate });
+          setFeedback({ type: 'err', text: relocRes.message });
+          return;
+        }
+        baseInmate = relocRes.inmate;
+        if (relocRes.movement) setMovements((prev) => [relocRes.movement!, ...prev]);
+        setRehabTargetCell('');
+        setFeedback({
+          type: 'ok',
+          text: relocRes.capacityWarning
+            ? `Classificação e alojamento atualizados (${relocRes.capacityWarning}).`
+            : 'Classificação e alojamento atualizados com validação das 7 travas.'
+        });
+      } else {
+        setFeedback({ type: 'ok', text: 'Classificação, parecer e incompatibilidades atualizados.' });
+      }
+      syncUpdatedInmate({ ...baseInmate });
+      return;
+    }
+
     setBusy(true);
     setConflictRefreshNeeded(false);
     try {
@@ -301,13 +963,25 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
         riskLevel: rehabRisk,
         conductClassification: rehabConduct,
         jobAssignment: rehabJob.trim(),
-        ...(rehabTargetCell.trim() ? { targetCellId: rehabTargetCell.trim() } : {}),
+        rehabOpinion,
+        rehabOpinionNotes: rehabOpinionNotes.trim(),
+        coarguidosIds,
+        inimigosDeclaradosIds,
+        youngAdultAdultCellOverride: youngAdultOverride,
+        youngAdultOverrideReason: youngAdultOverrideReason.trim() || undefined,
+        ...(rehabTargetCell.trim()
+          ? {
+              targetPavilionId: selectedCellOption?.pavilionId,
+              targetBlockId: selectedCellOption?.blockId,
+              targetCellId: rehabTargetCell.trim()
+            }
+          : {}),
         securityOverride: rehabOverride,
         expectedVersion: inmate.version
       });
       syncUpdatedInmate(res.inmate);
       setRehabTargetCell('');
-      setFeedback({ type: 'ok', text: 'Reabilitação e classificação atualizadas.' });
+      setFeedback({ type: 'ok', text: 'Reabilitação, parecer e incompatibilidades atualizados.' });
     } catch (err) {
       handleError(err, 'Erro ao atualizar reabilitação.');
     } finally {
@@ -315,9 +989,110 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
     }
   };
 
+  const handleExecuteRegimeChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!furCapabilities.canMoveInternal) {
+      setFeedback({
+        type: 'err',
+        text:
+          furCapabilities.blockedActionReason ||
+          'Alteração de regime bloqueada pelo estado atual na State Machine da FUR.'
+      });
+      return;
+    }
+    if (!regimeEligibility.allowed) {
+      setFeedback({
+        type: 'err',
+        text: regimeEligibility.message || 'Alteração de regime bloqueada pelas regras legais.'
+      });
+      return;
+    }
+    const effectiveDispatch = regimeDispatchRef.trim();
+    const effectiveReason =
+      regimeReason.trim() ||
+      `Alteração de regime (${PRISON_REGIME_LABELS[currentRegime]} ➔ ${PRISON_REGIME_LABELS[targetRegime]})`;
+
+    if (!apiActive) {
+      const res = pnapStore.executeInternalMovementOffline(currentUser, inmate.inmateId, {
+        movInternaTipo: 'ALTERACAO_REGIME',
+        targetRegime,
+        rehabOpinion,
+        dispatchRef: effectiveDispatch,
+        documentNumber: effectiveDispatch,
+        authorityOrEscort: currentUser.profile.fullName,
+        reason: effectiveReason
+      });
+      if (!res.success || !res.inmate) {
+        setFeedback({ type: 'err', text: res.message });
+        return;
+      }
+      syncUpdatedInmate({ ...res.inmate });
+      if (res.movement) setMovements((prev) => [res.movement!, ...prev]);
+      setShowRegimePanel(false);
+      setRegimeDispatchRef('');
+      setRegimeReason('');
+      setFeedback({ type: 'ok', text: res.message });
+      return;
+    }
+
+    setBusy(true);
+    setConflictRefreshNeeded(false);
+    try {
+      const res = await executeInternalMovementViaApi(inmate.inmateId, {
+        movInternaTipo: 'ALTERACAO_REGIME',
+        targetRegime,
+        rehabOpinion,
+        dispatchRef: effectiveDispatch,
+        documentNumber: effectiveDispatch,
+        authorityOrEscort: currentUser.profile.fullName,
+        reason: effectiveReason,
+        expectedVersion: inmate.version
+      });
+      syncUpdatedInmate(res.inmate);
+      setMovements((prev) => [res.movement, ...prev]);
+      setShowRegimePanel(false);
+      setRegimeDispatchRef('');
+      setRegimeReason('');
+      setFeedback({
+        type: 'ok',
+        text: `Regime atualizado para ${PRISON_REGIME_LABELS[targetRegime]} (${effectiveDispatch}).`
+      });
+    } catch (err) {
+      handleError(err, 'Erro ao alterar regime prisional.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRegisterMovement = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!apiActive || !movDoc.trim() || !movEscort.trim()) return;
+    if (!movTransitionEval.allowed) {
+      setFeedback({
+        type: 'err',
+        text:
+          movTransitionEval.reason ||
+          'Movimentação bloqueada pelo estado atual na State Machine da FUR.'
+      });
+      return;
+    }
+    if (!movDoc.trim() || !movEscort.trim()) return;
+    if (!apiActive) {
+      const res = pnapStore.registerTemporaryMovementOffline(currentUser, inmate.inmateId, {
+        type: movType,
+        documentNumber: movDoc.trim(),
+        authorityOrEscort: movEscort.trim()
+      });
+      if (!res.success || !res.inmate || !res.movement) {
+        setFeedback({ type: 'err', text: res.message });
+        return;
+      }
+      syncUpdatedInmate({ ...res.inmate });
+      setMovements((prev) => [res.movement!, ...prev]);
+      setMovDoc('');
+      setMovEscort('');
+      setFeedback({ type: 'ok', text: res.message });
+      return;
+    }
     setBusy(true);
     setConflictRefreshNeeded(false);
     try {
@@ -346,7 +1121,26 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
     e.preventDefault();
     if (!incDesc.trim() || !incActions.trim()) return;
     if (!apiActive) {
-      setFeedback({ type: 'err', text: 'Conecte-se à API oficial para registar sanções disciplinares.' });
+      const res = pnapStore.registerIncidentOnFurOffline(currentUser, inmate.inmateId, {
+        type: incType,
+        severity: incSeverity,
+        description: incDesc.trim(),
+        actionsTaken: incActions.trim(),
+        sanctionMeasure: incSanction.trim() || undefined,
+        visitsBlockedUntil: incBlockVisitsUntil.trim() || undefined,
+        meritPenaltyPoints: incSeverity === 'CRITICA' ? 20 : incSeverity === 'ALTA' ? 10 : 5,
+        source: 'INTERNO'
+      });
+      if (!res.success || !res.inmate) {
+        setFeedback({ type: 'err', text: res.message });
+        return;
+      }
+      syncUpdatedInmate({ ...res.inmate });
+      setIncDesc('');
+      setIncActions('');
+      setIncSanction('');
+      setIncBlockVisitsUntil('');
+      setFeedback({ type: 'ok', text: res.message });
       return;
     }
     setBusy(true);
@@ -360,6 +1154,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
         sanctionMeasure: incSanction.trim() || undefined,
         visitsBlockedUntil: incBlockVisitsUntil.trim() || undefined,
         meritPenaltyPoints: incSeverity === 'CRITICA' ? 20 : incSeverity === 'ALTA' ? 10 : 5,
+        source: 'INTERNO',
         expectedVersion: inmate.version
       });
       syncUpdatedInmate(res.inmate);
@@ -378,7 +1173,12 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   const custodyBadge = inmate.custodyState || inmate.currentStatus;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/80 backdrop-blur-sm">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/80 backdrop-blur-sm"
+    >
       <div className="bg-[#0b192c] text-white w-full max-w-4xl rounded-3xl shadow-2xl border border-blue-900/60 overflow-hidden flex flex-col max-h-[92dvh]">
         {/* Cabeçalho */}
         <div className="bg-gradient-to-r from-[#10233f] to-[#152e55] p-4 sm:p-5 border-b border-blue-800/60 flex items-start justify-between gap-2 shrink-0">
@@ -399,11 +1199,33 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                       ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
                       : custodyBadge === 'EVADIDO'
                       ? 'bg-rose-950 text-rose-300 border-rose-700'
+                      : custodyBadge === 'EM_PASSE_EXTRAPENAL'
+                      ? 'bg-amber-950 text-amber-300 border-amber-700'
+                      : custodyBadge === 'NAO_RETORNADO_PASSE'
+                      ? 'bg-orange-950 text-orange-300 border-orange-600'
+                      : custodyBadge === 'LIBERTADO'
+                      ? 'bg-blue-950 text-blue-300 border-blue-700'
+                      : custodyBadge === 'FALECIDO'
+                      ? 'bg-slate-900 text-slate-300 border-slate-600'
                       : 'bg-purple-950 text-purple-300 border-purple-700'
                   }`}
                 >
                   {custodyBadge}
                 </span>
+                <span
+                  title={furCapabilities.metadata.operationalDescription}
+                  className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-slate-900/90 text-slate-200 border border-slate-700"
+                >
+                  {furCapabilities.furStatus} · Efetivo: {furCapabilities.metadata.effectiveRosterLabel} · Cela:{' '}
+                  {furCapabilities.metadata.physicalCellLabel} · Pena:{' '}
+                  {furCapabilities.metadata.sentenceTimeLabel}
+                </span>
+                {isTemporarilyAbsentInExternalConduction(inmate.custodyState) && (
+                  <span className="text-[11px] font-semibold text-sky-300">
+                    <span aria-hidden="true">· </span>
+                    Ausente Temporariamente (Condução Externa · vaga preservada)
+                  </span>
+                )}
                 <span
                   className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
                     inmate.legal.legalStatus === 'CONDENADO'
@@ -413,11 +1235,20 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                 >
                   {inmate.legal.legalStatus}
                 </span>
+                {(inmate.reentryCount || 0) > 0 && (
+                  <span className="text-[10px] text-blue-200 bg-blue-950 px-2 py-0.5 rounded border border-blue-700 font-semibold">
+                    Ciclo #{(inmate.admissionCycles?.length || (inmate.reentryCount || 0) + 1)}
+                  </span>
+                )}
                 <span className="text-[10px] text-slate-300 bg-slate-900/80 px-2 py-0.5 rounded border border-slate-700 font-mono">
                   v{inmate.version || 1}
                 </span>
                 <span className="text-[10px] text-blue-300 bg-blue-950 px-2 py-0.5 rounded border border-blue-800">
                   {inmate.provinceId.toUpperCase()}
+                </span>
+                <span className="text-[11px] text-slate-300">
+                  <span aria-hidden="true">· </span>
+                  Regime {PRISON_REGIME_LABELS[currentRegime]}
                 </span>
               </div>
               <h2 className="text-lg sm:text-xl font-bold text-white mt-1 truncate">
@@ -429,14 +1260,17 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar"
-            className="text-slate-400 hover:text-white bg-slate-800/60 p-2 rounded-xl transition-colors cursor-pointer shrink-0"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <ModalBackButton onClick={onClose} label="Voltar" />
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar"
+              className="text-slate-400 hover:text-white bg-slate-800/60 p-2 rounded-xl transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Abas */}
@@ -472,6 +1306,33 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
             );
           })}
         </div>
+
+        {/* Alerta de Gatilho de Regressão de Regime (Evasão / Infração Grave) */}
+        {regressionTrigger.triggered && (
+          <div className="mx-4 mt-3 px-3.5 py-2.5 rounded-xl bg-amber-950/60 border border-amber-600/60 text-amber-100 text-xs flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="min-w-0 space-y-0.5">
+              <div className="font-semibold text-amber-300">
+                Alerta Legal · Regressão de Regime Exigida{regressionTrigger.mustLeaveOpenRegime ? ' (Saída obrigatória do regime ABERTO)' : ''}
+              </div>
+              <div className="text-[11px] text-amber-100/90 break-words">
+                {regressionTrigger.reasons.join(' ')}
+              </div>
+            </div>
+            {(canRehab || canPenalControl) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('rehabilitation');
+                  setTargetRegime(currentRegime === 'ABERTO' ? 'SEMIABERTO' : 'FECHADO');
+                  setShowRegimePanel(true);
+                }}
+                className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold px-3 py-1.5 rounded-lg text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Reavaliar Regressão de Regime
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Feedback & Conflito de Versão */}
         {feedback && (
@@ -518,17 +1379,94 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
           {/* TAB 1: PERFIL */}
           {activeTab === 'profile' && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-2">
+              {(inmate.isTerminalClosure || custodyBadge === 'FALECIDO') && (
+                <div className="md:col-span-2 bg-slate-900 border border-rose-700/70 p-3 rounded-2xl flex flex-wrap items-center justify-between gap-2">
+                  <strong className="text-rose-300">
+                    ÓBITO CONFIRMADO · ARQUIVO TERMINAL (REINTERNAMENTO BLOQUEADO)
+                  </strong>
+                  <span className="font-mono text-slate-300">
+                    {inmate.deceasedConfirmedAt || inmate.lastExitDate || ''}
+                    {inmate.deceasedCertificateNumber
+                      ? ` · Certidão ${inmate.deceasedCertificateNumber}`
+                      : ''}
+                  </span>
+                </div>
+              )}
+
+              {inmate.activePass &&
+                (custodyBadge === 'EM_PASSE_EXTRAPENAL' ||
+                  custodyBadge === 'NAO_RETORNADO_PASSE') && (
+                  <div className="md:col-span-2 bg-amber-950/60 border border-amber-700/70 p-3 rounded-2xl flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <strong className="text-amber-300">
+                        Passe Extrapenal {inmate.activePass.documentNumber} · {custodyBadge}
+                      </strong>
+                      <div className="text-[11px] text-slate-300 font-mono">
+                        Prazo: {inmate.activePass.returnDueAt.replace('T', ' ')} · Cela reservada:{' '}
+                        {inmate.activePass.reservedCellId}
+                      </div>
+                    </div>
+                    {isPassOverdue(inmate.activePass.returnDueAt) && (
+                      <span className="text-[10px] font-bold bg-orange-950 text-orange-300 border border-orange-600 px-2 py-0.5 rounded">
+                        PRAZO EXPIRADO
+                      </span>
+                    )}
+                  </div>
+                )}
+
+              <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-1.5 text-[11px]">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-blue-400 mb-2 flex items-center gap-2">
                   <User className="w-4 h-4" /> Dados Pessoais & Família
                 </h3>
+                {inmate.profile.otherKnownNames && inmate.profile.otherKnownNames.length > 0 && (
+                  <div>
+                    <span className="text-slate-400">Alcunhas / Outros Nomes: </span>
+                    <strong className="text-amber-300">{inmate.profile.otherKnownNames.join(', ')}</strong>
+                  </div>
+                )}
                 <div>
-                  <span className="text-slate-400">BI Nacional: </span>
-                  <strong className="text-white font-mono">{inmate.profile.biNumber}</strong>
+                  <span className="text-slate-400">
+                    {inmate.profile.idDocumentType ? `Doc. (${inmate.profile.idDocumentType}): ` : 'BI Nacional: '}
+                  </span>
+                  <strong className="text-white font-mono">
+                    {inmate.profile.idDocumentNumber || inmate.profile.biNumber || 'Sem Documento'}
+                  </strong>
+                  {inmate.profile.idDocumentValidity && (
+                    <span className="text-slate-400 font-mono ml-2">
+                      (Val.: {inmate.profile.idDocumentValidity})
+                    </span>
+                  )}
                 </div>
                 <div>
-                  <span className="text-slate-400">Data de Nascimento: </span>
-                  <strong className="text-white">{inmate.profile.dateOfBirth}</strong>
+                  <span className="text-slate-400">Nascimento / Nacionalidade: </span>
+                  <strong className="text-white">
+                    {inmate.profile.dateOfBirth} · {inmate.profile.nationality || 'Angolana'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-400">Naturalidade: </span>
+                  <strong className="text-white">
+                    {[
+                      inmate.profile.provinceOfOrigin,
+                      inmate.profile.birthCountryOrDetail,
+                      inmate.profile.birthMunicipality,
+                      inmate.profile.birthCommune
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-400">Estado Civil / Profissão / Habilitações: </span>
+                  <strong className="text-white">
+                    {[
+                      inmate.profile.maritalStatus,
+                      inmate.profile.profession,
+                      inmate.profile.educationLevel
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || 'N/D'}
+                  </strong>
                 </div>
                 <div>
                   <span className="text-slate-400">Filiação: </span>
@@ -537,56 +1475,260 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-400">Residência / Bairro: </span>
-                  <strong className="text-white">{inmate.profile.neighborhood}</strong>
-                </div>
-                <div>
-                  <span className="text-slate-400">Contacto de Emergência: </span>
-                  <strong className="text-amber-300 font-mono">
-                    {inmate.profile.emergencyContact.name} ({inmate.profile.emergencyContact.phone})
+                  <span className="text-slate-400">Residência Atual: </span>
+                  <strong className="text-white">
+                    {[
+                      inmate.profile.residenceProvince,
+                      inmate.profile.residenceMunicipality,
+                      inmate.profile.residenceCommune,
+                      inmate.profile.neighborhood,
+                      inmate.profile.residenceAddress
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
                   </strong>
                 </div>
+                <div>
+                  <span className="text-slate-400">1º Contacto de Emergência: </span>
+                  <strong className="text-amber-300 font-mono">
+                    {inmate.profile.emergencyContact.name} ({inmate.profile.emergencyContact.relationship}) · {inmate.profile.emergencyContact.phone || 'S/Tel'}
+                  </strong>
+                </div>
+                {inmate.profile.secondaryEmergencyContact?.name && (
+                  <div>
+                    <span className="text-slate-400">2º Contacto Familiar: </span>
+                    <strong className="text-amber-200 font-mono">
+                      {inmate.profile.secondaryEmergencyContact.name} ({inmate.profile.secondaryEmergencyContact.relationship}) · {inmate.profile.secondaryEmergencyContact.phone || 'S/Tel'}
+                    </strong>
+                  </div>
+                )}
+                {inmate.profile.identityVerification?.verifiedByName && (
+                  <div className="pt-1 border-t border-blue-900/40 text-[10px] text-emerald-300">
+                    Identidade confirmada por: <strong>{inmate.profile.identityVerification.verifiedByName}</strong> ({inmate.profile.identityVerification.method})
+                  </div>
+                )}
               </div>
 
-              <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-2">
+              <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-1.5 text-[11px]">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-blue-400 mb-2 flex items-center gap-2">
-                  <MapPin className="w-4 h-4" /> Localização Interna na Comarca
+                  <MapPin className="w-4 h-4" /> Localização & Enquadramento Judicial
                 </h3>
-                <div>
-                  <span className="text-slate-400">Estabelecimento: </span>
-                  <strong className="text-white">{inmate.establishmentId}</strong>
-                </div>
-                <div>
-                  <span className="text-slate-400">Pavilhão / Bloco / Cela: </span>
-                  <strong className="text-emerald-400 font-semibold">
-                    {inmate.pavilionId} · {inmate.blockId} · {inmate.cellId}
-                  </strong>
-                </div>
+                {(() => {
+                  const estObj = pnapStore
+                    .getEstablishments(inmate.provinceId)
+                    .find((e) => e.establishmentId === inmate.establishmentId);
+                  const locDisplay = resolveLocationDisplay(inmate, estObj);
+                  const custodyLabel = inmate.custodyState || inmate.currentStatus;
+                  return (
+                    <>
+                      <div>
+                        <span className="text-slate-400">Estabelecimento: </span>
+                        <strong className="text-white">
+                          {estObj ? `${estObj.name} (${estObj.code})` : inmate.establishmentId}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Situação de Custódia: </span>
+                        <strong className="text-blue-200 font-mono">{custodyLabel}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Localização Física: </span>
+                        {locDisplay.isProvisional ? (
+                          <span className="inline-flex flex-wrap items-center gap-1.5">
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/50 text-amber-300 font-bold text-[10px]">
+                              PROVISÓRIA · Sem Cela Definitiva
+                            </span>
+                            <strong className="text-amber-200">{locDisplay.label}</strong>
+                          </span>
+                        ) : (
+                          <strong className="text-emerald-400 font-semibold">
+                            {locDisplay.label}
+                          </strong>
+                        )}
+                      </div>
+                      {locDisplay.isProvisional && locDisplay.provisionalReason && (
+                        <div className="text-[10px] text-amber-300/90">
+                          Motivo provisório: {locDisplay.provisionalReason}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
                 <div className="pt-2 border-t border-blue-900/40">
                   <span className="text-slate-400">Admissão: </span>
                   <strong className="text-white">{inmate.admission.admissionDate}</strong>
                 </div>
+                {inmate.admission.intakeFraming && (
+                  <div>
+                    <span className="text-slate-400">Enquadramento: </span>
+                    <strong className="text-blue-300">{inmate.admission.intakeFraming}</strong>
+                  </div>
+                )}
+                {inmate.admission.preventiveBasis && (
+                  <div>
+                    <span className="text-slate-400">Fundamento Preventivo: </span>
+                    <strong className="text-white">{inmate.admission.preventiveBasis}</strong>
+                  </div>
+                )}
+                {inmate.admission.sentenceAcordaoNumber && (
+                  <div>
+                    <span className="text-slate-400">Sentença / Acórdão: </span>
+                    <strong className="text-white font-mono">
+                      {inmate.admission.sentenceAcordaoNumber}
+                      {inmate.admission.transitDate ? ` · Trânsito: ${inmate.admission.transitDate}` : ''}
+                    </strong>
+                  </div>
+                )}
+                {inmate.admission.executionOrderNumber && (
+                  <div>
+                    <span className="text-slate-400">Guia de Execução de Pena: </span>
+                    <strong className="text-white font-mono">
+                      {inmate.admission.executionOrderNumber}
+                      {inmate.admission.penalRegime ? ` (${inmate.admission.penalRegime})` : ''}
+                    </strong>
+                  </div>
+                )}
                 <div>
-                  <span className="text-slate-400">Mandado N.º: </span>
-                  <strong className="text-white font-mono">{inmate.admission.mandateNumber}</strong>
+                  <span className="text-slate-400">Documento Principal: </span>
+                  <strong className="text-white font-mono">
+                    {inmate.admission.supportingDocumentNumber || inmate.admission.mandateNumber}
+                  </strong>
                 </div>
                 <div>
                   <span className="text-slate-400">Oficial de Recepção: </span>
                   <strong className="text-white">{inmate.admission.intakeOfficer}</strong>
                 </div>
               </div>
+
+              <div className="md:col-span-2 bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-blue-400">
+                    Ciclos Vitalícios na FUR ({inmate.admissionCycles?.length || 1} ciclo(s) · {inmate.reentryCount || 0} reinternamento(s))
+                  </h3>
+                  {inmate.judicialRecidivismStatus && (
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                        inmate.judicialRecidivismStatus === 'REINCIDENCIA_DECLARADA_SENTENCA'
+                          ? 'bg-rose-950 text-rose-300 border-rose-700'
+                          : 'bg-slate-900 text-slate-300 border-slate-700'
+                      }`}
+                    >
+                      {inmate.judicialRecidivismStatus}
+                    </span>
+                  )}
+                </div>
+                {inmate.admissionCycles && inmate.admissionCycles.length > 0 ? (
+                  <div className="space-y-1.5">
+                    {inmate.admissionCycles.map((cyc) => (
+                      <div
+                        key={cyc.cycleId}
+                        className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-white">
+                            Ciclo #{cyc.cycleNumber} · {cyc.entryReason}
+                          </div>
+                          <div className="text-[10px] text-slate-400 font-mono">
+                            {cyc.provinceId.toUpperCase()} ({cyc.establishmentId}) · {cyc.entryDate}
+                            {cyc.exitDate ? ` ➔ ${cyc.exitDate} (${cyc.exitReason || ''})` : ' · Em curso'}
+                            {cyc.processNumbers.length > 0
+                              ? ` · Proc: ${cyc.processNumbers.join(', ')}`
+                              : ''}
+                          </div>
+                        </div>
+                        <span
+                          className={`text-[9px] font-bold px-2 py-0.5 rounded border shrink-0 ${
+                            cyc.status === 'ATIVO'
+                              ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
+                              : cyc.status === 'SUSPENSO_PASSE'
+                              ? 'bg-amber-950 text-amber-300 border-amber-700'
+                              : cyc.status === 'INTERROMPIDO_EVASAO'
+                              ? 'bg-rose-950 text-rose-300 border-rose-700'
+                              : 'bg-slate-900 text-slate-300 border-slate-700'
+                          }`}
+                        >
+                          {cyc.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 font-mono">
+                    Ciclo #1 · PRIMEIRA_ADMISSAO · {inmate.admission.admissionDate} · Proc.{' '}
+                    {inmate.admission.processNumber}
+                  </div>
+                )}
+              </div>
+
+              <div className="md:col-span-2 bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                    Visitantes Autorizados & Visitas na FUR ({inmate.visitors?.length || 0} visitantes · {inmate.visits?.length || 0} entradas)
+                  </h3>
+                </div>
+                {!inmate.visitors || inmate.visitors.length === 0 ? (
+                  <div className="text-slate-400 text-[11px]">
+                    Nenhum visitante cadastrado nesta FUR.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {inmate.visitors.map((v) => (
+                      <div
+                        key={v.visitorId}
+                        className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-white truncate">{v.fullName}</div>
+                          <div className="text-[10px] text-slate-400 font-mono truncate">
+                            BI {v.biNumber} · {v.relationship}
+                            {v.lastVisitDate ? ` · Última: ${v.lastVisitDate}` : ''}
+                          </div>
+                        </div>
+                        <span
+                          className={`text-[9px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${
+                            v.status === 'AUTORIZADO'
+                              ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
+                              : 'bg-rose-950 text-rose-300 border-rose-700'
+                          }`}
+                        >
+                          {v.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
-          {/* TAB 2: JURÍDICO & PROCESSOS MÚLTIPLOS */}
+          {/* TAB 2: JURÍDICO & MOTOR DE PRAZOS PENAIS */}
           {activeTab === 'legal' && (
-            <div className="space-y-4">
-              <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50">
-                <div className="flex items-center justify-between mb-3">
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                    <Scale className="w-4 h-4 text-amber-400" /> Situação Processual Consolidada
-                  </h3>
-                  {canPenalControl && apiActive && (
+            <div className="space-y-3">
+              {/* Cabeçalho + Badges Sintéticos */}
+              <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                      <Scale className="w-4 h-4 text-amber-400" /> Prazos Penais & Processos
+                    </h3>
+                    {penalSummary.badges.map((b) => (
+                      <span
+                        key={b.code}
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                          b.tone === 'danger'
+                            ? 'bg-rose-950/80 text-rose-300 border-rose-700'
+                            : b.tone === 'warn'
+                            ? 'bg-amber-950/80 text-amber-300 border-amber-700'
+                            : b.tone === 'ok'
+                            ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700'
+                            : 'bg-sky-950/80 text-sky-300 border-sky-700'
+                        }`}
+                      >
+                        {b.label}
+                      </span>
+                    ))}
+                  </div>
+                  {canPenalControl && (
                     <button
                       type="button"
                       onClick={() => setShowAddProcess((v) => !v)}
@@ -598,44 +1740,634 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <span className="text-slate-400">Tipologia Principal:</span>
-                    <p className="font-semibold text-white mt-0.5">
-                      {inmate.legal.crimeCategory} ({inmate.legal.penalCodeArticle})
-                    </p>
-                  </div>
-                  <div>
-                    <span className="text-slate-400">Processo / Tribunal Base:</span>
-                    <p className="font-semibold text-white mt-0.5">
-                      {inmate.admission.processNumber} · {inmate.admission.courtName}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="mt-3 pt-3 border-t border-blue-900/50 grid grid-cols-2 md:grid-cols-4 gap-2">
+                {/* Datas Read-Only de Liquidação & Prisão Preventiva */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
                   <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
-                    <span className="text-slate-400 block text-[10px]">Tempo Cumprido</span>
-                    <strong className="text-white">{inmate.legal.timeServedMonths} Meses</strong>
-                  </div>
-                  <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
-                    <span className="text-slate-400 block text-[10px]">Total da Pena</span>
-                    <strong className="text-emerald-400">
-                      {inmate.legal.totalSentenceYears}a ({inmate.legal.totalSentenceMonths}m)
+                    <span className="text-slate-400 block text-[10px]">Termo da Pena</span>
+                    <strong className="text-white font-mono tabular-nums">
+                      {penalSummary.primaryLiquidation?.dataTermoPena || inmate.legal.endOfSentenceDate || '—'}
                     </strong>
                   </div>
                   <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
-                    <span className="text-slate-400 block text-[10px]">Condicional Apta</span>
-                    <strong className="text-amber-300">{inmate.legal.eligibleParoleDate || '—'}</strong>
+                    <span className="text-slate-400 block text-[10px]">Licença 1/4</span>
+                    <strong className="text-sky-300 font-mono tabular-nums">
+                      {penalSummary.primaryLiquidation?.dataLicenca14 || 'N.A.'}
+                    </strong>
                   </div>
                   <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
-                    <span className="text-slate-400 block text-[10px]">Termo da Pena</span>
-                    <strong className="text-white">{inmate.legal.endOfSentenceDate || '—'}</strong>
+                    <span className="text-slate-400 block text-[10px]">Condicional (LC)</span>
+                    <strong
+                      className={`font-mono tabular-nums ${
+                        penalSummary.primaryLiquidation?.lcRuleApplied === 'VEDADA_ART_63'
+                          ? 'text-rose-400'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {penalSummary.primaryLiquidation?.lcRuleApplied === 'VEDADA_ART_63'
+                        ? 'VEDADA ART. 63'
+                        : penalSummary.primaryLiquidation?.dataLc || inmate.legal.eligibleParoleDate || '—'}
+                    </strong>
+                  </div>
+                  <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
+                    <span className="text-slate-400 block text-[10px]">Vencimento PP</span>
+                    <strong
+                      className={`font-mono tabular-nums ${
+                        penalSummary.primaryPreventive?.alertLevel === 'EXCESSO_PRAZO' ||
+                        penalSummary.primaryPreventive?.alertLevel === 'ALERTA_5D'
+                          ? 'text-rose-400'
+                          : penalSummary.primaryPreventive?.alertLevel === 'ALERTA_15D'
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                      }`}
+                    >
+                      {penalSummary.primaryPreventive
+                        ? `${penalSummary.primaryPreventive.dataVencimentoPp} (${penalSummary.primaryPreventive.daysRemaining}d)`
+                        : '—'}
+                    </strong>
+                  </div>
+                  <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
+                    <span className="text-slate-400 block text-[10px]">Detração Única / Perdão</span>
+                    <strong className="text-emerald-300 font-mono tabular-nums">
+                      {penalSummary.uniqueDetractionDays}d / {penalSummary.totalPardonDays}d
+                    </strong>
+                  </div>
+                  <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
+                    <span className="text-slate-400 block text-[10px]">Fuga (Susp.)</span>
+                    <strong className="text-rose-300 font-mono tabular-nums">
+                      {penalSummary.totalEscapeDays}d
+                    </strong>
                   </div>
                 </div>
+
+                {penalSummary.successiveEvaluation?.isSuccessive && (
+                  <div className="bg-[#0b192c] px-3 py-2 rounded-xl border border-sky-800/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-bold text-sky-300">
+                      Execução Sucessiva ({penalSummary.successiveEvaluation.steps.length} penas)
+                    </span>
+                    <span className="font-mono text-slate-200 tabular-nums">
+                      Teto 5/6: {penalSummary.successiveEvaluation.fiveSixthsCapDate || '—'} · Termo Combinado:{' '}
+                      {penalSummary.successiveEvaluation.combinedEndDate || '—'}
+                    </span>
+                  </div>
+                )}
+
+                {/* Botões de Ação Condicionais (Zero Texto Explicativo) */}
+                {canPenalControl && (
+                  <div className="pt-2 border-t border-blue-900/50 flex flex-wrap gap-1.5">
+                    {activePreventiveProcs.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const p = activePreventiveProcs[0];
+                            setTargetProcId(p.processId);
+                            const ev = computePreventiveDetentionEvaluation(p, inmate);
+                            if (ev) setNextMilestone(ev.targetMilestone);
+                            setLegalActionPanel((cur) => (cur === 'MARCO' ? null : 'MARCO'));
+                          }}
+                          className="bg-slate-800 hover:bg-blue-700 text-slate-100 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer"
+                        >
+                          + Marco Processual
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTargetProcId(activePreventiveProcs[0].processId);
+                            setLegalActionPanel((cur) => (cur === 'COMPLEXIDADE' ? null : 'COMPLEXIDADE'));
+                          }}
+                          className="bg-slate-800 hover:bg-indigo-700 text-slate-100 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer"
+                        >
+                          Complexidade
+                        </button>
+                        {penalSummary.mustGenerateExcessPpOficio && (
+                          <button
+                            type="button"
+                            onClick={handleOpenAndRecordExcessOficio}
+                            className="bg-amber-600 hover:bg-amber-500 text-slate-950 px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer"
+                          >
+                            Gerar Ofício Excesso PP
+                          </button>
+                        )}
+                        {penalSummary.excessPpBlocked && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTargetProcId(activePreventiveProcs[0].processId);
+                              setLegalActionPanel((cur) =>
+                                cur === 'DESPACHO_EXCESSO' ? null : 'DESPACHO_EXCESSO'
+                              );
+                            }}
+                            className="bg-rose-600 hover:bg-rose-500 text-white px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer"
+                          >
+                            Registar Despacho Juiz
+                          </button>
+                        )}
+                      </>
+                    )}
+
+                    {activeAnyProcs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const p = activeCondemnedProcs[0] || activeAnyProcs[0];
+                          setTargetProcId(p.processId);
+                          setAdjInadmissivelLc(Boolean(p.crimeInadmissivelLc));
+                          setAdjGraveTwoThirds(Boolean(p.crimeGraveTwoThirds));
+                          setLegalActionPanel((cur) => (cur === 'AJUSTE' ? null : 'AJUSTE'));
+                        }}
+                        className="bg-slate-800 hover:bg-emerald-700 text-slate-100 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer"
+                      >
+                        + Perdão/Detração
+                      </button>
+                    )}
+
+                    {activeCondemnedProcs.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCumuloSelectedIds(activeCondemnedProcs.map((p) => p.processId));
+                          setCumuloCourtName(activeCondemnedProcs[0]?.courtName || '');
+                          setLegalActionPanel((cur) => (cur === 'CUMULO' ? null : 'CUMULO'));
+                        }}
+                        className="bg-purple-700 hover:bg-purple-600 text-white px-2.5 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer"
+                      >
+                        + Cúmulo Jurídico
+                      </button>
+                    )}
+
+                    {activeCondemnedProcs.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={!penalSummary.canInstructLc}
+                        title={penalSummary.lcBlockReason || 'Instruir Liberdade Condicional'}
+                        onClick={() => {
+                          setLcJudgeName(activeCondemnedProcs[0]?.judgeName || '');
+                          setLegalActionPanel((cur) => (cur === 'INSTRUIR_LC' ? null : 'INSTRUIR_LC'));
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold ${
+                          penalSummary.canInstructLc
+                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
+                            : 'bg-slate-800/60 text-slate-500 border border-slate-700 cursor-not-allowed'
+                        }`}
+                      >
+                        Instruir LC
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {showAddProcess && apiActive && (
+              {/* Painéis Compactos de Ação */}
+              {legalActionPanel === 'MARCO' && activePreventiveProcs.length > 0 && (
+                <form
+                  onSubmit={handleSubmitMilestone}
+                  className="bg-[#10233f] p-3.5 rounded-2xl border border-blue-700/60 space-y-2"
+                >
+                  <div className="font-bold text-blue-300 text-xs">Avançar Marco Processual (Art. 283.º CPPA)</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <select
+                      value={targetProcId || activePreventiveProcs[0]?.processId}
+                      onChange={(e) => setTargetProcId(e.target.value)}
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-2 text-white font-mono text-xs"
+                    >
+                      {activePreventiveProcs.map((p) => (
+                        <option key={p.processId} value={p.processId}>
+                          {p.processNumber}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={nextMilestone}
+                      onChange={(e) => setNextMilestone(e.target.value as ProcessMilestoneTarget)}
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-2 text-white text-xs"
+                    >
+                      {(Object.keys(NEXT_PHASE_BY_MILESTONE) as ProcessMilestoneTarget[]).map((m) => (
+                        <option key={m} value={m}>
+                          {NEXT_PHASE_BY_MILESTONE[m].label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={milestoneDispatchRef}
+                      onChange={(e) => setMilestoneDispatchRef(e.target.value)}
+                      placeholder="Ref. Despacho Manutenção *"
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-2 text-white font-mono text-xs"
+                      required
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLegalActionPanel(null)}
+                      className="bg-slate-800 text-slate-300 px-3 py-1 rounded-lg cursor-pointer"
+                    >
+                      Fechar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="bg-blue-600 hover:bg-blue-500 text-white font-bold px-3.5 py-1 rounded-lg cursor-pointer"
+                    >
+                      Confirmar Marco
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {legalActionPanel === 'DESPACHO_EXCESSO' && activePreventiveProcs.length > 0 && (
+                <form
+                  onSubmit={handleSubmitExcessJudgeDecision}
+                  className="bg-[#10233f] p-3.5 rounded-2xl border border-rose-700/60 space-y-2"
+                >
+                  <div className="font-bold text-rose-300 text-xs">Registar Despacho Judicial (Excesso PP)</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={excessJudgeRef}
+                      onChange={(e) => setExcessJudgeRef(e.target.value)}
+                      placeholder="N.º Despacho / Decisão Judicial *"
+                      className="bg-[#0b192c] border border-rose-800 rounded-xl px-3 py-2 text-white font-mono text-xs"
+                      required
+                    />
+                    <div className="flex justify-end gap-2 items-center">
+                      <button
+                        type="button"
+                        onClick={() => setLegalActionPanel(null)}
+                        className="bg-slate-800 text-slate-300 px-3 py-1.5 rounded-lg cursor-pointer"
+                      >
+                        Fechar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="bg-rose-600 hover:bg-rose-500 text-white font-bold px-3.5 py-1.5 rounded-lg cursor-pointer"
+                      >
+                        Registar Despacho
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+
+              {legalActionPanel === 'OFICIO_PRINT' && oficioPreviewText && (
+                <div className="bg-[#0b192c] p-3.5 rounded-2xl border border-amber-600/60 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-amber-300 text-xs">Ofício de Reexame / Excesso PP</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => window.print()}
+                        className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-2.5 py-1 rounded-lg text-[11px] cursor-pointer"
+                      >
+                        Imprimir
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLegalActionPanel(null)}
+                        className="bg-slate-800 text-slate-300 px-2.5 py-1 rounded-lg text-[11px] cursor-pointer"
+                      >
+                        Fechar
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="text-[11px] font-mono text-slate-200 whitespace-pre-wrap bg-[#10233f] p-3 rounded-xl border border-blue-900/50">
+                    {oficioPreviewText}
+                  </pre>
+                </div>
+              )}
+
+              {legalActionPanel === 'COMPLEXIDADE' && activePreventiveProcs.length > 0 && (
+                <form
+                  onSubmit={handleSubmitComplexidade}
+                  className="bg-[#10233f] p-3.5 rounded-2xl border border-indigo-700/60 space-y-2"
+                >
+                  <div className="font-bold text-indigo-300 text-xs">Especial Complexidade (Art. 283.º, n.º 2 CPPA)</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center">
+                    <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={complexEnabled}
+                        onChange={(e) => setComplexEnabled(e.target.checked)}
+                        className="accent-indigo-500"
+                      />
+                      <span>Ativar Especial Complexidade</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={35}
+                      value={complexMaxYears}
+                      onChange={(e) => setComplexMaxYears(e.target.value)}
+                      placeholder="Pena Máx. Abstrata (Anos > 5) *"
+                      className="bg-[#0b192c] border border-indigo-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={complexDispatchRef}
+                      onChange={(e) => setComplexDispatchRef(e.target.value)}
+                      placeholder="Ref. Despacho Fundamentado *"
+                      className="bg-[#0b192c] border border-indigo-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                      required={complexEnabled}
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLegalActionPanel(null)}
+                      className="bg-slate-800 text-slate-300 px-3 py-1 rounded-lg cursor-pointer"
+                    >
+                      Fechar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-3.5 py-1 rounded-lg cursor-pointer"
+                    >
+                      Aplicar
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {legalActionPanel === 'AJUSTE' && activeAnyProcs.length > 0 && (
+                <form
+                  onSubmit={handleSubmitSentenceAdjustment}
+                  className="bg-[#10233f] p-3.5 rounded-2xl border border-emerald-700/60 space-y-2"
+                >
+                  <div className="font-bold text-emerald-300 text-xs">Perdão / Detração Sem Sobreposição / Tipificação LC</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <select
+                      value={targetProcId || activeAnyProcs[0]?.processId}
+                      onChange={(e) => setTargetProcId(e.target.value)}
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-1.5 text-white font-mono text-xs"
+                    >
+                      {activeAnyProcs.map((p) => (
+                        <option key={p.processId} value={p.processId}>
+                          {p.processNumber}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      min={0}
+                      value={adjPerdaoDays}
+                      onChange={(e) => setAdjPerdaoDays(e.target.value)}
+                      placeholder="+ Dias Perdão (Indulto)"
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={adjDispatchRef}
+                      onChange={(e) => setAdjDispatchRef(e.target.value)}
+                      placeholder="Ref. Diploma / Despacho *"
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                      required
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="date"
+                      value={adjDetractionStart}
+                      onChange={(e) => setAdjDetractionStart(e.target.value)}
+                      aria-label="Início detração"
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-1.5 text-white font-mono text-xs"
+                    />
+                    <input
+                      type="date"
+                      value={adjDetractionEnd}
+                      onChange={(e) => setAdjDetractionEnd(e.target.value)}
+                      aria-label="Fim detração"
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-1.5 text-white font-mono text-xs"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      value={adjDetractionDays}
+                      onChange={(e) => setAdjDetractionDays(e.target.value)}
+                      placeholder="Ou + Dias Detração avulsos"
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-4 text-[11px]">
+                    <label className="flex items-center gap-1.5 text-rose-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={adjInadmissivelLc}
+                        onChange={(e) => setAdjInadmissivelLc(e.target.checked)}
+                        className="accent-rose-500"
+                      />
+                      <span>Crime Inadmissível LC (Art. 63.º CP)</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-amber-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={adjGraveTwoThirds}
+                        onChange={(e) => setAdjGraveTwoThirds(e.target.checked)}
+                        className="accent-amber-500"
+                      />
+                      <span>Crime Grave 2/3 (Art. 59.º, n.º 4 CP)</span>
+                    </label>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLegalActionPanel(null)}
+                      className="bg-slate-800 text-slate-300 px-3 py-1 rounded-lg cursor-pointer"
+                    >
+                      Fechar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-3.5 py-1 rounded-lg cursor-pointer"
+                    >
+                      Recalcular Liquidação
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {legalActionPanel === 'CUMULO' && activeCondemnedProcs.length >= 2 && (
+                <form
+                  onSubmit={handleSubmitCumulo}
+                  className="bg-[#10233f] p-3.5 rounded-2xl border border-purple-700/60 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-bold text-purple-300 text-xs">Cúmulo Jurídico (Art. 78.º CP)</span>
+                    {cumuloValidationPreview && (
+                      <span className="text-[10px] font-mono text-slate-300 tabular-nums">
+                        Limites: [{cumuloValidationPreview.minAllowedDays}d, {cumuloValidationPreview.maxAllowedDays}d] · Detração Única: {cumuloValidationPreview.uniqueDetractionDays}d
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {activeCondemnedProcs.map((p) => {
+                      const checked = cumuloSelectedIds.includes(p.processId);
+                      return (
+                        <label
+                          key={p.processId}
+                          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-mono cursor-pointer ${
+                            checked
+                              ? 'bg-purple-950/70 border-purple-500 text-white'
+                              : 'bg-[#0b192c] border-blue-900 text-slate-400'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setCumuloSelectedIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, p.processId]
+                                  : prev.filter((id) => id !== p.processId)
+                              )
+                            }
+                            className="accent-purple-500"
+                          />
+                          <span>
+                            {p.processNumber} ({p.totalSentenceYears}a {p.totalSentenceMonths}m)
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={cumuloProcNumber}
+                      onChange={(e) => setCumuloProcNumber(e.target.value)}
+                      placeholder="N.º Processo Cúmulo *"
+                      className="bg-[#0b192c] border border-purple-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                      required
+                    />
+                    <input
+                      type="text"
+                      value={cumuloCourtName}
+                      onChange={(e) => setCumuloCourtName(e.target.value)}
+                      placeholder="Tribunal *"
+                      className="bg-[#0b192c] border border-purple-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                      required
+                    />
+                    <input
+                      type="text"
+                      value={cumuloAcordao}
+                      onChange={(e) => setCumuloAcordao(e.target.value)}
+                      placeholder="N.º Acórdão *"
+                      className="bg-[#0b192c] border border-purple-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                      required
+                    />
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      type="number"
+                      min={0}
+                      max={35}
+                      value={cumuloYears}
+                      onChange={(e) => setCumuloYears(e.target.value)}
+                      placeholder="Pena Única Anos *"
+                      className="bg-[#0b192c] border border-purple-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      max={11}
+                      value={cumuloMonths}
+                      onChange={(e) => setCumuloMonths(e.target.value)}
+                      placeholder="Meses"
+                      className="bg-[#0b192c] border border-purple-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      value={cumuloDays}
+                      onChange={(e) => setCumuloDays(e.target.value)}
+                      placeholder="Dias"
+                      className="bg-[#0b192c] border border-purple-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                    />
+                  </div>
+                  {cumuloValidationPreview && !cumuloValidationPreview.valid && (
+                    <div className="text-[11px] text-rose-300 font-semibold">
+                      {cumuloValidationPreview.errors[0]}
+                    </div>
+                  )}
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLegalActionPanel(null)}
+                      className="bg-slate-800 text-slate-300 px-3 py-1 rounded-lg cursor-pointer"
+                    >
+                      Fechar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busy || !cumuloValidationPreview?.valid}
+                      className="bg-purple-600 hover:bg-purple-500 text-white font-bold px-3.5 py-1 rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      Executar Cúmulo Jurídico
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {legalActionPanel === 'INSTRUIR_LC' && penalSummary.canInstructLc && (
+                <form
+                  onSubmit={handleSubmitInstructLc}
+                  className="bg-[#10233f] p-3.5 rounded-2xl border border-emerald-600/70 space-y-2"
+                >
+                  <div className="font-bold text-emerald-300 text-xs">Instruir Liberdade Condicional (Art. 59.º CP)</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={lcAlvaraNumber}
+                      onChange={(e) => setLcAlvaraNumber(e.target.value)}
+                      placeholder="N.º Alvará de Liberdade Condicional *"
+                      className="bg-[#0b192c] border border-emerald-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                      required
+                    />
+                    <input
+                      type="text"
+                      value={lcJudgeName}
+                      onChange={(e) => setLcJudgeName(e.target.value)}
+                      placeholder="Juiz / Tribunal Decisor *"
+                      className="bg-[#0b192c] border border-emerald-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                      required
+                    />
+                    <input
+                      type="text"
+                      value={lcWarrantRef}
+                      onChange={(e) => setLcWarrantRef(e.target.value)}
+                      placeholder="Ref. Mandado Carimbado"
+                      className="bg-[#0b192c] border border-emerald-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                    />
+                    <input
+                      type="date"
+                      value={lcExitDate}
+                      onChange={(e) => setLcExitDate(e.target.value)}
+                      className="bg-[#0b192c] border border-emerald-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLegalActionPanel(null)}
+                      className="bg-slate-800 text-slate-300 px-3 py-1 rounded-lg cursor-pointer"
+                    >
+                      Fechar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-3.5 py-1 rounded-lg cursor-pointer"
+                    >
+                      Confirmar Instrução LC
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {showAddProcess && (
                 <form
                   onSubmit={handleAddProcess}
                   className="bg-[#10233f] p-4 rounded-2xl border border-blue-700/60 space-y-2.5"
@@ -667,6 +2399,66 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                       required
                     />
                   </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-center">
+                    <select
+                      value={procLegalStatus}
+                      onChange={(e) => setProcLegalStatus(e.target.value as 'PREVENTIVO' | 'CONDENADO')}
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-2 text-white text-xs"
+                    >
+                      <option value="PREVENTIVO">PREVENTIVO</option>
+                      <option value="CONDENADO">CONDENADO</option>
+                    </select>
+                    <input
+                      type="date"
+                      value={procInitialDate}
+                      onChange={(e) => setProcInitialDate(e.target.value)}
+                      className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-2 text-white font-mono text-xs"
+                    />
+                    {procLegalStatus === 'CONDENADO' && (
+                      <>
+                        <input
+                          type="number"
+                          min={0}
+                          max={35}
+                          value={procYears}
+                          onChange={(e) => setProcYears(e.target.value)}
+                          placeholder="Anos Pena"
+                          className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-2 text-white font-mono text-xs"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          max={11}
+                          value={procMonths}
+                          onChange={(e) => setProcMonths(e.target.value)}
+                          placeholder="Meses Pena"
+                          className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-2 text-white font-mono text-xs"
+                        />
+                      </>
+                    )}
+                  </div>
+                  {procLegalStatus === 'CONDENADO' && (
+                    <div className="flex flex-wrap gap-4 text-[11px]">
+                      <label className="flex items-center gap-1.5 text-rose-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={procCrimeInadmissivel}
+                          onChange={(e) => setProcCrimeInadmissivel(e.target.checked)}
+                          className="accent-rose-500"
+                        />
+                        <span>Crime Inadmissível LC (Art. 63.º CP)</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 text-amber-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={procCrimeGrave}
+                          onChange={(e) => setProcCrimeGrave(e.target.checked)}
+                          className="accent-amber-500"
+                        />
+                        <span>Crime Grave 2/3 (Art. 59.º, n.º 4 CP)</span>
+                      </label>
+                    </div>
+                  )}
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
@@ -691,70 +2483,142 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                   <div className="font-bold text-slate-300">
                     Processos Vinculados ({processes.filter((p) => p.isActive).length} ativos)
                   </div>
-                  {processes.map((proc) => (
-                    <div
-                      key={proc.processId}
-                      className="bg-[#0b192c] p-3 rounded-xl border border-blue-900/50 flex items-center justify-between gap-2"
-                    >
-                      <div>
-                        <div className="font-bold text-white font-mono">
-                          {proc.processNumber} ·{' '}
-                          <span className={proc.isActive ? 'text-amber-300' : 'text-slate-400'}>
-                            {proc.legalStatus}
-                          </span>
+                  {processes.map((proc) => {
+                    const ppEval = computePreventiveDetentionEvaluation(proc, inmate);
+                    const phaseBadge: ProcessPhaseStatus | undefined = proc.processPhaseStatus;
+                    return (
+                      <div
+                        key={proc.processId}
+                        className="bg-[#0b192c] p-3 rounded-xl border border-blue-900/50 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-white font-mono flex items-center gap-1.5 flex-wrap">
+                            <span>{proc.processNumber}</span>
+                            <span className={proc.isActive ? 'text-amber-300' : 'text-slate-400'}>
+                              · {proc.legalStatus}
+                            </span>
+                            {phaseBadge && (
+                              <span className="text-[9px] bg-slate-800 text-slate-200 border border-slate-700 px-1.5 py-0.5 rounded">
+                                {PROCESS_PHASE_LABELS[phaseBadge]}
+                              </span>
+                            )}
+                            {proc.especialComplexidade && (
+                              <span className="text-[9px] bg-indigo-950 text-indigo-300 border border-indigo-700 px-1.5 py-0.5 rounded">
+                                COMPLEXO (+2m)
+                              </span>
+                            )}
+                            {proc.crimeInadmissivelLc && (
+                              <span className="text-[9px] bg-rose-950 text-rose-300 border border-rose-700 px-1.5 py-0.5 rounded">
+                                ART. 63 (S/ LC)
+                              </span>
+                            )}
+                            {proc.crimeGraveTwoThirds && !proc.crimeInadmissivelLc && (
+                              <span className="text-[9px] bg-amber-950 text-amber-300 border border-amber-700 px-1.5 py-0.5 rounded">
+                                2/3 (ART. 59.4)
+                              </span>
+                            )}
+                            {proc.suspendedForParole && (
+                              <span className="text-[9px] bg-blue-950 text-blue-300 border border-blue-700 px-1.5 py-0.5 rounded">
+                                SUSPENSO · LIB. CONDICIONAL ({proc.paroleAlvaraNumber || ''})
+                              </span>
+                            )}
+                            {proc.revocationOrderNumber && (
+                              <span className="text-[9px] bg-rose-950 text-rose-300 border border-rose-700 px-1.5 py-0.5 rounded">
+                                REVOGADO LC ({proc.revocationOrderNumber})
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-slate-400 text-[11px] flex flex-wrap gap-2 mt-0.5">
+                            <span>{proc.crimeCategory} · {proc.courtName}</span>
+                            {ppEval && (
+                              <span className="font-mono text-amber-300">
+                                Venc. PP: {ppEval.dataVencimentoPp} ({ppEval.daysRemaining}d)
+                              </span>
+                            )}
+                            {proc.endOfSentenceDate && (
+                              <span className="font-mono text-emerald-300">
+                                Termo: {proc.endOfSentenceDate}
+                                {proc.eligibleParoleDate ? ` · LC: ${proc.eligibleParoleDate}` : ''}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div className="text-slate-400">
-                          {proc.crimeCategory} · {proc.courtName}
-                        </div>
+                        {proc.isActive && canPenalControl && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleExtinguishProcess(proc.processId)}
+                            className="bg-slate-800 hover:bg-emerald-700 text-slate-200 hover:text-white px-2.5 py-1 rounded-lg font-semibold cursor-pointer shrink-0"
+                          >
+                            Extinguir
+                          </button>
+                        )}
                       </div>
-                      {proc.isActive && canPenalControl && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleExtinguishProcess(proc.processId)}
-                          className="bg-slate-800 hover:bg-emerald-700 text-slate-200 hover:text-white px-2.5 py-1 rounded-lg font-semibold cursor-pointer shrink-0"
-                        >
-                          Extinguir
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
           )}
 
           {/* TAB 3: SAÚDE & SIGILO CLÍNICO */}
-          {activeTab === 'health' && (
+          {activeTab === 'health' && (() => {
+            const safeHealth = redactHealthSummaryForViewer(inmate, role);
+            return (
             <div className="space-y-4">
               {/* Projeção operacional não-clínica visível para segurança/alojamento */}
-              <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50">
-                <h3 className="text-sm font-bold text-white mb-2 flex items-center gap-2">
-                  <HeartPulse className="w-4 h-4 text-rose-400" />
-                  Sinalizadores Operacionais de Custódia (Não-Clínicos)
-                </h3>
+              <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <HeartPulse className="w-4 h-4 text-rose-400" />
+                    Sinalizadores Operacionais de Custódia (Não-Clínicos)
+                  </h3>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-blue-950 border border-blue-800 text-blue-300 font-semibold">
+                    {safeHealth.screeningStatusLabel}
+                  </span>
+                </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
                     <span className="text-slate-400 block text-[10px]">Grupo Sanguíneo</span>
-                    <strong className="text-rose-400">{inmate.health.bloodType}</strong>
-                  </div>
-                  <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
-                    <span className="text-slate-400 block text-[10px]">Risco Infeccioso</span>
-                    <strong className={inmate.healthAlerts?.infectiousRisk ? 'text-rose-400' : 'text-emerald-400'}>
-                      {inmate.healthAlerts?.infectiousRisk ? 'ISOLAMENTO' : 'Normal'}
+                    <strong className={safeHealth.isClinician ? 'text-rose-400' : 'text-slate-300'}>
+                      {safeHealth.bloodTypeDisplay}
                     </strong>
                   </div>
                   <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
-                    <span className="text-slate-400 block text-[10px]">Alergias Críticas</span>
+                    <span className="text-slate-400 block text-[10px]">Protocolo Alojamento</span>
+                    <strong className={inmate.healthAlerts?.infectiousRisk ? 'text-amber-300' : 'text-emerald-400'}>
+                      {safeHealth.isolationProtocolLabel}
+                    </strong>
+                  </div>
+                  <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
+                    <span className="text-slate-400 block text-[10px]">Alergias Sinalizadas</span>
                     <strong className="text-amber-300">
-                      {(inmate.healthAlerts?.allergyFlags || inmate.health.allergies).join(', ') || 'Nenhuma'}
+                      {safeHealth.allergyDisplayList.join(', ') || 'Nenhuma'}
                     </strong>
                   </div>
                   <div className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40">
-                    <span className="text-slate-400 block text-[10px]">Dieta / Regime</span>
+                    <span className="text-slate-400 block text-[10px]">Dieta Operacional</span>
                     <strong className="text-white">
-                      {(inmate.healthAlerts?.dietFlags || []).join(', ') || inmate.health.dietaryRestrictions}
+                      {safeHealth.dietDisplayList.join(', ') || 'Comum'}
                     </strong>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-[#0b192c] px-3 py-2 rounded-xl border border-blue-900/40">
+                  <span className="text-slate-400">
+                    Encaminhamento Clínico:{' '}
+                    <strong className="text-sky-300">{safeHealth.referralPriorityLabel}</strong>
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {inmate.healthAlerts?.suicideRisk && (
+                      <span className="px-2 py-0.5 rounded bg-rose-950/70 border border-rose-700/60 text-rose-300 text-[10px] font-bold">
+                        Vigilância Especial 24h
+                      </span>
+                    )}
+                    {inmate.healthAlerts?.mobilityRestricted && (
+                      <span className="px-2 py-0.5 rounded bg-sky-950/70 border border-sky-700/60 text-sky-300 text-[10px] font-bold">
+                        Acessibilidade Piso Térreo
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -874,40 +2738,151 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                 </div>
               )}
             </div>
-          )}
+            );
+          })()}
 
-          {/* TAB 4: REABILITAÇÃO & MOVIMENTAÇÕES TEMPORÁRIAS */}
+          {/* TAB 4: REABILITAÇÃO & MOVIMENTAÇÕES INTERNAS / TEMPORÁRIAS */}
           {activeTab === 'rehabilitation' && (
             <div className="space-y-4">
               <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-3">
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <GraduationCap className="w-4 h-4 text-emerald-400" />
-                  Classificação Criminológica, Reinserção & Alojamento
-                </h3>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <GraduationCap className="w-4 h-4 text-emerald-400" />
+                    Classificação Criminológica, Regime & Alojamento
+                  </h3>
+                  {(canRehab || canPenalControl) && (
+                    <button
+                      type="button"
+                      disabled={!furCapabilities.canMoveInternal}
+                      title={
+                        furCapabilities.canMoveInternal
+                          ? undefined
+                          : furCapabilities.blockedActionReason || undefined
+                      }
+                      onClick={() => setShowRegimePanel((prev) => !prev)}
+                      className="bg-blue-700 hover:bg-blue-600 disabled:opacity-45 disabled:cursor-not-allowed text-white text-[11px] font-semibold px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {showRegimePanel ? 'Fechar Regime' : 'Alterar Regime'}
+                    </button>
+                  )}
+                </div>
+                {!furCapabilities.canMoveInternal && (canRehab || canPenalControl) && (
+                  <div className="bg-rose-950/60 border border-rose-700/60 rounded-xl px-3 py-2 text-[11px] text-rose-200 flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                    <span>{furCapabilities.blockedActionReason}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <span className="text-slate-400">Regime Prisional: </span>
+                    <strong className="text-white">{PRISON_REGIME_LABELS[currentRegime]}</strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-400">Parecer Técnico: </span>
+                    <strong className="text-emerald-300">
+                      {inmate.rehabilitation.rehabOpinion || 'PENDENTE'}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-400">Alojamento Atual: </span>
+                    <strong className="text-blue-200 font-mono tabular-nums">
+                      {resolveLocationDisplay(inmate).label}
+                    </strong>
+                  </div>
                   <div>
                     <span className="text-slate-400">Ofício / Trabalho: </span>
                     <strong className="text-white">
                       {inmate.rehabilitation.jobAssignment || 'Sem atribuição'}
                     </strong>
                   </div>
-                  <div>
+                  <div className="md:col-span-2">
                     <span className="text-slate-400">Conduta & Mérito: </span>
-                    <strong className="text-blue-300">
+                    <strong className="text-blue-300 tabular-nums">
                       {inmate.rehabilitation.conductClassification} ({inmate.rehabilitation.meritPoints} pts) · Risco{' '}
                       {inmate.rehabilitation.riskLevel || 'MEDIO'}
                     </strong>
                   </div>
                 </div>
 
+                {/* Painel Inline de Alteração de Regime Prisional (Art. 62.º–71.º Lei 8/08) */}
+                {showRegimePanel && (canRehab || canPenalControl) && (
+                  <form
+                    onSubmit={handleExecuteRegimeChange}
+                    className="p-3.5 rounded-xl bg-[#0b192c] border border-blue-700/60 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-blue-200">
+                        Alteração de Regime Prisional (Art. 62.º–71.º Lei 8/08)
+                      </span>
+                      <span className="text-[11px] text-slate-400 tabular-nums">
+                        Atual: {PRISON_REGIME_LABELS[currentRegime]}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <select
+                        value={targetRegime}
+                        onChange={(e) => setTargetRegime(e.target.value as PrisonRegime)}
+                        aria-label="Novo Regime Prisional"
+                        className="bg-[#10233f] border border-blue-800 rounded-xl px-2.5 py-2 text-white"
+                      >
+                        {PRISON_REGIME_ORDER.map((r) => (
+                          <option key={r} value={r}>
+                            {PRISON_REGIME_LABELS[r]}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={regimeDispatchRef}
+                        onChange={(e) => setRegimeDispatchRef(e.target.value)}
+                        placeholder="Ref. Despacho Diretor / Conselho *"
+                        className="bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white font-mono"
+                        required
+                      />
+                      <input
+                        type="text"
+                        value={regimeReason}
+                        onChange={(e) => setRegimeReason(e.target.value)}
+                        placeholder="Fundamentação da alteração"
+                        className="bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white"
+                      />
+                    </div>
+                    {!regimeEligibility.allowed && (
+                      <div className="p-2.5 rounded-lg bg-rose-950/70 border border-rose-700/60 text-rose-200 text-[11px] space-y-1">
+                        {regimeEligibility.blockedReasons.map((reason, idx) => (
+                          <div key={idx}>• {reason}</div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowRegimePanel(false)}
+                        className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-xl cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={busy || !regimeEligibility.allowed || !regimeDispatchRef.trim()}
+                        className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold px-4 py-1.5 rounded-xl cursor-pointer"
+                      >
+                        Confirmar Alteração de Regime
+                      </button>
+                    </div>
+                  </form>
+                )}
+
                 {canRehab && (
-                  <form onSubmit={handleSaveRehab} className="pt-3 border-t border-blue-900/50 space-y-2.5">
+                  <form onSubmit={handleSaveRehab} className="pt-3 border-t border-blue-900/50 space-y-3">
                     <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                       <select
                         value={rehabRisk}
                         onChange={(e) =>
                           setRehabRisk(e.target.value as NonNullable<Inmate['rehabilitation']['riskLevel']>)
                         }
+                        aria-label="Nível de Risco"
                         className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-2 text-white"
                       >
                         <option value="BAIXO">Risco BAIXO</option>
@@ -920,12 +2895,25 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                         onChange={(e) =>
                           setRehabConduct(e.target.value as Inmate['rehabilitation']['conductClassification'])
                         }
+                        aria-label="Classificação de Conduta"
                         className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-2 text-white"
                       >
-                        <option value="EXEMPLAR">Conduta EXEMPLAR</option>
+                        <option value="MUITO_BOM">Conduta MUITO BOM</option>
                         <option value="BOM">Conduta BOM</option>
                         <option value="REGULAR">Conduta REGULAR</option>
                         <option value="MAU">Conduta MAU</option>
+                      </select>
+                      <select
+                        value={rehabOpinion}
+                        onChange={(e) =>
+                          setRehabOpinion(e.target.value as 'FAVORAVEL' | 'NEUTRO' | 'DESFAVORAVEL')
+                        }
+                        aria-label="Parecer de Reabilitação"
+                        className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-2 text-white"
+                      >
+                        <option value="FAVORAVEL">Parecer: Favorável</option>
+                        <option value="NEUTRO">Parecer: Neutro</option>
+                        <option value="DESFAVORAVEL">Parecer: Desfavorável</option>
                       </select>
                       <input
                         type="text"
@@ -934,14 +2922,145 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                         placeholder="Ofício / Trabalho"
                         className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-2 text-white"
                       />
-                      <input
-                        type="text"
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <select
                         value={rehabTargetCell}
                         onChange={(e) => setRehabTargetCell(e.target.value)}
-                        placeholder="Nova Cela (opcional)"
-                        className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-2 text-white font-mono"
+                        aria-label="Cela de Destino Compatível"
+                        className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-2 text-white font-mono tabular-nums"
+                      >
+                        <option value="">
+                          Manter cela atual ({compatibleCellResult.compatibleCells.length} compatíveis ·{' '}
+                          {compatibleCellResult.blockedCount} bloqueadas)
+                        </option>
+                        {compatibleCellResult.compatibleCells.map((cell) => (
+                          <option key={cell.cellId} value={cell.cellId}>
+                            {cell.pavilionName} · {cell.blockName} ({BLOCO_FAMILIA_LABELS[cell.blockCrimeFamily]}) ·{' '}
+                            {cell.cellCode} ({cell.occupancyBadge}
+                            {cell.isAtOrOverCapacity ? ' · LOTAÇÃO' : ''})
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={rehabOpinionNotes}
+                        onChange={(e) => setRehabOpinionNotes(e.target.value)}
+                        placeholder="Notas do parecer técnico / Plano Individual"
+                        className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-2 text-white"
                       />
                     </div>
+
+                    {selectedCellOption?.isAtOrOverCapacity && (
+                      <div className="p-2 rounded-xl bg-amber-950/70 border border-amber-600/60 text-amber-200 text-[11px] tabular-nums">
+                        Alerta de Sobrelotação: {selectedCellOption.capacityAlert}
+                      </div>
+                    )}
+
+                    {/* Incompatibilidades Ativas (Coarguidos & Inimigos Declarados — Regra 5 NEP) */}
+                    <div className="p-3 rounded-xl bg-[#0b192c] border border-blue-900/60 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-200">
+                          Incompatibilidades Ativas na Unidade (Regra 5 NEP · Celas e Pavilhões)
+                        </span>
+                        <input
+                          type="text"
+                          value={incompSearch}
+                          onChange={(e) => setIncompSearch(e.target.value)}
+                          placeholder="Filtrar reclusos da unidade..."
+                          className="bg-[#10233f] border border-blue-800 rounded-lg px-2.5 py-1 text-[11px] text-white"
+                        />
+                      </div>
+                      <div className="max-h-36 overflow-y-auto divide-y divide-blue-950">
+                        {unitInmates
+                          .filter((other) => other.inmateId !== inmate.inmateId)
+                          .filter((other) => {
+                            if (!incompSearch.trim()) return true;
+                            const q = incompSearch.toLowerCase();
+                            return (
+                              other.profile.fullName.toLowerCase().includes(q) ||
+                              other.profile.matricula.toLowerCase().includes(q)
+                            );
+                          })
+                          .slice(0, 20)
+                          .map((other) => {
+                            const isCo = coarguidosIds.includes(other.inmateId);
+                            const isIn = inimigosDeclaradosIds.includes(other.inmateId);
+                            return (
+                              <div
+                                key={other.inmateId}
+                                className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                              >
+                                <span className="text-slate-200 truncate">
+                                  {other.profile.fullName}{' '}
+                                  <span className="text-slate-400 font-mono tabular-nums">
+                                    · {other.profile.matricula}
+                                  </span>
+                                </span>
+                                <div className="flex items-center gap-3 shrink-0">
+                                  <label className="flex items-center gap-1 text-blue-300 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={isCo}
+                                      onChange={(e) =>
+                                        setCoarguidosIds((prev) =>
+                                          e.target.checked
+                                            ? [...prev, other.inmateId]
+                                            : prev.filter((id) => id !== other.inmateId)
+                                        )
+                                      }
+                                    />
+                                    <span>Coarguido</span>
+                                  </label>
+                                  <label className="flex items-center gap-1 text-rose-300 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={isIn}
+                                      onChange={(e) =>
+                                        setInimigosDeclaradosIds((prev) =>
+                                          e.target.checked
+                                            ? [...prev, other.inmateId]
+                                            : prev.filter((id) => id !== other.inmateId)
+                                        )
+                                      }
+                                    />
+                                    <span>Inimigo</span>
+                                  </label>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        {unitInmates.filter((other) => other.inmateId !== inmate.inmateId).length === 0 && (
+                          <div className="py-2 text-slate-400">Sem outros reclusos carregados nesta unidade.</div>
+                        )}
+                      </div>
+                    </div>
+
+                    {isYoungAdult16To20 && canOverrideSecurity && (
+                      <div className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-700/50 space-y-2">
+                        <label className="flex items-center gap-1.5 text-amber-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={youngAdultOverride}
+                            onChange={(e) => setYoungAdultOverride(e.target.checked)}
+                          />
+                          <span>
+                            Exceção etária do Diretor (16–21 anos em ala adulta, fundamentada no Plano Individual)
+                          </span>
+                        </label>
+                        {youngAdultOverride && (
+                          <input
+                            type="text"
+                            value={youngAdultOverrideReason}
+                            onChange={(e) => setYoungAdultOverrideReason(e.target.value)}
+                            placeholder="Fundamentação expressa do Diretor no Plano Individual *"
+                            className="w-full bg-[#0b192c] border border-amber-700/60 rounded-lg px-3 py-1.5 text-white"
+                          />
+                        )}
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       {canOverrideSecurity && (
                         <label className="flex items-center gap-1.5 text-amber-300 cursor-pointer">
@@ -950,7 +3069,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                             checked={rehabOverride}
                             onChange={(e) => setRehabOverride(e.target.checked)}
                           />
-                          <span>Autorização excecional de Direção para compatibilidade de cela</span>
+                          <span>Autorização excecional de Direção para classificação</span>
                         </label>
                       )}
                       <button
@@ -965,11 +3084,61 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                 )}
               </div>
 
-              {canMovePhysical && apiActive && (
+              {/* Histórico de Alocações Internas (Celas & Regimes) */}
+              <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-2.5">
+                <div className="font-bold text-white flex items-center justify-between gap-2">
+                  <span>Histórico de Alocações (Celas & Regimes)</span>
+                  <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                    {(inmate.admission?.allocationHistory || []).length} registos
+                  </span>
+                </div>
+                {(inmate.admission?.allocationHistory || []).length === 0 ? (
+                  <div className="text-slate-400 text-xs">
+                    Sem histórico estruturado de alocações anteriores nesta unidade.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {(inmate.admission?.allocationHistory || []).map((entry) => (
+                      <div
+                        key={entry.allocationId}
+                        className="bg-[#0b192c] px-3 py-2 rounded-xl border border-blue-900/40 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-slate-100 font-medium">
+                            {INTERNAL_MOVEMENT_LABELS[entry.movInternaTipo] || entry.movInternaTipo} ·{' '}
+                            <span className="font-mono text-blue-300">
+                              {entry.pavilionName || entry.pavilionId} / {entry.cellCode || entry.cellId}
+                            </span>
+                            {entry.regime && (
+                              <span className="text-slate-400"> · Regime {entry.regime}</span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            {entry.reason}
+                            {entry.documentNumber ? ` · Doc. ${entry.documentNumber}` : ''}
+                            {entry.authorizedByName ? ` · Por ${entry.authorizedByName}` : ''}
+                          </div>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-300 tabular-nums shrink-0">
+                          {entry.startedAt.slice(0, 10)} ➔ {entry.endedAt ? entry.endedAt.slice(0, 10) : 'Atual'}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {canMovePhysical && (
                 <div className="bg-[#10233f] p-4 rounded-2xl border border-purple-900/40 space-y-2.5">
                   <div className="font-bold text-purple-300 flex items-center gap-1.5">
                     <ArrowRightLeft className="w-4 h-4" /> Movimentação Temporária (Diligência / Hospital)
                   </div>
+                  {!movTransitionEval.allowed && (
+                    <div className="bg-rose-950/60 border border-rose-700/60 rounded-xl px-3 py-2 text-[11px] text-rose-200 flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 shrink-0" />
+                      <span>{movTransitionEval.reason}</span>
+                    </div>
+                  )}
                   <form onSubmit={handleRegisterMovement} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                     <select
                       value={movType}
@@ -980,6 +3149,8 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                       <option value="RETORNO_DILIGENCIA">Retorno de Diligência</option>
                       <option value="HOSPITALIZACAO_EXTERNA">Hospitalização Externa</option>
                       <option value="RETORNO_HOSPITAL">Retorno Hospitalar</option>
+                      <option value="SAIDA_ATIVIDADE_PRODUTIVA">Saída p/ Atividade Produtiva</option>
+                      <option value="RETORNO_ATIVIDADE_PRODUTIVA">Retorno de Atividade Produtiva</option>
                     </select>
                     <input
                       type="text"
@@ -999,8 +3170,8 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                     />
                     <button
                       type="submit"
-                      disabled={busy}
-                      className="bg-purple-600 hover:bg-purple-500 text-white font-bold px-3 py-2 rounded-xl cursor-pointer"
+                      disabled={busy || !movTransitionEval.allowed}
+                      className="bg-purple-600 hover:bg-purple-500 text-white font-bold px-3 py-2 rounded-xl cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       Registar
                     </button>
@@ -1029,6 +3200,66 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
           {/* TAB 5: DISCIPLINAR & BLOQUEIO DE VISITAS */}
           {activeTab === 'disciplinary' && (
             <div className="space-y-4">
+              {inmate.disciplinary.disciplinaryIsolation && (
+                <div
+                  className={`p-3.5 rounded-2xl border space-y-1 ${
+                    inmate.disciplinary.disciplinaryIsolation.active
+                      ? isolationSla.overdue
+                        ? 'bg-rose-950/60 border-rose-600/70'
+                        : 'bg-amber-950/50 border-amber-600/60'
+                      : 'bg-[#10233f] border-blue-900/50'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <strong className="text-white">
+                      {inmate.disciplinary.disciplinaryIsolation.active
+                        ? 'Isolamento Cautelar / Disciplinar Ativo'
+                        : 'Último Isolamento Disciplinar Encerrado'}
+                    </strong>
+                    <span className="font-mono text-[11px] text-amber-300 tabular-nums">
+                      Auto {inmate.disciplinary.disciplinaryIsolation.caseRef} · Limite legal:{' '}
+                      {inmate.disciplinary.disciplinaryIsolation.maxLegalEndDate.slice(0, 10)}
+                    </span>
+                  </div>
+                  {inmate.disciplinary.disciplinaryIsolation.active ? (
+                    <div className="text-[11px] text-slate-200 tabular-nums">
+                      Decorridos: {isolationSla.daysElapsed}d / {inmate.disciplinary.disciplinaryIsolation.maxLegalDays}d ·{' '}
+                      {isolationSla.overdue
+                        ? `PRAZO LEGAL EXCEDIDO (${Math.abs(isolationSla.daysRemaining)}d em atraso)`
+                        : `Restam ${isolationSla.daysRemaining}d`}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-slate-400">
+                      Encerrado em {inmate.disciplinary.disciplinaryIsolation.endedAt?.slice(0, 10)} ·{' '}
+                      {inmate.disciplinary.disciplinaryIsolation.closedReason}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {inmate.disciplinary.graveInfractionTrigger && (
+                <div className="p-3 rounded-2xl bg-amber-950/50 border border-amber-600/60 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-amber-200">
+                    <strong>Gatilho de Infração Disciplinar Grave Ativo:</strong>{' '}
+                    {inmate.disciplinary.graveInfractionTriggerReason ||
+                      'Exige reavaliação obrigatória de regressão de regime.'}
+                  </div>
+                  {(canRehab || canPenalControl) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('rehabilitation');
+                        setTargetRegime(currentRegime === 'ABERTO' ? 'SEMIABERTO' : 'FECHADO');
+                        setShowRegimePanel(true);
+                      }}
+                      className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold px-3 py-1 rounded-lg text-[11px] cursor-pointer"
+                    >
+                      Reavaliar Regressão
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                   <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -1115,21 +3346,73 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                   </form>
                 )}
 
-                {inmate.disciplinary.sanctionHistory.length === 0 ? (
-                  <p className="text-emerald-400">Registo disciplinar limpo. Sem sanções aplicadas.</p>
-                ) : (
-                  <div className="space-y-2">
-                    {inmate.disciplinary.sanctionHistory.map((s, idx) => (
-                      <div key={idx} className="bg-[#0b192c] p-3 rounded-xl border border-amber-900/40">
-                        <div className="flex justify-between text-slate-400 mb-1">
-                          <span>Data: {s.date}</span>
-                          <span className="text-amber-400 font-semibold">{s.signedBy}</span>
+                {inmate.incidents.length > 0 && (
+                  <div className="space-y-2 mb-4">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-rose-300">
+                      Ocorrências Registadas na FUR ({inmate.incidents.length})
+                    </div>
+                    {inmate.incidents.map((inc) => (
+                      <div
+                        key={inc.incidentId}
+                        className={`bg-[#0b192c] p-3 rounded-xl border ${
+                          inc.source === 'VISITA' ? 'border-rose-700/60' : 'border-blue-900/50'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className={`text-[9px] font-bold px-2 py-0.5 rounded border ${
+                                inc.source === 'VISITA'
+                                  ? 'bg-rose-950 text-rose-300 border-rose-700'
+                                  : 'bg-blue-950 text-blue-300 border-blue-700'
+                              }`}
+                            >
+                              {inc.source === 'VISITA' ? 'VISITA' : 'INTERNO'}
+                            </span>
+                            <strong className="text-white">{inc.type}</strong>
+                            <span className="text-[10px] text-amber-300 font-semibold">
+                              ({inc.severity})
+                            </span>
+                          </div>
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            {inc.date} · {inc.reportedBy}
+                          </span>
                         </div>
-                        <p className="text-white font-medium">{s.description}</p>
-                        <p className="text-amber-300 text-[11px] mt-1">Medida: {s.measure}</p>
+                        {inc.source === 'VISITA' && inc.visitorName && (
+                          <div className="text-[11px] text-rose-300 mb-1">
+                            Visitante envolvido: <strong>{inc.visitorName}</strong>
+                            {inc.visitorBi ? ` (BI ${inc.visitorBi})` : ''}
+                          </div>
+                        )}
+                        <p className="text-slate-200">{inc.description}</p>
+                        <p className="text-[11px] text-slate-400 mt-1">
+                          Providências: {inc.actionsTaken}
+                        </p>
                       </div>
                     ))}
                   </div>
+                )}
+
+                {inmate.disciplinary.sanctionHistory.length === 0 && inmate.incidents.length === 0 ? (
+                  <p className="text-emerald-400">Registo disciplinar limpo. Sem sanções aplicadas.</p>
+                ) : (
+                  inmate.disciplinary.sanctionHistory.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                        Sanções Disciplinares ({inmate.disciplinary.sanctionHistory.length})
+                      </div>
+                      {inmate.disciplinary.sanctionHistory.map((s, idx) => (
+                        <div key={idx} className="bg-[#0b192c] p-3 rounded-xl border border-amber-900/40">
+                          <div className="flex justify-between text-slate-400 mb-1">
+                            <span>Data: {s.date}</span>
+                            <span className="text-amber-400 font-semibold">{s.signedBy}</span>
+                          </div>
+                          <p className="text-white font-medium">{s.description}</p>
+                          <p className="text-amber-300 text-[11px] mt-1">Medida: {s.measure}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )
                 )}
               </div>
             </div>

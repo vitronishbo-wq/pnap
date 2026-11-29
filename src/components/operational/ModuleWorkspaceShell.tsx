@@ -1,14 +1,8 @@
 import React from 'react';
-import {
-  ArrowLeft,
-  Clock,
-  Search,
-  Truck,
-  Lock,
-  CheckCircle2,
-  Layers
-} from 'lucide-react';
-import type { PnapUser } from '../../types/pnap';
+import { Search, Lock } from 'lucide-react';
+import { ModalBackButton } from '../shared/ModalBackButton';
+import { ExternalConductionsPanel } from '../conductions/ExternalConductionsPanel';
+import type { PnapUser, ProvinceId } from '../../types/pnap';
 import {
   SECONDARY_GROUP_LABELS,
   SECONDARY_OPERATIONAL_MODULES,
@@ -18,17 +12,24 @@ import {
 interface ModuleWorkspaceShellProps {
   moduleId: SecondaryOperationalId;
   currentUser: PnapUser;
+  provinceId?: ProvinceId;
+  apiActive?: boolean;
   onBackHome: () => void;
   onOpenConsultar: () => void;
-  onOpenTransferFlow: () => void;
+  onOpenInmateDossierTab?: (
+    inmateId: string,
+    tab: 'profile' | 'legal' | 'health' | 'rehabilitation' | 'disciplinary'
+  ) => void;
 }
 
 export const ModuleWorkspaceShell: React.FC<ModuleWorkspaceShellProps> = ({
   moduleId,
   currentUser,
+  provinceId,
+  apiActive = false,
   onBackHome,
   onOpenConsultar,
-  onOpenTransferFlow
+  onOpenInmateDossierTab
 }) => {
   const meta = SECONDARY_OPERATIONAL_MODULES.find((m) => m.id === moduleId);
   if (!meta) return null;
@@ -36,8 +37,15 @@ export const ModuleWorkspaceShell: React.FC<ModuleWorkspaceShellProps> = ({
   const isHealthBlocked =
     meta.id === 'saude' && currentUser.assignments.role !== 'HEALTH_SPECIALIST';
 
+  const operationalProvinceId: ProvinceId =
+    currentUser.assignments.role === 'CENTRAL_ADMIN'
+      ? provinceId || 'luanda'
+      : currentUser.assignments.assignedProvinceId !== 'all'
+      ? (currentUser.assignments.assignedProvinceId as ProvinceId)
+      : provinceId || 'luanda';
+
   return (
-    <div className="flex-1 min-h-0 bg-[#0b192c] border border-blue-900/50 rounded-2xl p-4 sm:p-5 flex flex-col justify-between overflow-y-auto">
+    <div className="flex-1 min-h-0 bg-[#0b192c] border border-blue-900/50 rounded-2xl p-4 sm:p-5 flex flex-col overflow-y-auto">
       <div className="space-y-4">
         {/* Topo do Módulo */}
         <div className="flex items-start justify-between gap-3 pb-3 border-b border-blue-900/60">
@@ -49,98 +57,48 @@ export const ModuleWorkspaceShell: React.FC<ModuleWorkspaceShellProps> = ({
             <p className="text-xs text-slate-400 mt-0.5">{meta.subtitle}</p>
           </div>
 
-          <button
-            type="button"
+          <ModalBackButton
             onClick={onBackHome}
-            className="shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Mapa</span>
-          </button>
+            label="Voltar ao Mapa"
+            title="Regressar ao Mapa Operacional"
+          />
         </div>
 
-        {/* Identificação de Estado do Esqueleto */}
-        {meta.status === 'PREPARATION' ? (
-          <div className="bg-[#10233f] border border-amber-500/35 rounded-xl p-3.5 flex items-start gap-3">
-            <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <div className="text-xs space-y-1">
-              <div className="font-bold text-amber-300">Módulo em preparação</div>
-              <p className="text-slate-300 leading-relaxed">
-                O espaço estrutural e a navegação de <strong>{meta.label}</strong> estão definidos
-                no esqueleto oficial do PNAP. Os ecrãs e fluxos dedicados serão construídos nas
-                fases seguintes, sem simulação de operações.
-              </p>
-            </div>
-          </div>
-        ) : (
-          <div className="bg-[#10233f] border border-blue-700/40 rounded-xl p-3.5 flex items-start gap-3">
-            <Layers className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
-            <div className="text-xs space-y-1">
-              <div className="font-bold text-blue-200">
-                Espaço estrutural do módulo · Ligado à arquitetura atual
-              </div>
-              <p className="text-slate-300 leading-relaxed">
-                {meta.id === 'transferencias'
-                  ? 'Este módulo autonomiza o despacho de origem, trânsito e receção no destino.'
-                  : 'As operações atuais deste domínio operam através da Ficha Única do Recluso (FUR). O ecrã autónomo de fila operacional será expandido na Fase 4.'}
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* Proteção Clínica em Saúde */}
+        {/* Restrição clínica objetiva */}
         {isHealthBlocked && (
-          <div className="bg-rose-950/60 border border-rose-500/40 rounded-xl p-3.5 flex items-start gap-3">
-            <Lock className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <div className="text-xs space-y-1">
-              <div className="font-bold text-rose-200">Sigilo Clínico Ativo</div>
-              <p className="text-rose-200/80">
-                O perfil atual (<strong>{currentUser.assignments.role}</strong>) não tem acesso ao
-                prontuário clínico. Apenas <strong>HEALTH_SPECIALIST</strong> da unidade acede a
-                registos médicos; outros perfis visualizam apenas alertas operacionais não-clínicos.
-              </p>
-            </div>
+          <div className="bg-rose-950/60 border border-rose-500/40 rounded-xl px-3.5 py-2.5 flex items-center gap-2.5 text-xs text-rose-200">
+            <Lock className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>Sigilo clínico ativo: acesso restrito ao perfil HEALTH_SPECIALIST.</span>
           </div>
         )}
 
-        {/* Responsabilidades Previstas do Módulo */}
-        <div className="bg-[#081220] border border-blue-950/80 rounded-xl p-3.5 space-y-2">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-            Responsabilidades no PNAP
+        {moduleId === 'agenda' ? (
+          <ExternalConductionsPanel
+            provinceId={operationalProvinceId}
+            currentUser={currentUser}
+            apiActive={apiActive}
+            onOpenInmateDossierTab={onOpenInmateDossierTab}
+          />
+        ) : (
+          /* Ações Operacionais Diretas */
+          <div className="flex flex-wrap items-center gap-2.5">
+            {meta.status !== 'PREPARATION' && (
+              <button
+                type="button"
+                onClick={onOpenConsultar}
+                className="flex items-center gap-2 bg-blue-600 hover:bg-blue-500 text-white font-bold px-4 py-2.5 rounded-xl text-xs cursor-pointer"
+              >
+                <Search className="w-4 h-4" />
+                <span>Abrir FUR via Consulta</span>
+              </button>
+            )}
+
+            {meta.status === 'PREPARATION' && (
+              <div className="text-xs text-slate-400">
+                Módulo em preparação — sem operações disponíveis nesta fase.
+              </div>
+            )}
           </div>
-          <ul className="space-y-1.5">
-            {meta.responsibilities.map((item) => (
-              <li key={item} className="text-xs text-slate-300 flex items-start gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 text-blue-400 shrink-0 mt-0.5" />
-                <span>{item}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      </div>
-
-      {/* Ações Contextuais Preservadas */}
-      <div className="pt-4 mt-4 border-t border-blue-900/50 flex flex-wrap items-center justify-end gap-2">
-        {meta.id === 'transferencias' && (
-          <button
-            type="button"
-            onClick={onOpenTransferFlow}
-            className="flex items-center gap-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-3.5 py-2 rounded-xl text-xs cursor-pointer"
-          >
-            <Truck className="w-3.5 h-3.5" />
-            <span>Abrir Receção / Despacho de Transferências</span>
-          </button>
-        )}
-
-        {meta.status === 'INTEGRATED_FUR' && (
-          <button
-            type="button"
-            onClick={onOpenConsultar}
-            className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold px-3.5 py-2 rounded-xl text-xs cursor-pointer"
-          >
-            <Search className="w-3.5 h-3.5" />
-            <span>Selecionar Recluso via Consulta (FUR)</span>
-          </button>
         )}
       </div>
     </div>

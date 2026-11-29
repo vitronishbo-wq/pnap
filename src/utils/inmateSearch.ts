@@ -1,7 +1,11 @@
 import type {
+  ArchiveCategoryId,
   CustodyState,
   Inmate,
+  LegalStatus,
+  MatchConfidenceLevel,
   NationalInmateIndexItem,
+  PrecheckCandidateMatch,
   ProvinceId
 } from '../types/pnap';
 
@@ -23,9 +27,20 @@ export type SearchCustodyScope =
   | 'ALL'
   | 'ACTIVE'
   | 'ACTIVE_IN_UNIT'
+  | 'EXTERNAL_ESCORT_OUT'
   | 'LIBERTADO'
   | 'EVADIDO'
+  | 'PASSE_EXTRAPENAL'
+  | 'RESTORABLE'
   | 'PREVENTIVO';
+
+export function isPassOverdue(passDueAt?: string, nowIso?: string): boolean {
+  if (!passDueAt) return false;
+  const dueMs = new Date(passDueAt).getTime();
+  if (Number.isNaN(dueMs)) return false;
+  const refMs = nowIso ? new Date(nowIso).getTime() : Date.now();
+  return dueMs < refMs;
+}
 
 export function normalizeSearchText(value?: string | null): string {
   if (!value) return '';
@@ -73,11 +88,20 @@ export function matchesCustodyScope(
   if (scope === 'ACTIVE_IN_UNIT') {
     return state === 'ATIVO_NA_UNIDADE';
   }
+  if (scope === 'EXTERNAL_ESCORT_OUT') {
+    return (
+      state === 'EM_DILIGENCIA_EXTERNA' ||
+      state === 'HOSPITALIZADO_EXTERNO' ||
+      state === 'EM_ATIVIDADE_PRODUTIVA_EXTERNA'
+    );
+  }
   if (scope === 'ACTIVE') {
     return (
       state === 'ATIVO_NA_UNIDADE' ||
       state === 'EM_DILIGENCIA_EXTERNA' ||
-      state === 'HOSPITALIZADO_EXTERNO'
+      state === 'HOSPITALIZADO_EXTERNO' ||
+      state === 'EM_ATIVIDADE_PRODUTIVA_EXTERNA' ||
+      state === 'EM_PASSE_EXTRAPENAL'
     );
   }
   if (scope === 'LIBERTADO') {
@@ -86,11 +110,25 @@ export function matchesCustodyScope(
   if (scope === 'EVADIDO') {
     return state === 'EVADIDO';
   }
+  if (scope === 'PASSE_EXTRAPENAL') {
+    return state === 'EM_PASSE_EXTRAPENAL' || state === 'NAO_RETORNADO_PASSE';
+  }
+  if (scope === 'RESTORABLE') {
+    return (
+      state === 'LIBERTADO' ||
+      state === 'EVADIDO' ||
+      state === 'EM_PASSE_EXTRAPENAL' ||
+      state === 'NAO_RETORNADO_PASSE' ||
+      state === 'EM_TRANSITO_TRANSFERENCIA'
+    );
+  }
   if (scope === 'PREVENTIVO') {
     const isPresent =
       state === 'ATIVO_NA_UNIDADE' ||
       state === 'EM_DILIGENCIA_EXTERNA' ||
-      state === 'HOSPITALIZADO_EXTERNO';
+      state === 'HOSPITALIZADO_EXTERNO' ||
+      state === 'EM_ATIVIDADE_PRODUTIVA_EXTERNA' ||
+      state === 'EM_PASSE_EXTRAPENAL';
     return isPresent && (item.legalStatus === 'PREVENTIVO' || item.legalStatus === 'RECORRENTE');
   }
   return true;
@@ -171,7 +209,17 @@ export function inmateToNationalIndexItem(
     custodyStatus: inmate.currentStatus,
     custodyState: inmate.custodyState,
     version: inmate.version,
-    visitorKeywords
+    visitorKeywords,
+    ...(inmate.lastExitModality ? { lastExitModality: inmate.lastExitModality } : {}),
+    ...(inmate.activePass?.returnDueAt &&
+    (inmate.custodyState === 'EM_PASSE_EXTRAPENAL' ||
+      inmate.custodyState === 'NAO_RETORNADO_PASSE')
+      ? { passDueAt: inmate.activePass.returnDueAt }
+      : {}),
+    ...(typeof inmate.reentryCount === 'number' ? { reentryCount: inmate.reentryCount } : {}),
+    ...(typeof inmate.activeProcessesCount === 'number'
+      ? { activeProcessesCount: inmate.activeProcessesCount }
+      : {})
   };
   item.searchText = buildIndexSearchText(item);
   return item;
@@ -351,5 +399,260 @@ export function filterAndRankNationalIndex(
   return {
     total: scored.length,
     results: scored.slice(0, limit).map((s) => s.item)
+  };
+}
+
+// --- 9 CATEGORIAS COERENTES SOBRE A MESMA BASE NACIONAL DE FUR ---
+
+export const ARCHIVE_CATEGORIES_META: Array<{
+  id: ArchiveCategoryId;
+  label: string;
+  description: string;
+}> = [
+  { id: 'ALL', label: 'Todos os Arquivos (FUR)', description: 'Base nacional unificada sem duplicação' },
+  { id: 'DETIDOS_SOLTOS', label: 'Detidos Soltos', description: 'Preventivos com libertação registada' },
+  { id: 'CONDENADOS_SOLTOS', label: 'Condenados Soltos', description: 'Condenados com saída definitiva ou condicional' },
+  { id: 'FORAGIDOS', label: 'Foragidos / Evadidos', description: 'Ocorrência de evasão ativa pendente' },
+  { id: 'HOSPITALIZADOS', label: 'Hospitalizados', description: 'Internamento hospitalar externo com vaga reservada' },
+  { id: 'PASSE_EXTRAPENAL', label: 'Em Passe Extrapenal', description: 'Autorização temporária ou não regresso de passe' },
+  { id: 'ATIVIDADE_PRODUTIVA', label: 'Atividade Produtiva Externa', description: 'Destacamento laboral externo autorizado' },
+  { id: 'ACTIVOS', label: 'Ativos na Unidade', description: 'Presentes na unidade ou em diligência' },
+  { id: 'TRANSFERENCIA', label: 'Em Transferência / Trânsito', description: 'Guia despachada aguardando receção' },
+  { id: 'OBITOS', label: 'Óbitos Confirmados', description: 'Arquivo com encerramento terminal permanente' }
+];
+
+export function resolveArchiveCategoryForInmate(inmate: Inmate): Exclude<ArchiveCategoryId, 'ALL'> {
+  const custody = inmate.custodyState || (inmate.currentStatus === 'ATIVO' ? 'ATIVO_NA_UNIDADE' : inmate.currentStatus === 'TRANSFERIDO' ? 'EM_TRANSITO_TRANSFERENCIA' : inmate.currentStatus);
+  if (custody === 'FALECIDO' || inmate.isTerminalClosure) return 'OBITOS';
+  if (custody === 'EM_TRANSITO_TRANSFERENCIA') return 'TRANSFERENCIA';
+  if (custody === 'EVADIDO') return 'FORAGIDOS';
+  if (custody === 'HOSPITALIZADO_EXTERNO') return 'HOSPITALIZADOS';
+  if (custody === 'EM_PASSE_EXTRAPENAL' || custody === 'NAO_RETORNADO_PASSE') return 'PASSE_EXTRAPENAL';
+  if (custody === 'EM_ATIVIDADE_PRODUTIVA_EXTERNA') return 'ATIVIDADE_PRODUTIVA';
+  if (custody === 'LIBERTADO') {
+    const legal = inmate.consolidatedLegalStatus || inmate.legal.legalStatus;
+    const isCond =
+      legal === 'CONDENADO' ||
+      legal === 'TRANSITO_EM_JULGADO' ||
+      inmate.lastExitModality === 'CUMPRIMENTO_PENA' ||
+      inmate.lastExitModality === 'LIBERDADE_CONDICIONAL' ||
+      inmate.lastExitModality === 'INDULTO';
+    return isCond ? 'CONDENADOS_SOLTOS' : 'DETIDOS_SOLTOS';
+  }
+  return 'ACTIVOS';
+}
+
+export function matchesArchiveCategory(inmate: Inmate, category: ArchiveCategoryId): boolean {
+  if (category === 'ALL') return true;
+  return resolveArchiveCategoryForInmate(inmate) === category;
+}
+
+export function computeArchiveCategoryCounts(
+  inmates: Inmate[]
+): Record<ArchiveCategoryId, number> {
+  const counts: Record<ArchiveCategoryId, number> = {
+    ALL: inmates.length,
+    DETIDOS_SOLTOS: 0,
+    CONDENADOS_SOLTOS: 0,
+    FORAGIDOS: 0,
+    HOSPITALIZADOS: 0,
+    PASSE_EXTRAPENAL: 0,
+    ATIVIDADE_PRODUTIVA: 0,
+    ACTIVOS: 0,
+    TRANSFERENCIA: 0,
+    OBITOS: 0
+  };
+  for (const inm of inmates) {
+    const cat = resolveArchiveCategoryForInmate(inm);
+    counts[cat] += 1;
+  }
+  return counts;
+}
+
+// --- CLASSIFICAÇÃO DE CORRESPONDÊNCIA NACIONAL EM 3 NÍVEIS (EXATA / PROVÁVEL / DUVIDOSA) ---
+
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = i - 1;
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const temp = dp[j];
+      if (a[i - 1] === b[j - 1]) {
+        dp[j] = prev;
+      } else {
+        dp[j] = 1 + Math.min(prev, dp[j], dp[j - 1]);
+      }
+      prev = temp;
+    }
+  }
+  return dp[b.length];
+}
+
+function stringSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen === 0) return 0;
+  return Math.max(0, 1 - levenshteinDistance(a, b) / maxLen);
+}
+
+const NON_MEANINGFUL_BI = new Set([
+  'PENDENTE',
+  'ND',
+  'SBI',
+  'SEMBI',
+  'NAODECLARADO',
+  'SEMNUMERO',
+  'UNKNOWN'
+]);
+
+function hasValidBi(bi?: string): boolean {
+  const c = normalizeCompactCode(bi).toUpperCase();
+  return c.length >= 4 && !NON_MEANINGFUL_BI.has(c);
+}
+
+export function classifyPrecheckCandidates(
+  inmates: Inmate[],
+  query: {
+    inmateId?: string;
+    biNumber?: string;
+    matricula?: string;
+    fullName?: string;
+    dateOfBirth?: string;
+    fatherName?: string;
+    motherName?: string;
+    biometricTemplateHash?: string;
+  }
+): {
+  bestConfidence: MatchConfidenceLevel | null;
+  requiresHumanValidation: boolean;
+  candidates: PrecheckCandidateMatch[];
+} {
+  const qId = (query.inmateId || '').trim();
+  const qBi = hasValidBi(query.biNumber) ? normalizeCompactCode(query.biNumber) : '';
+  const qMat = normalizeCompactCode(query.matricula);
+  const qName = normalizeSearchText(query.fullName);
+  const qNameTokens = tokenizeSearchQuery(query.fullName || '');
+  const qFather = normalizeSearchText(query.fatherName);
+  const qMother = normalizeSearchText(query.motherName);
+  const qDob = (query.dateOfBirth || '').trim();
+  const qBio = (query.biometricTemplateHash || '').trim().toUpperCase();
+
+  const matches: PrecheckCandidateMatch[] = [];
+
+  for (const inmate of inmates) {
+    const reasons: string[] = [];
+    let confidence: MatchConfidenceLevel | null = null;
+    let score = 0;
+
+    const iBi = hasValidBi(inmate.profile.biNumber)
+      ? normalizeCompactCode(inmate.profile.biNumber)
+      : '';
+    const iMat = normalizeCompactCode(inmate.profile.matricula);
+    const iName = normalizeSearchText(inmate.profile.fullName);
+    const iFather = normalizeSearchText(inmate.profile.fatherName);
+    const iMother = normalizeSearchText(inmate.profile.motherName);
+    const iBio = (inmate.biometricRef?.templateHash || '').trim().toUpperCase();
+
+    if (qId && inmate.inmateId === qId) {
+      confidence = 'EXATA';
+      score = 1000;
+      reasons.push('ID permanente da FUR coincidente');
+    } else if (qBi && iBi && qBi === iBi) {
+      confidence = 'EXATA';
+      score = 980;
+      reasons.push('BI normalizado exato');
+    } else if (qMat && qMat.length >= 4 && iMat === qMat) {
+      confidence = 'EXATA';
+      score = 960;
+      reasons.push('Matrícula nacional exata');
+    } else if (qBio && iBio && qBio === iBio) {
+      confidence = 'EXATA';
+      score = 970;
+      reasons.push('Referência biométrica exata');
+    } else if (qName.length >= 3) {
+      const nameSim = stringSimilarity(qName, iName);
+      const iTokens = tokenizeSearchQuery(inmate.profile.fullName);
+      const sharedTokens = qNameTokens.filter((t) =>
+        iTokens.some((it) => it === t || stringSimilarity(t, it) >= 0.85)
+      );
+      const tokenOverlap = qNameTokens.length > 0 ? sharedTokens.length / qNameTokens.length : 0;
+
+      const fatherMatch =
+        qFather.length >= 3 && iFather.length >= 3 && stringSimilarity(qFather, iFather) >= 0.78;
+      const motherMatch =
+        qMother.length >= 3 && iMother.length >= 3 && stringSimilarity(qMother, iMother) >= 0.78;
+      const dobMatch = Boolean(qDob && inmate.profile.dateOfBirth && qDob === inmate.profile.dateOfBirth);
+
+      if (qName === iName && (fatherMatch || motherMatch || dobMatch)) {
+        confidence = 'PROVAVEL';
+        score = 840;
+        reasons.push('Nome completo idêntico');
+        if (fatherMatch) reasons.push('Filiação paterna compatível');
+        if (motherMatch) reasons.push('Filiação materna compatível');
+        if (dobMatch) reasons.push('Data de nascimento coincidente');
+      } else if (qName === iName && !qBi) {
+        confidence = 'DUVIDOSA';
+        score = 680;
+        reasons.push('Homónimo completo sem BI/matrícula confirmada');
+      } else if (nameSim >= 0.84 && (fatherMatch || motherMatch || dobMatch)) {
+        confidence = 'PROVAVEL';
+        score = Math.round(740 + nameSim * 50);
+        reasons.push(`Grafia nominal muito próxima (${Math.round(nameSim * 100)}%)`);
+        if (fatherMatch || motherMatch) reasons.push('Filiação compatível');
+        if (dobMatch) reasons.push('Data de nascimento coincidente');
+      } else if (nameSim >= 0.68 || (tokenOverlap >= 0.6 && sharedTokens.length >= 2)) {
+        confidence = 'DUVIDOSA';
+        score = Math.round(450 + Math.max(nameSim, tokenOverlap) * 150);
+        reasons.push(`Semelhança nominal parcial (${Math.round(Math.max(nameSim, tokenOverlap) * 100)}%)`);
+        if (fatherMatch || motherMatch) reasons.push('Indício na filiação');
+      }
+    }
+
+    if (confidence) {
+      const custodyState: CustodyState =
+        inmate.custodyState ||
+        (inmate.currentStatus === 'ATIVO'
+          ? 'ATIVO_NA_UNIDADE'
+          : inmate.currentStatus === 'TRANSFERIDO'
+          ? 'EM_TRANSITO_TRANSFERENCIA'
+          : (inmate.currentStatus as CustodyState));
+      const consolidatedLegalStatus: LegalStatus =
+        inmate.consolidatedLegalStatus || inmate.legal.legalStatus;
+      matches.push({
+        inmateId: inmate.inmateId,
+        matricula: inmate.profile.matricula,
+        fullName: inmate.profile.fullName,
+        biNumber: inmate.profile.biNumber,
+        fatherName: inmate.profile.fatherName,
+        motherName: inmate.profile.motherName,
+        dateOfBirth: inmate.profile.dateOfBirth,
+        provinceId: inmate.provinceId,
+        establishmentId: inmate.establishmentId,
+        photoUrl: inmate.profile.photoUrl,
+        custodyState,
+        consolidatedLegalStatus,
+        confidence,
+        score,
+        matchedReasons: reasons
+      });
+    }
+  }
+
+  matches.sort((a, b) => b.score - a.score);
+  const top = matches[0] || null;
+  const bestConfidence = top ? top.confidence : null;
+  const requiresHumanValidation = Boolean(
+    top && (top.confidence === 'DUVIDOSA' || top.confidence === 'PROVAVEL')
+  );
+
+  return {
+    bestConfidence,
+    requiresHumanValidation,
+    candidates: matches.slice(0, 8)
   };
 }

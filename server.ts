@@ -4,9 +4,16 @@ import cors from 'cors';
 import type { Firestore } from 'firebase-admin/firestore';
 import { pathToFileURL } from 'node:url';
 import type {
+  AdmissionIntakeProperty,
+  AdmissionRecord,
   AuditLogEvent,
+  EscortRiskLevel,
   EstablishmentProfile,
   ExitModality,
+  ExternalConductionEquipment,
+  ExternalConductionRecord,
+  ExternalConductionType,
+  ExternalConductionVehicle,
   Inmate,
   JudicialProcess,
   MovementRecord,
@@ -15,6 +22,8 @@ import type {
   PnapUser,
   ProvinceId,
   ProvinceStatistics,
+  ReleaseRecord,
+  TransferModality,
   TransferRecord,
   VisitRecord,
   VisitorRecord
@@ -59,15 +68,77 @@ import {
   StateMachineError,
   addJudicialProcessTransactional,
   admitInmateTransactional,
+  advanceProcessPhaseTransactional,
+  applySentenceAdjustmentTransactional,
+  approvePendingExitLicenseTransactional,
+  approveTransferTransactional,
+  assignAdmissionTriageCellOrIsolationTransactional,
+  attestDeathMedicalTransactional,
+  authorizeExternalConductionTransactional,
+  cancelExternalConductionTransactional,
+  collectAdmissionBiometricsPropertyTransactional,
+  concludeExternalConductionTransactional,
+  createAdmissionIndividualPlanTransactional,
+  createExternalConductionTransactional,
+  createTransferRequestTransactional,
+  departExternalConductionTransactional,
   dispatchTransferTransactional,
+  executeInternalMovementTransactional,
   extinguishJudicialProcessTransactional,
+  finalizeDeathCommunicationsTransactional,
+  flagExtrapenalPassOverdueTransactional,
+  homologateAdmissionProcessTransactional,
+  homologateEscapeCommunicationTransactional,
+  hospitalizeExternalConductionTransactional,
+  issueMarchingOrderTransactional,
   legalTransitionTransactional,
+  manageAdmissionCourtOficioTransactional,
+  physicalExitTransferTransactional,
+  precheckInmateConsultation,
   recaptureInmateTransactional,
   receiveTransferTransactional,
+  recordAdmissionMedicalExam72hTransactional,
+  recordAdmissionPsychologyOrRehabTransactional,
+  registerCumuloJuridicoTransactional,
   registerExitTransactional,
+  registerExternalConductionEscapeTransactional,
+  registerHospitalGuardShiftTransactional,
+  registerOriginReturnAdmissionTransactional,
   registerTemporaryMovementTransactional,
-  resolveEffectiveCustodyState
+  registerTransferIncidentTransactional,
+  relocateInmateCellTransactional,
+  resolveEffectiveCustodyState,
+  returnFromExtrapenalPassTransactional,
+  revokeExitLicenseToEscapeTransactional,
+  signAndExecuteReleaseTransactional,
+  signObservationConclusionActTransactional,
+  sweepExpiredExitLicensesTransactional
 } from './server/stateMachine';
+import {
+  canAssignOrUpdateTriageCell,
+  canAttachInitialOpinion,
+  canCollectBiometricsAndProperty,
+  canCreateIndividualPlan,
+  canHomologateIndividualProcess,
+  canIssueOriginReturnOrder,
+  canManageCourtRequestOficio,
+  canPerformMedicalExam72h,
+  canPrepareIndividualProcess,
+  canRecordPsychologyInterview,
+  canRecordRehabilitationIntake,
+  canRegisterAdmissionAndWarrant,
+  canRequestClinicalIsolation,
+  canSignObservationConclusionAct,
+  redactAdmissionForViewer
+} from './src/utils/admissionWorkflow';
+import {
+  canApproveTransfer,
+  canConfirmTransferReception,
+  canInitiateTransferRequest,
+  canIssueMarchingOrder,
+  canRegisterPhysicalTransferExit,
+  canRegisterTransferIncident
+} from './src/utils/transferWorkflow';
 import {
   listHealthRecords,
   listVisitorsFromFurs,
@@ -87,12 +158,29 @@ import {
   type SearchCustodyScope
 } from './server/searchEngine';
 
+import {
+  canAttestDeathMedical,
+  canFinalizeDeathCommunications,
+  canHomologateEscapeCommunication,
+  canInstructLegalRelease,
+  canRegisterEscapeAndAlert,
+  canValidateAndSignReleaseGuide
+} from './src/utils/exitWorkflow';
+import {
+  canApproveExitLicenseAsDirector,
+  canManageLicenseOverdueOrRevoke,
+  canRequestExitLicense
+} from './src/utils/exitLicenseWorkflow';
+
 const VALID_EXIT_MODALITIES: readonly ExitModality[] = [
   'CUMPRIMENTO_PENA',
   'LIBERDADE_CONDICIONAL',
   'LIBERDADE_PROVISORIA',
   'ABSOLVICAO',
   'INDULTO',
+  'PAGAMENTO_MULTA',
+  'EXPULSAO_JUDICIAL',
+  'PASSE_EXTRAPENAL',
   'OBITO',
   'EVASAO',
   'TRANSFERENCIA'
@@ -973,6 +1061,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         code: body?.code?.trim() || '',
         type: body?.type || 'COMARCA',
         securityLevel: body?.securityLevel || 'MEDIA',
+        genderPolicy: body?.genderPolicy || 'MISTO',
         directorName: body?.directorName?.trim() || '',
         address: body?.address?.trim() || '',
         totalCapacity: Number(body?.totalCapacity) || 0,
@@ -1197,6 +1286,62 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
   app.get('/api/pnap/national-index/search', requirePnapAuth, handleNationalIndexSearch);
   app.get('/api/pnap/inmates/national-index', requirePnapAuth, handleNationalIndexSearch);
 
+  app.post(
+    '/api/pnap/inmates/precheck',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const canConsultPrecheck = [
+        'CENTRAL_ADMIN',
+        'PROVINCIAL_COMMAND',
+        'ESTABLISHMENT_DIRECTOR',
+        'OPERATIONAL_OFFICER',
+        'PENAL_CONTROL',
+        'AUDITOR_INSPECTOR'
+      ].includes(user.assignments.role);
+
+      if (!canConsultPrecheck) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_NATIONAL_PRECHECK',
+          'pnap/inmates/precheck',
+          `Perfil ${user.assignments.role} sem competência para pré-consulta nacional de internamento.`
+        );
+        res.status(403).json({
+          error: 'FORBIDDEN',
+          message: 'Acesso Negado: Pré-consulta nacional reservada a Controlo Penal e Direção.'
+        });
+        return;
+      }
+
+      try {
+        const result = await precheckInmateConsultation(
+          deps.getDb(),
+          { user, ipAddress: extractClientIp(req) },
+          {
+            inmateId: req.body?.inmateId,
+            biNumber: req.body?.biNumber,
+            matricula: req.body?.matricula,
+            fullName: req.body?.fullName,
+            dateOfBirth: req.body?.dateOfBirth,
+            fatherName: req.body?.fatherName,
+            motherName: req.body?.motherName
+          }
+        );
+
+        res.status(200).json({
+          ...result,
+          ...(result.inmate
+            ? { inmate: redactInmateClinicalData(result.inmate, user.assignments.role) }
+            : {})
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro na consulta prévia nacional de identidade.');
+      }
+    }
+  );
+
   app.get(
     '/api/pnap/inmates/:inmateId',
     requirePnapAuth,
@@ -1212,7 +1357,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
 
       try {
         const db = deps.getDb();
-        const snap = await db.collection('pnap_inmates').doc(inmateId).get();
+        const inmateRef = db.collection('pnap_inmates').doc(inmateId);
+        const snap = await inmateRef.get();
         if (!snap.exists) {
           res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'Ficha Única do recluso não encontrada.' });
           return;
@@ -1230,7 +1376,16 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             'PENAL_CONTROL'
           ].includes(user.assignments.role);
 
-          if (!canRehydrateByRole || (custodyState !== 'LIBERTADO' && custodyState !== 'EVADIDO')) {
+          const rehydratableStates = new Set([
+            'LIBERTADO',
+            'EVADIDO',
+            'EM_PASSE_EXTRAPENAL',
+            'NAO_RETORNADO_PASSE',
+            'EM_TRANSITO_TRANSFERENCIA',
+            'FALECIDO'
+          ]);
+
+          if (!canRehydrateByRole || !rehydratableStates.has(custodyState)) {
             await logBlockedAttempt(
               req,
               user,
@@ -1240,7 +1395,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             );
             res.status(403).json({
               error: 'FORBIDDEN',
-              message: 'Acesso Negado: Reidratação de FUR reservada a reentrada (LIBERTADO) ou recaptura (EVADIDO) por perfil de Controlo Penal.'
+              message:
+                'Acesso Negado: Reidratação interprovincial reservada a arquivos inativos, evadidos, passes ou trânsito por perfil de Controlo Penal.'
             });
             return;
           }
@@ -1256,14 +1412,26 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
               userScopeProvince: user.assignments.assignedProvinceId,
               action: 'CROSS_PROVINCE_FUR_REHYDRATE',
               targetResource: `pnap/inmates/${inmateId}`,
-              details: `Pré-carregamento interprovincial da FUR ${inmate.profile.matricula} (${custodyState}) para reentrada/recaptura em ${user.assignments.assignedProvinceId.toUpperCase()}.`,
+              details: `Pré-carregamento interprovincial da FUR ${inmate.profile.matricula} (${custodyState}) para consulta/restauração em ${user.assignments.assignedProvinceId.toUpperCase()}.`,
               ipAddress: extractClientIp(req),
               jurisdictionStatus: 'CROSS_PROVINCE_QUERY'
             });
           }
 
+          const procsSnap = await inmateRef.collection('judicial_processes').get();
+          const processes = procsSnap.docs.map((d) => d.data() as JudicialProcess);
+          let pendingTransfer: TransferRecord | null = null;
+          if (inmate.pendingTransferId) {
+            const trfSnap = await db.collection('pnap_transfers').doc(inmate.pendingTransferId).get();
+            if (trfSnap.exists) {
+              pendingTransfer = trfSnap.data() as TransferRecord;
+            }
+          }
+
           res.status(200).json({
-            inmate: redactInmateClinicalData(inmate, 'PENAL_CONTROL')
+            inmate: redactInmateClinicalData(inmate, 'PENAL_CONTROL'),
+            processes,
+            pendingTransfer
           });
           return;
         }
@@ -1354,7 +1522,9 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
   // --- ENTRADA / INTERNAMENTO TRANSACIONAL (UNICIDADE NACIONAL + VERSÃO) ---
   app.post('/api/pnap/inmates/admission', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.pnapUser!;
-    const inmatePayload = req.body as (Partial<Inmate> & { reentry?: boolean }) | undefined;
+    const inmatePayload = req.body as
+      | (Partial<Inmate> & { reentry?: boolean; intakeProperty?: Partial<AdmissionIntakeProperty> })
+      | undefined;
 
     const provinceId = inmatePayload?.provinceId;
     const establishmentId = inmatePayload?.establishmentId?.trim() || '';
@@ -1367,7 +1537,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       return;
     }
 
-    if (!canManagePenalControl(user, provinceId, establishmentId)) {
+    const etapa1Perm = canRegisterAdmissionAndWarrant(user, provinceId, establishmentId);
+    if (!canManagePenalControl(user, provinceId, establishmentId) || !etapa1Perm.allowed) {
       await logBlockedAttempt(
         req,
         user,
@@ -1377,7 +1548,9 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       );
       res.status(403).json({
         error: 'FORBIDDEN',
-        message: `Acesso Negado: Sem competência de Controlo Penal para admitir reclusos em ${provinceId.toUpperCase()}.`
+        message: etapa1Perm.allowed
+          ? `Acesso Negado: Sem competência de Controlo Penal para admitir reclusos em ${provinceId.toUpperCase()}.`
+          : `Acesso Negado (Etapa 1): ${etapa1Perm.reason}`
       });
       return;
     }
@@ -1398,8 +1571,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       );
       res.status(201).json({
         success: true,
-        inmate: result.inmate,
-        admission: result.admission,
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
+        admission: redactAdmissionForViewer(result.admission, user.assignments.role),
         process: result.process
       });
     } catch (err) {
@@ -1407,7 +1580,478 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     }
   });
 
-  // --- SAÍDAS RIGOROSAS & DESPACHO DE TRANSFERÊNCIA (8 MODALIDADES) ---
+  // --- FLUXO OPERACIONAL DE INTERNAMENTOS (5 ETAPAS · RBAC + SLA 72H + SIGILO CLÍNICO) ---
+  app.get('/api/pnap/admissions', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    try {
+      const db = deps.getDb();
+      const isGlobal =
+        user.assignments.role === 'CENTRAL_ADMIN' ||
+        (user.assignments.role === 'AUDITOR_INSPECTOR' && user.assignments.assignedProvinceId === 'all');
+
+      const snap = isGlobal
+        ? await db.collection('pnap_admissions').get()
+        : await db
+            .collection('pnap_admissions')
+            .where('provinceId', '==', user.assignments.assignedProvinceId)
+            .get();
+
+      let admissions = snap.docs.map((d) => d.data() as AdmissionRecord);
+      if (
+        !isGlobal &&
+        user.assignments.role !== 'PROVINCIAL_COMMAND' &&
+        user.assignments.role !== 'AUDITOR_INSPECTOR' &&
+        user.assignments.assignedEstablishmentId
+      ) {
+        admissions = admissions.filter(
+          (a) => a.establishmentId === user.assignments.assignedEstablishmentId
+        );
+      }
+
+      admissions.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+      const redacted = admissions.map((adm) => redactAdmissionForViewer(adm, user.assignments.role));
+      res.status(200).json({ admissions: redacted });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao listar registos de internamento.');
+    }
+  });
+
+  // Etapa 2: Recolher Biometria e Espólio (Exclusivo Operador)
+  app.post(
+    '/api/pnap/admissions/:admissionId/biometrics-property',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const admissionId = String(req.params.admissionId || '').trim();
+      try {
+        const db = deps.getDb();
+        const admSnap = await db.collection('pnap_admissions').doc(admissionId).get();
+        if (!admSnap.exists) {
+          res.status(404).json({ error: 'ADMISSION_NOT_FOUND', message: 'Registo de internamento não encontrado.' });
+          return;
+        }
+        const adm = admSnap.data() as AdmissionRecord;
+        const perm = canCollectBiometricsAndProperty(user, adm);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_ADMISSION_BIOMETRICS_PROPERTY',
+            `pnap/admissions/${admissionId}/biometrics-property`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await collectAdmissionBiometricsPropertyTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          admissionId,
+          req.body || {}
+        );
+        res.status(200).json({
+          success: true,
+          admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar biometria e espólio do internamento.');
+      }
+    }
+  );
+
+  // Etapa 3: Atribuir Cela de Triagem (Operador/Diretor) ou Solicitar Isolamento Clínico (Saúde/Psicossocial)
+  app.post(
+    '/api/pnap/admissions/:admissionId/triage-cell',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const admissionId = String(req.params.admissionId || '').trim();
+      const mode: 'ASSIGN_CELL' | 'REQUEST_ISOLATION' =
+        req.body?.mode === 'REQUEST_ISOLATION' ? 'REQUEST_ISOLATION' : 'ASSIGN_CELL';
+      try {
+        const db = deps.getDb();
+        const admSnap = await db.collection('pnap_admissions').doc(admissionId).get();
+        if (!admSnap.exists) {
+          res.status(404).json({ error: 'ADMISSION_NOT_FOUND', message: 'Registo de internamento não encontrado.' });
+          return;
+        }
+        const adm = admSnap.data() as AdmissionRecord;
+        const perm =
+          mode === 'REQUEST_ISOLATION'
+            ? canRequestClinicalIsolation(user, adm)
+            : canAssignOrUpdateTriageCell(user, adm);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            mode === 'REQUEST_ISOLATION'
+              ? 'BLOCKED_ADMISSION_ISOLATION_REQUEST'
+              : 'BLOCKED_ADMISSION_TRIAGE_CELL',
+            `pnap/admissions/${admissionId}/triage-cell`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await assignAdmissionTriageCellOrIsolationTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          admissionId,
+          { ...(req.body || {}), mode }
+        );
+        res.status(200).json({
+          success: true,
+          admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao atualizar cela de triagem ou isolamento clínico.');
+      }
+    }
+  );
+
+  // Etapa 4: Exame Médico / Criminológico até 72h (Exclusivo Posto Médico / Psicossocial)
+  app.post(
+    '/api/pnap/admissions/:admissionId/medical-exam',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const admissionId = String(req.params.admissionId || '').trim();
+      try {
+        const db = deps.getDb();
+        const admSnap = await db.collection('pnap_admissions').doc(admissionId).get();
+        if (!admSnap.exists) {
+          res.status(404).json({ error: 'ADMISSION_NOT_FOUND', message: 'Registo de internamento não encontrado.' });
+          return;
+        }
+        const adm = admSnap.data() as AdmissionRecord;
+        const perm = canPerformMedicalExam72h(user, adm);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_ADMISSION_MEDICAL_EXAM',
+            `pnap/admissions/${admissionId}/medical-exam`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await recordAdmissionMedicalExam72hTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          admissionId,
+          req.body || {}
+        );
+        res.status(200).json({
+          success: true,
+          admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
+          ...(result.healthRecord ? { healthRecord: result.healthRecord } : {})
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar exame inicial até 72h.');
+      }
+    }
+  );
+
+  // Etapa 5: Preparar Processo (Operador) / Parecer Inicial (Saúde/Psicossocial) / Homologar (Diretor)
+  app.post(
+    '/api/pnap/admissions/:admissionId/homologate',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const admissionId = String(req.params.admissionId || '').trim();
+      const rawAction = req.body?.action;
+      const action: 'PREPARE_PROCESS' | 'ATTACH_OPINION' | 'HOMOLOGATE' =
+        rawAction === 'PREPARE_PROCESS' || rawAction === 'ATTACH_OPINION' ? rawAction : 'HOMOLOGATE';
+
+      try {
+        const db = deps.getDb();
+        const admSnap = await db.collection('pnap_admissions').doc(admissionId).get();
+        if (!admSnap.exists) {
+          res.status(404).json({ error: 'ADMISSION_NOT_FOUND', message: 'Registo de internamento não encontrado.' });
+          return;
+        }
+        const adm = admSnap.data() as AdmissionRecord;
+        const perm =
+          action === 'PREPARE_PROCESS'
+            ? canPrepareIndividualProcess(user, adm)
+            : action === 'ATTACH_OPINION'
+            ? canAttachInitialOpinion(user, adm)
+            : canHomologateIndividualProcess(user, adm);
+
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            `BLOCKED_ADMISSION_${action}`,
+            `pnap/admissions/${admissionId}/homologate`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await homologateAdmissionProcessTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          admissionId,
+          {
+            action,
+            initialOpinionSummary: req.body?.initialOpinionSummary,
+            initialRegime: req.body?.initialRegime,
+            notes: req.body?.notes
+          }
+        );
+        res.status(200).json({
+          success: true,
+          admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao processar homologação do processo individual.');
+      }
+    }
+  );
+
+  // Momento Zero: Registo de Devolução à Procedência (Art. 13.º al. h) e 89.º al. e))
+  app.post('/api/pnap/admissions/return-origin', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    const provinceId = req.body?.provinceId;
+    const establishmentId = String(req.body?.establishmentId || '').trim();
+    if (!isValidProvinceId(provinceId) || !establishmentId) {
+      res.status(400).json({ error: 'INVALID_PAYLOAD', message: 'Província e estabelecimento são obrigatórios.' });
+      return;
+    }
+    const perm = canIssueOriginReturnOrder(user, provinceId, establishmentId);
+    if (!perm.allowed) {
+      await logBlockedAttempt(
+        req,
+        user,
+        'BLOCKED_ADMISSION_ORIGIN_RETURN',
+        `pnap/admissions/return-origin`,
+        perm.reason
+      );
+      res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+      return;
+    }
+    try {
+      const result = await registerOriginReturnAdmissionTransactional(
+        deps.getDb(),
+        { user, ipAddress: extractClientIp(req) },
+        { ...(req.body || {}), provinceId, establishmentId }
+      );
+      res.status(201).json({ success: true, admission: result.admission });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao registar devolução à procedência.');
+    }
+  });
+
+  // Blocos C & D: Entrevista Psicológica & Entrevista Reabilitativa / Compartimentação 30d
+  app.post('/api/pnap/admissions/:admissionId/psych-rehab', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    const admissionId = String(req.params.admissionId || '').trim();
+    const mode: 'PSYCHOLOGY' | 'REHABILITATION' =
+      req.body?.mode === 'REHABILITATION' ? 'REHABILITATION' : 'PSYCHOLOGY';
+    try {
+      const db = deps.getDb();
+      const admSnap = await db.collection('pnap_admissions').doc(admissionId).get();
+      if (!admSnap.exists) {
+        res.status(404).json({ error: 'ADMISSION_NOT_FOUND', message: 'Registo de internamento não encontrado.' });
+        return;
+      }
+      const adm = admSnap.data() as AdmissionRecord;
+      const perm =
+        mode === 'PSYCHOLOGY'
+          ? canRecordPsychologyInterview(user, adm)
+          : canRecordRehabilitationIntake(user, adm);
+      if (!perm.allowed) {
+        await logBlockedAttempt(
+          req,
+          user,
+          `BLOCKED_ADMISSION_${mode}`,
+          `pnap/admissions/${admissionId}/psych-rehab`,
+          perm.reason
+        );
+        res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+        return;
+      }
+      const result = await recordAdmissionPsychologyOrRehabTransactional(
+        db,
+        { user, ipAddress: extractClientIp(req) },
+        admissionId,
+        { ...(req.body || {}), mode }
+      );
+      res.status(200).json({
+        success: true,
+        admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
+      });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao registar avaliação de Psicologia / Reabilitação.');
+    }
+  });
+
+  // Bloco E2: Ofício ao Juiz da Causa / MP (15 a 30 dias)
+  app.post('/api/pnap/admissions/:admissionId/court-oficio', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    const admissionId = String(req.params.admissionId || '').trim();
+    try {
+      const db = deps.getDb();
+      const admSnap = await db.collection('pnap_admissions').doc(admissionId).get();
+      if (!admSnap.exists) {
+        res.status(404).json({ error: 'ADMISSION_NOT_FOUND', message: 'Registo de internamento não encontrado.' });
+        return;
+      }
+      const adm = admSnap.data() as AdmissionRecord;
+      const perm = canManageCourtRequestOficio(user, adm);
+      if (!perm.allowed) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_ADMISSION_COURT_OFICIO',
+          `pnap/admissions/${admissionId}/court-oficio`,
+          perm.reason
+        );
+        res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+        return;
+      }
+      const result = await manageAdmissionCourtOficioTransactional(
+        db,
+        { user, ipAddress: extractClientIp(req) },
+        admissionId,
+        req.body || {}
+      );
+      res.status(200).json({
+        success: true,
+        admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
+      });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao atualizar Ofício ao Juiz.');
+    }
+  });
+
+  // Bloco E3: Acta de Conclusão de Observação (30 dias — Art. 19.º, n.º 2)
+  app.post('/api/pnap/admissions/:admissionId/observation-act', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    const admissionId = String(req.params.admissionId || '').trim();
+    try {
+      const db = deps.getDb();
+      const admSnap = await db.collection('pnap_admissions').doc(admissionId).get();
+      if (!admSnap.exists) {
+        res.status(404).json({ error: 'ADMISSION_NOT_FOUND', message: 'Registo de internamento não encontrado.' });
+        return;
+      }
+      const adm = admSnap.data() as AdmissionRecord;
+      const perm = canSignObservationConclusionAct(user, adm);
+      if (!perm.allowed) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_ADMISSION_OBSERVATION_ACT',
+          `pnap/admissions/${admissionId}/observation-act`,
+          perm.reason
+        );
+        res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+        return;
+      }
+      const result = await signObservationConclusionActTransactional(
+        db,
+        { user, ipAddress: extractClientIp(req) },
+        admissionId,
+        req.body || {}
+      );
+      res.status(200).json({
+        success: true,
+        admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
+      });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao assinar Acta de Observação (30 dias).');
+    }
+  });
+
+  // Bloco E4: Plano Individual de Reabilitação ou Acompanhamento (pós-30 dias — Art. 21.º)
+  app.post('/api/pnap/admissions/:admissionId/individual-plan', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    const admissionId = String(req.params.admissionId || '').trim();
+    try {
+      const db = deps.getDb();
+      const admSnap = await db.collection('pnap_admissions').doc(admissionId).get();
+      if (!admSnap.exists) {
+        res.status(404).json({ error: 'ADMISSION_NOT_FOUND', message: 'Registo de internamento não encontrado.' });
+        return;
+      }
+      const adm = admSnap.data() as AdmissionRecord;
+      const perm = canCreateIndividualPlan(user, adm);
+      if (!perm.allowed) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_ADMISSION_INDIVIDUAL_PLAN',
+          `pnap/admissions/${admissionId}/individual-plan`,
+          perm.reason
+        );
+        res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+        return;
+      }
+      const result = await createAdmissionIndividualPlanTransactional(
+        db,
+        { user, ipAddress: extractClientIp(req) },
+        admissionId,
+        req.body || {}
+      );
+      res.status(200).json({
+        success: true,
+        admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
+      });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao criar Plano Individual.');
+    }
+  });
+
+  // --- SAÍDAS RIGOROSAS, PASSE EXTRAPENAL & DESPACHO DE TRANSFERÊNCIA ---
+  app.get('/api/pnap/releases', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    try {
+      const db = deps.getDb();
+      const isGlobal =
+        user.assignments.role === 'CENTRAL_ADMIN' ||
+        (user.assignments.role === 'AUDITOR_INSPECTOR' && user.assignments.assignedProvinceId === 'all');
+
+      const snap = isGlobal
+        ? await db.collection('pnap_releases').get()
+        : await db
+            .collection('pnap_releases')
+            .where('provinceId', '==', user.assignments.assignedProvinceId)
+            .get();
+
+      let releases = snap.docs.map((d) => d.data() as ReleaseRecord);
+      if (
+        !isGlobal &&
+        user.assignments.role !== 'PROVINCIAL_COMMAND' &&
+        user.assignments.role !== 'AUDITOR_INSPECTOR' &&
+        user.assignments.assignedEstablishmentId
+      ) {
+        releases = releases.filter(
+          (r) => r.establishmentId === user.assignments.assignedEstablishmentId
+        );
+      }
+
+      releases.sort((a, b) => (b.registeredAt || '').localeCompare(a.registeredAt || ''));
+      res.status(200).json({ releases });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao listar registos de saídas e libertações.');
+    }
+  });
+
   app.post('/api/pnap/inmates/:inmateId/exit', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.pnapUser!;
     const inmateId = String(req.params.inmateId || '').trim();
@@ -1418,9 +2062,20 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       exitDate,
       destinationProvinceId,
       destinationEstablishmentId,
+      transferModality,
+      destinationAddress,
+      returnDueAt,
+      keepProcessActiveOnProvisional,
       notes,
       approvedByDirector,
       extinguishProcessId,
+      chainNextProcess,
+      instructOnly,
+      workflowMode,
+      exitChecklist,
+      escapeData,
+      deathData,
+      licenseData,
       expectedVersion
     } = req.body || {};
 
@@ -1456,23 +2111,50 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       }
 
       const inmate = inmateSnap.data() as Inmate;
-      if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+      const resolvedPerm =
+        modality === 'EVASAO'
+          ? canRegisterEscapeAndAlert(user, inmate.provinceId, inmate.establishmentId)
+          : modality === 'OBITO' && workflowMode === 'NEP_SPLIT'
+          ? user.assignments.role === 'HEALTH_SPECIALIST'
+            ? canAttestDeathMedical(user, inmate.provinceId, inmate.establishmentId)
+            : canFinalizeDeathCommunications(user, inmate.provinceId, inmate.establishmentId)
+          : modality === 'OBITO'
+          ? {
+              allowed:
+                user.assignments.role === 'CENTRAL_ADMIN' ||
+                canManagePenalControl(user, inmate.provinceId, inmate.establishmentId),
+              reason: 'Sem competência para registar óbito.'
+            }
+          : modality === 'PASSE_EXTRAPENAL'
+          ? canRequestExitLicense(user, inmate.provinceId, inmate.establishmentId)
+          : modality === 'TRANSFERENCIA'
+          ? {
+              allowed: canManagePenalControl(user, inmate.provinceId, inmate.establishmentId),
+              reason: 'Sem competência de Controlo Penal.'
+            }
+          : canInstructLegalRelease(user, inmate.provinceId, inmate.establishmentId);
+
+      if (!resolvedPerm.allowed) {
         await logBlockedAttempt(
           req,
           user,
           'BLOCKED_INMATE_EXIT_ATTEMPT',
           `pnap/provinces/${inmate.provinceId}/establishments/${inmate.establishmentId}/inmates/${inmateId}`,
-          `Tentativa bloqueada de saída (${modality}) para ${inmate.profile.fullName} fora da jurisdição ou competência.`
+          `Tentativa bloqueada de saída (${modality}) para ${inmate.profile.fullName}: ${resolvedPerm.reason}`
         );
         res.status(403).json({
           error: 'FORBIDDEN',
-          message: `Acesso Negado: Sem competência de Controlo Penal para registar saída em ${inmate.provinceId.toUpperCase()}.`
+          message: `Acesso Negado: ${resolvedPerm.reason}`
         });
         return;
       }
 
       const parsedExpectedVersion =
         expectedVersion !== undefined ? Number(expectedVersion) : undefined;
+      const validTransferModality: TransferModality | undefined =
+        transferModality === 'TEMPORARIA' || transferModality === 'PRECARIA' || transferModality === 'DEFINITIVA'
+          ? transferModality
+          : undefined;
 
       const result = await registerExitTransactional(
         db,
@@ -1485,17 +2167,31 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           exitDate: String(exitDate).trim(),
           destinationProvinceId,
           destinationEstablishmentId,
+          transferModality: validTransferModality,
+          destinationAddress,
+          returnDueAt,
+          keepProcessActiveOnProvisional: Boolean(keepProcessActiveOnProvisional),
           notes,
           approvedByDirector,
           extinguishProcessId,
+          chainNextProcess: Boolean(chainNextProcess),
+          instructOnly: Boolean(instructOnly),
+          workflowMode: workflowMode === 'NEP_SPLIT' ? 'NEP_SPLIT' : undefined,
+          exitChecklist,
+          escapeData,
+          deathData,
+          licenseData,
           expectedVersion: parsedExpectedVersion
         }
       );
 
       res.status(200).json({
         success: true,
-        message: `Saída registada (${modality} ➔ ${result.record.resultingStatus}): ${inmate.profile.fullName}.`,
-        record: result.record,
+        message: result.pendingApproval
+          ? `Pedido de Licença de Saída instruído para ${inmate.profile.fullName}. Aguarda despacho do Diretor do EP.`
+          : `Saída registada (${modality} ➔ ${result.record?.resultingStatus || result.inmate.custodyState}): ${inmate.profile.fullName}.`,
+        ...(result.record ? { record: result.record } : {}),
+        ...(result.pendingApproval ? { pendingApproval: true } : {}),
         inmate: result.inmate,
         ...(result.transfer ? { transfer: result.transfer } : {}),
         ...(result.movement ? { movement: result.movement } : {})
@@ -1504,6 +2200,202 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       handleServerError(err, res, 'Erro ao registar saída do recluso.');
     }
   });
+
+  // Validar e Assinar Guia de Soltura (Diretor ou Chefe Controlo Penal c/ delegação)
+  app.post(
+    '/api/pnap/releases/:releaseId/sign-guide',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const releaseId = String(req.params.releaseId || '').trim();
+      const { exitChecklist, delegatedByDirectorRef, chainNextProcess, notes } = req.body || {};
+      try {
+        const db = deps.getDb();
+        const relSnap = await db.collection('pnap_releases').doc(releaseId).get();
+        if (!relSnap.exists) {
+          res.status(404).json({ error: 'RELEASE_NOT_FOUND', message: 'Registo de soltura não encontrado.' });
+          return;
+        }
+        const rel = relSnap.data() as ReleaseRecord;
+        const perm = canValidateAndSignReleaseGuide(
+          user,
+          rel.provinceId,
+          rel.establishmentId,
+          delegatedByDirectorRef
+        );
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_RELEASE_SIGN_ATTEMPT',
+            `pnap/releases/${releaseId}/sign-guide`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await signAndExecuteReleaseTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          releaseId,
+          {
+            exitChecklist,
+            delegatedByDirectorRef,
+            chainNextProcess: Boolean(chainNextProcess),
+            notes
+          }
+        );
+        res.status(200).json({
+          success: true,
+          message: `Guia assinada (${result.record.releaseGuideNumber || result.record.workflowStage}): ${result.inmate.profile.fullName}.`,
+          record: result.record,
+          inmate: result.inmate,
+          movement: result.movement
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao assinar Guia de Soltura.');
+      }
+    }
+  );
+
+  // Homologar Comunicação de Evasão à PGR / PN / SIC (Diretor)
+  app.post(
+    '/api/pnap/releases/:releaseId/homologate-escape',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const releaseId = String(req.params.releaseId || '').trim();
+      const { pgrPnNoticeRef, notes } = req.body || {};
+      try {
+        const db = deps.getDb();
+        const relSnap = await db.collection('pnap_releases').doc(releaseId).get();
+        if (!relSnap.exists) {
+          res.status(404).json({ error: 'RELEASE_NOT_FOUND', message: 'Registo de evasão não encontrado.' });
+          return;
+        }
+        const rel = relSnap.data() as ReleaseRecord;
+        const perm = canHomologateEscapeCommunication(user, rel.provinceId, rel.establishmentId);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_ESCAPE_HOMOLOGATION_ATTEMPT',
+            `pnap/releases/${releaseId}/homologate-escape`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await homologateEscapeCommunicationTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          releaseId,
+          { pgrPnNoticeRef, notes }
+        );
+        res.status(200).json({
+          success: true,
+          message: `Comunicação de evasão homologada à PGR/PN para ${result.record.fullName}.`,
+          record: result.record
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao homologar comunicação de evasão.');
+      }
+    }
+  );
+
+  // Atestar Óbito & Dados Clínicos (Exclusivo Saúde / Médico)
+  app.post(
+    '/api/pnap/releases/:releaseId/death-attestation',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const releaseId = String(req.params.releaseId || '').trim();
+      try {
+        const db = deps.getDb();
+        const relSnap = await db.collection('pnap_releases').doc(releaseId).get();
+        if (!relSnap.exists) {
+          res.status(404).json({ error: 'RELEASE_NOT_FOUND', message: 'Registo de óbito não encontrado.' });
+          return;
+        }
+        const rel = relSnap.data() as ReleaseRecord;
+        const perm = canAttestDeathMedical(user, rel.provinceId, rel.establishmentId);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_DEATH_MEDICAL_ATTESTATION',
+            `pnap/releases/${releaseId}/death-attestation`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await attestDeathMedicalTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          releaseId,
+          req.body || {}
+        );
+        res.status(200).json({
+          success: true,
+          message: `Atestado médico de óbito registado para ${result.record.fullName}.`,
+          record: result.record
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao atestar óbito.');
+      }
+    }
+  );
+
+  // Comunicar Óbito ao Tribunal / PGR / Registo Civil & Auto de Entrega (Controlo Penal / Direção)
+  app.post(
+    '/api/pnap/releases/:releaseId/death-communications',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const releaseId = String(req.params.releaseId || '').trim();
+      try {
+        const db = deps.getDb();
+        const relSnap = await db.collection('pnap_releases').doc(releaseId).get();
+        if (!relSnap.exists) {
+          res.status(404).json({ error: 'RELEASE_NOT_FOUND', message: 'Registo de óbito não encontrado.' });
+          return;
+        }
+        const rel = relSnap.data() as ReleaseRecord;
+        const perm = canFinalizeDeathCommunications(user, rel.provinceId, rel.establishmentId);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_DEATH_COMMUNICATIONS_FINALIZATION',
+            `pnap/releases/${releaseId}/death-communications`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await finalizeDeathCommunicationsTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          releaseId,
+          req.body || {}
+        );
+        res.status(200).json({
+          success: true,
+          message: `Óbito encerrado com ofícios judiciais e auto de espólio para ${result.inmate.profile.fullName}.`,
+          record: result.record,
+          inmate: result.inmate,
+          movement: result.movement
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao finalizar comunicações de óbito.');
+      }
+    }
+  );
 
   // --- TRANSIÇÃO PENAL TRANSACIONAL (DETIDO/PREVENTIVO -> CONDENADO) ---
   app.post(
@@ -1520,6 +2412,11 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         transitDate,
         totalSentenceYears,
         totalSentenceMonths,
+        totalSentenceDays,
+        crimeInadmissivelLc,
+        crimeGraveTwoThirds,
+        diasDetracao,
+        diasPerdao,
         regime,
         judgeName,
         notes,
@@ -1568,6 +2465,11 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             transitDate: String(transitDate || ''),
             totalSentenceYears: Number(totalSentenceYears) || 0,
             totalSentenceMonths: Number(totalSentenceMonths) || 0,
+            ...(totalSentenceDays !== undefined ? { totalSentenceDays: Number(totalSentenceDays) || 0 } : {}),
+            ...(crimeInadmissivelLc !== undefined ? { crimeInadmissivelLc: Boolean(crimeInadmissivelLc) } : {}),
+            ...(crimeGraveTwoThirds !== undefined ? { crimeGraveTwoThirds: Boolean(crimeGraveTwoThirds) } : {}),
+            ...(diasDetracao !== undefined ? { diasDetracao: Number(diasDetracao) || 0 } : {}),
+            ...(diasPerdao !== undefined ? { diasPerdao: Number(diasPerdao) || 0 } : {}),
             regime,
             judgeName,
             notes,
@@ -1733,7 +2635,134 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     }
   );
 
-  // --- TRANSFERÊNCIA EM DUAS ETAPAS (ETAPA 1: DESPACHO ORIGEM / ETAPA 2: RECEPÇÃO DESTINO) ---
+  app.post(
+    '/api/pnap/inmates/:inmateId/processes/:processId/advance-phase',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      const processId = String(req.params.processId || '').trim();
+      try {
+        const db = deps.getDb();
+        const inmateSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmateSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inmate = inmateSnap.data() as Inmate;
+        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_PROCESS_PHASE_ADVANCE',
+            `pnap/inmates/${inmateId}/judicial_processes/${processId}`,
+            'Tentativa não autorizada de atualizar marco processual/excesso PP.'
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência de Controlo Penal.' });
+          return;
+        }
+
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await advanceProcessPhaseTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          processId,
+          { ...(req.body || {}), expectedVersion }
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao atualizar marco processual de prisão preventiva.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/inmates/:inmateId/processes/:processId/adjust-liquidation',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      const processId = String(req.params.processId || '').trim();
+      try {
+        const db = deps.getDb();
+        const inmateSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmateSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inmate = inmateSnap.data() as Inmate;
+        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_LIQUIDATION_ADJUSTMENT',
+            `pnap/inmates/${inmateId}/judicial_processes/${processId}`,
+            'Tentativa não autorizada de aplicar perdão/detração.'
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência de Controlo Penal.' });
+          return;
+        }
+
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await applySentenceAdjustmentTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          processId,
+          { ...(req.body || {}), expectedVersion }
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao ajustar liquidação da pena.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/inmates/:inmateId/processes/cumulo',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      try {
+        const db = deps.getDb();
+        const inmateSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmateSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inmate = inmateSnap.data() as Inmate;
+        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_CUMULO_JURIDICO',
+            `pnap/inmates/${inmateId}/judicial_processes`,
+            'Tentativa não autorizada de registar cúmulo jurídico.'
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência de Controlo Penal.' });
+          return;
+        }
+
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await registerCumuloJuridicoTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          { ...(req.body || {}), expectedVersion }
+        );
+        res.status(201).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar cúmulo jurídico.');
+      }
+    }
+  );
+
+  // --- TRANSFERÊNCIA EM 6 AÇÕES OPERACIONAIS + REGRA CRÍTICA DE EFETIVO EM TRÂNSITO ---
   app.get('/api/pnap/transfers', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.pnapUser!;
     try {
@@ -1755,78 +2784,267 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     }
   });
 
+  // Ação 1: Iniciar Pedido / Preencher Plano (Operador Origem / Diretor Origem: Sim | Destino: Não)
   app.post('/api/pnap/transfers/request', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.pnapUser!;
     const {
       inmateId,
-      inmateName,
-      matricula,
-      originProvinceId,
-      originEstablishmentId,
       destinationProvinceId,
       destinationEstablishmentId,
+      transferModality,
+      legalReason,
+      determiningAuthority,
+      dispatchReferenceNumber,
+      dispatchDocumentName,
+      dispatchDocumentUrl,
       justification,
+      bulletinAttached,
+      bulletinSummary,
+      escortPlan,
       securityEscort
     } = req.body || {};
 
-    if (!isValidProvinceId(originProvinceId) || !isValidProvinceId(destinationProvinceId)) {
-      res.status(400).json({ error: 'INVALID_PROVINCE', message: 'Províncias de origem/destino inválidas.' });
-      return;
-    }
-
-    if (!canAuthorizePhysicalTransfer(user, originProvinceId)) {
-      await logBlockedAttempt(
-        req,
-        user,
-        'BLOCKED_PHYSICAL_TRANSFER_ATTEMPT',
-        `pnap/transfers/${inmateId || 'unknown'}`,
-        `Tentativa bloqueada de emissão de guia de transferência a partir de ${originProvinceId.toUpperCase()}.`
-      );
-      res.status(403).json({
-        error: 'FORBIDDEN',
-        message: 'Acesso Negado: Apenas a província de origem ou CENTRAL_ADMIN podem emitir Guias de Transferência.'
+    if (!inmateId || !isValidProvinceId(destinationProvinceId) || !destinationEstablishmentId) {
+      res.status(400).json({
+        error: 'INVALID_TRANSFER_REQUEST',
+        message: 'Recluso, província e estabelecimento de destino são obrigatórios.'
       });
       return;
     }
 
     try {
       const db = deps.getDb();
-      const isCentral = user.assignments.role === 'CENTRAL_ADMIN';
-      const transfer: TransferRecord = {
-        transferId: `trf-${Date.now()}`,
-        inmateId: String(inmateId || '').trim(),
-        inmateName: String(inmateName || '').trim(),
-        matricula: String(matricula || '').trim(),
-        originProvinceId,
-        originEstablishmentId: String(originEstablishmentId || '').trim(),
-        destinationProvinceId,
-        destinationEstablishmentId: String(destinationEstablishmentId || '').trim(),
-        requestDate: new Date().toISOString().split('T')[0],
-        status: isCentral ? 'AUTORIZADO_CENTRAL' : 'PENDENTE',
-        justification: String(justification || '').trim(),
-        securityEscort: String(securityEscort || '').trim(),
-        authorizedBy: user.profile.fullName
-      };
+      const inmateSnap = await db.collection('pnap_inmates').doc(String(inmateId).trim()).get();
+      if (!inmateSnap.exists) {
+        res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+        return;
+      }
+      const inmate = inmateSnap.data() as Inmate;
+      const perm = canInitiateTransferRequest(user, inmate.provinceId, inmate.establishmentId);
+      if (!perm.allowed) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_PHYSICAL_TRANSFER_ATTEMPT',
+          `pnap/transfers/${inmateId}`,
+          perm.reason
+        );
+        res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+        return;
+      }
 
-      await db.collection('pnap_transfers').doc(transfer.transferId).set(transfer);
+      const result = await createTransferRequestTransactional(
+        db,
+        { user, ipAddress: extractClientIp(req) },
+        {
+          inmateId: String(inmateId).trim(),
+          destinationProvinceId,
+          destinationEstablishmentId: String(destinationEstablishmentId).trim(),
+          transferModality,
+          legalReason,
+          determiningAuthority,
+          dispatchReferenceNumber,
+          dispatchDocumentName,
+          dispatchDocumentUrl,
+          justification: String(justification || '').trim(),
+          bulletinAttached,
+          bulletinSummary,
+          escortPlan,
+          securityEscort
+        }
+      );
 
-      await deps.writeAuditLog({
-        userId: user.uid,
-        userName: user.profile.fullName,
-        userRole: user.assignments.role,
-        userScopeProvince: isCentral ? 'CENTRAL_GLOBAL' : user.assignments.assignedProvinceId,
-        action: 'INMATE_PHYSICAL_TRANSFER_REQUEST',
-        targetResource: `pnap/transfers/${transfer.transferId}`,
-        details: `Guia de Transferência Física: ${transfer.inmateName} (${originProvinceId.toUpperCase()} ➔ ${destinationProvinceId.toUpperCase()}).`,
-        ipAddress: extractClientIp(req),
-        jurisdictionStatus: 'AUTHORIZED'
-      });
-
-      res.status(201).json({ success: true, record: transfer });
+      res.status(201).json({ success: true, record: result.transfer, ...result });
     } catch (err) {
-      handleServerError(err, res, 'Erro ao registar solicitação de transferência.');
+      handleServerError(err, res, 'Erro ao registar pedido de transferência.');
     }
   });
+
+  // Ação 2: Aprovar / Homologar Transferência (Operador: Não | Diretor: Sim | Destino: Não)
+  app.post(
+    '/api/pnap/transfers/:transferId/approve',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const transferId = String(req.params.transferId || '').trim();
+      try {
+        const db = deps.getDb();
+        const trfSnap = await db.collection('pnap_transfers').doc(transferId).get();
+        if (!trfSnap.exists) {
+          res.status(404).json({ error: 'TRANSFER_NOT_FOUND', message: 'Transferência não encontrada.' });
+          return;
+        }
+        const transfer = trfSnap.data() as TransferRecord;
+        const perm = canApproveTransfer(user, transfer);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_TRANSFER_APPROVAL',
+            `pnap/transfers/${transferId}/approve`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const decision = req.body?.decision === 'REJECT' ? 'REJECT' : 'APPROVE';
+        const result = await approveTransferTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          transferId,
+          {
+            decision,
+            dispatchOrderNumber: req.body?.dispatchOrderNumber,
+            rejectedReason: req.body?.rejectedReason
+          }
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao homologar transferência.');
+      }
+    }
+  );
+
+  // Ação 3: Emitir Guia de Marcha após estado = Autorizada (Operador: Sim | Diretor: Sim | Destino: Não)
+  app.post(
+    '/api/pnap/transfers/:transferId/marching-order',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const transferId = String(req.params.transferId || '').trim();
+      try {
+        const db = deps.getDb();
+        const trfSnap = await db.collection('pnap_transfers').doc(transferId).get();
+        if (!trfSnap.exists) {
+          res.status(404).json({ error: 'TRANSFER_NOT_FOUND', message: 'Transferência não encontrada.' });
+          return;
+        }
+        const transfer = trfSnap.data() as TransferRecord;
+        const perm = canIssueMarchingOrder(user, transfer);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_GUIA_MARCHA_EMISSION',
+            `pnap/transfers/${transferId}/marching-order`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await issueMarchingOrderTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          transferId,
+          {
+            guiaMarchaNumber: req.body?.guiaMarchaNumber,
+            routeNotes: req.body?.routeNotes,
+            originCheckout: req.body?.originCheckout
+          }
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao emitir Guia de Marcha.');
+      }
+    }
+  );
+
+  // Ação 4: Registar Saída Física Portaria -> Em Trânsito sem baixar efetivo (Portaria/Operador: Sim | Diretor/Destino: Visualiza)
+  app.post(
+    '/api/pnap/transfers/:transferId/physical-exit',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const transferId = String(req.params.transferId || '').trim();
+      try {
+        const db = deps.getDb();
+        const trfSnap = await db.collection('pnap_transfers').doc(transferId).get();
+        if (!trfSnap.exists) {
+          res.status(404).json({ error: 'TRANSFER_NOT_FOUND', message: 'Transferência não encontrada.' });
+          return;
+        }
+        const transfer = trfSnap.data() as TransferRecord;
+        const perm = canRegisterPhysicalTransferExit(user, transfer);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_TRANSFER_PHYSICAL_EXIT',
+            `pnap/transfers/${transferId}/physical-exit`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await physicalExitTransferTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          transferId,
+          {
+            exitDate: req.body?.exitDate,
+            gateNotes: req.body?.gateNotes,
+            escortLeaderName: req.body?.escortLeaderName,
+            expectedVersion
+          }
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar saída física na Portaria.');
+      }
+    }
+  );
+
+  // Ação 6: Registar Ocorrência / Auto de Notícia de Percurso (Operador/Chefe Missão: Sim | Diretor: Sim | Destino: Sim)
+  app.post(
+    '/api/pnap/transfers/:transferId/incident',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const transferId = String(req.params.transferId || '').trim();
+      try {
+        const db = deps.getDb();
+        const trfSnap = await db.collection('pnap_transfers').doc(transferId).get();
+        if (!trfSnap.exists) {
+          res.status(404).json({ error: 'TRANSFER_NOT_FOUND', message: 'Transferência não encontrada.' });
+          return;
+        }
+        const transfer = trfSnap.data() as TransferRecord;
+        const perm = canRegisterTransferIncident(user, transfer);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_TRANSFER_ROUTE_INCIDENT',
+            `pnap/transfers/${transferId}/incident`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const result = await registerTransferIncidentTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          transferId,
+          {
+            type: req.body?.type,
+            severity: req.body?.severity,
+            location: req.body?.location,
+            description: String(req.body?.description || ''),
+            actionsTaken: String(req.body?.actionsTaken || '')
+          }
+        );
+        res.status(201).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar Auto de Notícia de percurso.');
+      }
+    }
+  );
 
   app.post(
     '/api/pnap/inmates/:inmateId/transfer/dispatch',
@@ -1859,6 +3077,11 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
 
         const expectedVersion =
           req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const rawModality = req.body?.transferModality;
+        const validTransferModality: TransferModality | undefined =
+          rawModality === 'TEMPORARIA' || rawModality === 'PRECARIA' || rawModality === 'DEFINITIVA'
+            ? rawModality
+            : undefined;
         const result = await dispatchTransferTransactional(
           db,
           { user, ipAddress: extractClientIp(req) },
@@ -1866,6 +3089,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           {
             destinationProvinceId: req.body?.destinationProvinceId,
             destinationEstablishmentId: String(req.body?.destinationEstablishmentId || ''),
+            transferModality: validTransferModality,
             documentNumber: String(req.body?.documentNumber || ''),
             securityEscort: String(req.body?.securityEscort || 'Escolta PNAP'),
             justification: String(req.body?.justification || ''),
@@ -1881,6 +3105,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     }
   );
 
+  // Ação 5: Confirmar Receção Check-in (Operador Origem: Não | Diretor Origem: Visualiza | Destino: Sim)
   app.post(
     '/api/pnap/transfers/:transferId/receive',
     requirePnapAuth,
@@ -1896,23 +3121,18 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
         const transfer = trfSnap.data() as TransferRecord;
 
-        if (
-          !canManagePenalControl(
-            user,
-            transfer.destinationProvinceId,
-            transfer.destinationEstablishmentId
-          )
-        ) {
+        const perm = canConfirmTransferReception(user, transfer);
+        if (!perm.allowed) {
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_TRANSFER_RECEIVE',
             `pnap/transfers/${transferId}/receive`,
-            `Tentativa bloqueada de recepção de transferência fora da unidade de destino (${transfer.destinationProvinceId.toUpperCase()} / ${transfer.destinationEstablishmentId}).`
+            perm.reason
           );
           res.status(403).json({
             error: 'FORBIDDEN',
-            message: `Acesso Negado: Apenas o destino (${transfer.destinationProvinceId.toUpperCase()}) ou CENTRAL_ADMIN podem concluir a recepção.`
+            message: `Acesso Negado: ${perm.reason}`
           });
           return;
         }
@@ -1927,6 +3147,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             targetPavilionId: req.body?.targetPavilionId,
             targetBlockId: req.body?.targetBlockId,
             targetCellId: req.body?.targetCellId,
+            checkInVerification: req.body?.checkInVerification,
             notes: req.body?.notes,
             expectedVersion
           }
@@ -1939,7 +3160,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     }
   );
 
-  // --- RECAPTURA DE EVADIDO (REATIVAÇÃO DA MESMA FUR E MATRÍCULA) ---
+  // --- RECAPTURA DE EVADIDO EM QUALQUER DAS 21 PROVÍNCIAS ---
   app.post(
     '/api/pnap/inmates/:inmateId/recapture',
     requirePnapAuth,
@@ -1987,13 +3208,356 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             cellId: req.body?.cellId,
             documentNumber: String(req.body?.documentNumber || ''),
             authorityOrEscort: String(req.body?.authorityOrEscort || 'Escolta PNAP'),
+            identityValidated: req.body?.identityValidated !== false,
             notes: req.body?.notes,
+            recaptureData: req.body?.recaptureData,
+            newProcess: req.body?.newProcess,
             expectedVersion
           }
         );
         res.status(200).json({ success: true, ...result });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar recaptura.');
+      }
+    }
+  );
+
+  // --- PASSE EXTRAPENAL: MARCAR NÃO REGRESSO (DIFERENCIADO DE EVASÃO) ---
+  app.post(
+    '/api/pnap/inmates/:inmateId/extrapenal-pass/overdue',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      try {
+        const db = deps.getDb();
+        const inmateSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmateSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inmate = inmateSnap.data() as Inmate;
+        const perm = canManageLicenseOverdueOrRevoke(
+          user,
+          inmate.provinceId,
+          inmate.establishmentId
+        );
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_PASS_OVERDUE_FLAG',
+            `pnap/inmates/${inmateId}/extrapenal-pass/overdue`,
+            `Tentativa bloqueada de marcar não regresso de passe extrapenal: ${perm.reason}`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: perm.reason
+          });
+          return;
+        }
+
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await flagExtrapenalPassOverdueTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          {
+            notes: req.body?.notes,
+            expectedVersion
+          }
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar não regresso de passe extrapenal.');
+      }
+    }
+  );
+
+  // --- LICENÇA DE SAÍDA: DESPACHO DO DIRETOR DO EP EM PEDIDO PENDENTE ---
+  app.post(
+    '/api/pnap/inmates/:inmateId/extrapenal-pass/approve-pending',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      const decision = req.body?.decision;
+      if (decision !== 'APPROVE' && decision !== 'REJECT') {
+        res.status(400).json({
+          error: 'INVALID_DECISION',
+          message: 'Informe uma decisão válida: APPROVE ou REJECT.'
+        });
+        return;
+      }
+
+      try {
+        const db = deps.getDb();
+        const inmateSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmateSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inmate = inmateSnap.data() as Inmate;
+        const perm = canApproveExitLicenseAsDirector(
+          user,
+          inmate.provinceId,
+          inmate.establishmentId
+        );
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_EXIT_LICENSE_DIRECTOR_DECISION',
+            `pnap/inmates/${inmateId}/extrapenal-pass/approve-pending`,
+            `Tentativa bloqueada de despacho de licença de saída: ${perm.reason}`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: perm.reason
+          });
+          return;
+        }
+
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await approvePendingExitLicenseTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          {
+            decision,
+            rejectionReason: req.body?.rejectionReason,
+            expectedVersion
+          }
+        );
+        res.status(200).json({
+          success: true,
+          message:
+            decision === 'APPROVE'
+              ? `Licença de saída despachada pelo Diretor para ${result.inmate.profile.fullName}.`
+              : `Pedido de licença rejeitado para ${result.inmate.profile.fullName}.`,
+          ...result
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao despachar pedido de licença de saída.');
+      }
+    }
+  );
+
+  // --- LICENÇA DE SAÍDA (ART. 76.º): REVOGAÇÃO E CONVERSÃO EM EVASÃO ---
+  app.post(
+    '/api/pnap/inmates/:inmateId/extrapenal-pass/revoke-to-escape',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      const reason = String(req.body?.reason || '').trim();
+      if (!reason) {
+        res.status(400).json({
+          error: 'MISSING_REVOCATION_REASON',
+          message: 'Indique o motivo/fundamentação para revogação e conversão em Evasão (Art. 76.º).'
+        });
+        return;
+      }
+
+      try {
+        const db = deps.getDb();
+        const inmateSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmateSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inmate = inmateSnap.data() as Inmate;
+        const perm = canManageLicenseOverdueOrRevoke(
+          user,
+          inmate.provinceId,
+          inmate.establishmentId
+        );
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_EXIT_LICENSE_REVOCATION',
+            `pnap/inmates/${inmateId}/extrapenal-pass/revoke-to-escape`,
+            `Tentativa bloqueada de revogar licença para evasão: ${perm.reason}`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: perm.reason
+          });
+          return;
+        }
+
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const revocationBanDays =
+          req.body?.revocationBanDays !== undefined ? Number(req.body.revocationBanDays) : undefined;
+        const result = await revokeExitLicenseToEscapeTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          {
+            reason,
+            revocationBanDays,
+            expectedVersion
+          }
+        );
+        res.status(200).json({
+          success: true,
+          message: `Licença revogada e convertida em EVASÃO (Art. 76.º) · Mandado ${result.record.escapeData?.captureWarrantBulletinNumber || result.record.alvaraNumber}.`,
+          ...result
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao converter licença em evasão.');
+      }
+    }
+  );
+
+  // --- CRON / VARREDURA AUTOMÁTICA: EXPIRAR LICENÇAS DE SAÍDA EM ATRASO (EM_LICENCA_SAIDA -> ATRASO_LICENCA) ---
+  app.post(
+    '/api/pnap/cron/expire-exit-licenses',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const rawProvinceId = req.body?.provinceId;
+      const rawEstablishmentId = String(req.body?.establishmentId || '').trim() || undefined;
+
+      if (rawProvinceId !== undefined && rawProvinceId !== '' && !isValidProvinceId(rawProvinceId)) {
+        res.status(400).json({
+          error: 'INVALID_SWEEP_SCOPE',
+          message: 'Província inválida para varredura de licenças em atraso.'
+        });
+        return;
+      }
+
+      const isCentral = user.assignments.role === 'CENTRAL_ADMIN';
+      const scopedProvinceId: ProvinceId | undefined = isCentral
+        ? isValidProvinceId(rawProvinceId)
+          ? rawProvinceId
+          : undefined
+        : isValidProvinceId(rawProvinceId)
+        ? rawProvinceId
+        : user.assignments.assignedProvinceId;
+      const scopedEstablishmentId: string | undefined = isCentral
+        ? rawEstablishmentId
+        : rawEstablishmentId || user.assignments.assignedEstablishmentId;
+
+      if (!isCentral) {
+        const perm = canManageLicenseOverdueOrRevoke(
+          user,
+          scopedProvinceId,
+          scopedEstablishmentId
+        );
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_EXPIRE_EXIT_LICENSES_SWEEP',
+            'pnap/cron/expire-exit-licenses',
+            `Tentativa bloqueada de varredura de licenças em atraso: ${perm.reason}`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: `Acesso Negado: ${perm.reason}`
+          });
+          return;
+        }
+      }
+
+      try {
+        const db = deps.getDb();
+        const result = await sweepExpiredExitLicensesTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          {
+            ...(scopedProvinceId ? { provinceId: scopedProvinceId } : {}),
+            ...(scopedEstablishmentId ? { establishmentId: scopedEstablishmentId } : {})
+          }
+        );
+        res.status(200).json({
+          success: true,
+          message:
+            result.transitionedCount > 0
+              ? `Varredura concluída: ${result.transitionedCount} licença(s) vencida(s) transicionada(s) para ATRASO_LICENCA (vaga e efetivo preservados).`
+              : `Varredura concluída (${result.checkedCount} licença(s) verificada(s)): nenhum novo atraso detetado.`,
+          ...result
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao executar varredura automática de licenças em atraso.');
+      }
+    }
+  );
+
+  // --- PASSE EXTRAPENAL: REGRESSO NO PRAZO / APRESENTAÇÃO VOLUNTÁRIA / CAPTURA (21 PROVÍNCIAS) ---
+  app.post(
+    '/api/pnap/inmates/:inmateId/extrapenal-pass/return',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      const targetProvinceId = req.body?.provinceId;
+      const targetEstablishmentId = String(req.body?.establishmentId || '').trim();
+      const outcome = req.body?.outcome;
+
+      if (
+        !['NO_PRAZO', 'ATRASO_JUSTIFICADO', 'APRESENTACAO_VOLUNTARIA', 'CAPTURA'].includes(
+          outcome
+        ) ||
+        !isValidProvinceId(targetProvinceId) ||
+        !targetEstablishmentId
+      ) {
+        res.status(400).json({
+          error: 'INVALID_PASS_RETURN_DATA',
+          message:
+            'Modalidade de retorno (NO_PRAZO / ATRASO_JUSTIFICADO / APRESENTACAO_VOLUNTARIA / CAPTURA), província e estabelecimento são obrigatórios.'
+        });
+        return;
+      }
+
+      if (!canManagePenalControl(user, targetProvinceId, targetEstablishmentId)) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_PASS_RETURN',
+          `pnap/inmates/${inmateId}/extrapenal-pass/return`,
+          `Tentativa bloqueada de registo de regresso/captura de passe em ${targetEstablishmentId} fora da jurisdição.`
+        );
+        res.status(403).json({
+          error: 'FORBIDDEN',
+          message: `Acesso Negado: Sem competência de Controlo Penal em ${targetProvinceId.toUpperCase()}.`
+        });
+        return;
+      }
+
+      try {
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await returnFromExtrapenalPassTransactional(
+          deps.getDb(),
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          {
+            outcome,
+            provinceId: targetProvinceId,
+            establishmentId: targetEstablishmentId,
+            pavilionId: req.body?.pavilionId,
+            blockId: req.body?.blockId,
+            cellId: req.body?.cellId,
+            documentNumber: String(req.body?.documentNumber || ''),
+            authorityOrEscort: String(req.body?.authorityOrEscort || user.profile.fullName),
+            identityValidated: req.body?.identityValidated !== false,
+            justificationReason: req.body?.justificationReason,
+            justificationProofRef: req.body?.justificationProofRef,
+            directorApproved: Boolean(req.body?.directorApproved),
+            notes: req.body?.notes,
+            newProcess: req.body?.newProcess,
+            expectedVersion
+          }
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar regresso/captura de passe extrapenal.');
       }
     }
   );
@@ -2085,6 +3649,657 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         res.status(200).json({ success: true, ...result });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar movimentação temporária.');
+      }
+    }
+  );
+
+  // --- BASE ÚNICA DE MOVIMENTAÇÕES (CONSULTA CONSOLIDADA & MOVIMENTAÇÃO INTERNA DE CELA) ---
+  app.get('/api/pnap/movements', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    try {
+      const db = deps.getDb();
+      const filterInmateId = typeof req.query.inmateId === 'string' ? req.query.inmateId.trim() : '';
+      const filterProvinceId =
+        typeof req.query.provinceId === 'string' && isValidProvinceId(req.query.provinceId)
+          ? (req.query.provinceId as ProvinceId)
+          : undefined;
+      const filterCategory =
+        typeof req.query.category === 'string' ? req.query.category.trim() : '';
+      const limit = Math.min(250, Math.max(10, Number(req.query.limit) || 100));
+
+      const isGlobalScope =
+        user.assignments.role === 'CENTRAL_ADMIN' ||
+        (user.assignments.role === 'AUDITOR_INSPECTOR' && user.assignments.assignedProvinceId === 'all');
+
+      let snap;
+      if (filterInmateId) {
+        snap = await db.collection('pnap_movements').where('inmateId', '==', filterInmateId).get();
+      } else if (isGlobalScope && !filterProvinceId) {
+        snap = await db.collection('pnap_movements').get();
+      } else {
+        const targetProv = isGlobalScope ? filterProvinceId! : user.assignments.assignedProvinceId;
+        snap = await db.collection('pnap_movements').where('provinceId', '==', targetProv).get();
+      }
+
+      const assignedEst = user.assignments.assignedEstablishmentId;
+      const isUnitScoped =
+        !isGlobalScope &&
+        user.assignments.role !== 'PROVINCIAL_COMMAND' &&
+        user.assignments.role !== 'AUDITOR_INSPECTOR' &&
+        Boolean(assignedEst);
+
+      const movements = snap.docs
+        .map((d) => d.data() as MovementRecord)
+        .filter((m) => {
+          if (
+            isUnitScoped &&
+            m.establishmentId !== assignedEst &&
+            m.targetEstablishmentId !== assignedEst &&
+            m.originEstablishmentId !== assignedEst
+          ) {
+            return false;
+          }
+          if (filterCategory && m.operationCategory !== filterCategory) return false;
+          return true;
+        })
+        .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+        .slice(0, limit);
+
+      res.status(200).json({ movements });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao consultar base única de movimentações.');
+    }
+  });
+
+  app.post(
+    '/api/pnap/inmates/:inmateId/relocate-cell',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      try {
+        const db = deps.getDb();
+        const inmateSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmateSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inmate = inmateSnap.data() as Inmate;
+        if (
+          !canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId) &&
+          !canManageRehabilitation(user, inmate.provinceId, inmate.establishmentId)
+        ) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_INTERNAL_CELL_MOVE',
+            `pnap/inmates/${inmateId}/relocate-cell`,
+            'Tentativa não autorizada de movimentação interna de cela.'
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Acesso Negado: Sem competência para movimentação interna nesta unidade.'
+          });
+          return;
+        }
+
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await relocateInmateCellTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          {
+            targetPavilionId: req.body?.targetPavilionId,
+            targetBlockId: req.body?.targetBlockId,
+            targetCellId: req.body?.targetCellId,
+            allocationType: req.body?.allocationType,
+            provisionalLocationLabel: req.body?.provisionalLocationLabel,
+            provisionalReason: req.body?.provisionalReason,
+            documentNumber: String(req.body?.documentNumber || ''),
+            authorityOrEscort: String(req.body?.authorityOrEscort || user.profile.fullName),
+            reason: req.body?.reason,
+            notes: req.body?.notes,
+            expectedVersion
+          }
+        );
+
+        res.status(200).json({
+          success: true,
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
+          movement: result.movement,
+          ...(result.capacityWarning ? { capacityWarning: result.capacityWarning } : {})
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar movimentação interna de cela.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/inmates/:inmateId/internal-movement',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      try {
+        const db = deps.getDb();
+        const inmateSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmateSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inmate = inmateSnap.data() as Inmate;
+        const authorizedBase =
+          canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId) ||
+          canManageRehabilitation(user, inmate.provinceId, inmate.establishmentId) ||
+          canManagePenalControl(user, inmate.provinceId, inmate.establishmentId);
+
+        if (!authorizedBase) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_INTERNAL_MOVEMENT',
+            `pnap/inmates/${inmateId}/internal-movement`,
+            'Tentativa não autorizada de movimentação interna / alteração de regime.'
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Acesso Negado: Sem competência operacional nesta unidade.'
+          });
+          return;
+        }
+
+        const isDirectorOrCommand =
+          user.assignments.role === 'ESTABLISHMENT_DIRECTOR' ||
+          user.assignments.role === 'PROVINCIAL_COMMAND' ||
+          user.assignments.role === 'CENTRAL_ADMIN';
+
+        if (req.body?.directorYoungAdultOverride && !isDirectorOrCommand) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_DIRECTOR_AGE_OVERRIDE',
+            `pnap/inmates/${inmateId}/internal-movement`,
+            `Perfil ${user.assignments.role} tentou aplicar exceção etária reservada ao Diretor.`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Apenas o Diretor do Estabelecimento ou Comando pode autorizar exceção etária (16–21 anos).'
+          });
+          return;
+        }
+
+        const validTypes = [
+          'ALOCACAO_INICIAL_TRIAGEM',
+          'AFETACAO_DEFINITIVA',
+          'MUDANCA_CELA_PAVILHAO',
+          'ALTERACAO_REGIME',
+          'ISOLAMENTO_CAUTELAR_DISCIPLINAR'
+        ];
+        const movInternaTipo = String(req.body?.movInternaTipo || 'MUDANCA_CELA_PAVILHAO').trim();
+        if (!validTypes.includes(movInternaTipo)) {
+          res.status(400).json({
+            error: 'INVALID_INTERNAL_MOVEMENT_TYPE',
+            message: 'Tipo de movimentação interna inválido.'
+          });
+          return;
+        }
+
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+
+        const result = await executeInternalMovementTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          {
+            movInternaTipo: movInternaTipo as
+              | 'ALOCACAO_INICIAL_TRIAGEM'
+              | 'AFETACAO_DEFINITIVA'
+              | 'MUDANCA_CELA_PAVILHAO'
+              | 'ALTERACAO_REGIME'
+              | 'ISOLAMENTO_CAUTELAR_DISCIPLINAR',
+            targetPavilionId: req.body?.targetPavilionId,
+            targetBlockId: req.body?.targetBlockId,
+            targetCellId: req.body?.targetCellId,
+            targetRegime: req.body?.targetRegime,
+            rehabOpinion: req.body?.rehabOpinion,
+            dispatchRef: req.body?.dispatchRef,
+            directorYoungAdultOverride: Boolean(req.body?.directorYoungAdultOverride),
+            directorOverrideReason: req.body?.directorOverrideReason,
+            isolationAction: req.body?.isolationAction,
+            isolationCaseRef: req.body?.isolationCaseRef,
+            isolationMaxDays:
+              req.body?.isolationMaxDays !== undefined
+                ? Number(req.body.isolationMaxDays)
+                : undefined,
+            isolationEndReason: req.body?.isolationEndReason,
+            allocationType: req.body?.allocationType,
+            provisionalLocationLabel: req.body?.provisionalLocationLabel,
+            provisionalReason: req.body?.provisionalReason,
+            documentNumber: String(req.body?.documentNumber || req.body?.dispatchRef || ''),
+            authorityOrEscort: String(req.body?.authorityOrEscort || user.profile.fullName),
+            reason: req.body?.reason,
+            notes: req.body?.notes,
+            expectedVersion
+          }
+        );
+
+        res.status(200).json({
+          success: true,
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
+          movement: result.movement,
+          ...(result.capacityWarning ? { capacityWarning: result.capacityWarning } : {})
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao executar movimentação interna / alteração de regime.');
+      }
+    }
+  );
+
+  // --- MÓDULO CONDUÇÕES EXTERNAS & ESCOLTAS (LEI N.º 8/08 & DEC. EXEC. 272/16) ---
+  app.get('/api/pnap/conducoes-externas', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    try {
+      const db = deps.getDb();
+      const filterProvinceId =
+        typeof req.query.provinceId === 'string' && isValidProvinceId(req.query.provinceId)
+          ? (req.query.provinceId as ProvinceId)
+          : undefined;
+      const filterEstablishmentId =
+        typeof req.query.establishmentId === 'string' ? req.query.establishmentId.trim() : '';
+      const filterDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const filterStatus = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+
+      const isGlobalScope =
+        user.assignments.role === 'CENTRAL_ADMIN' ||
+        (user.assignments.role === 'AUDITOR_INSPECTOR' &&
+          user.assignments.assignedProvinceId === 'all');
+
+      let snap;
+      if (isGlobalScope && !filterProvinceId) {
+        snap = await db.collection('pnap_conducoes_externas').get();
+      } else {
+        const targetProv = isGlobalScope ? filterProvinceId! : user.assignments.assignedProvinceId;
+        snap = await db
+          .collection('pnap_conducoes_externas')
+          .where('provinceId', '==', targetProv)
+          .get();
+      }
+
+      const assignedEst = user.assignments.assignedEstablishmentId;
+      const isUnitScoped =
+        !isGlobalScope &&
+        user.assignments.role !== 'PROVINCIAL_COMMAND' &&
+        user.assignments.role !== 'AUDITOR_INSPECTOR' &&
+        Boolean(assignedEst);
+
+      const conductions = snap.docs
+        .map((d) => d.data() as ExternalConductionRecord)
+        .filter((c) => {
+          if (isUnitScoped && c.establishmentId !== assignedEst) return false;
+          if (filterEstablishmentId && c.establishmentId !== filterEstablishmentId) return false;
+          if (filterStatus && c.status !== filterStatus) return false;
+          if (filterDate) {
+            const matchesDay =
+              c.dataHoraSaidaPrevista.startsWith(filterDate) ||
+              c.status === 'EM_CONDUCAO' ||
+              c.status === 'INTERNADO_HOSPITAL';
+            if (!matchesDay) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => a.dataHoraSaidaPrevista.localeCompare(b.dataHoraSaidaPrevista));
+
+      res.status(200).json({ conductions });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao consultar conduções externas.');
+    }
+  });
+
+  app.post('/api/pnap/conducoes-externas', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    try {
+      const db = deps.getDb();
+      const result = await createExternalConductionTransactional(
+        db,
+        { user, ipAddress: extractClientIp(req) },
+        {
+          furIds: Array.isArray(req.body?.furIds)
+            ? req.body.furIds
+            : req.body?.furId
+            ? [String(req.body.furId)]
+            : [],
+          tipo: req.body?.tipo as ExternalConductionType,
+          urgencia: Boolean(req.body?.urgencia),
+          medicalPostAttestedBy: req.body?.medicalPostAttestedBy,
+          destinoEntidade: String(req.body?.destinoEntidade || ''),
+          documentoRequisitorioRef: req.body?.documentoRequisitorioRef,
+          documentoRequisitorioFileUrl: req.body?.documentoRequisitorioFileUrl,
+          dataHoraSaidaPrevista: String(req.body?.dataHoraSaidaPrevista || ''),
+          dataHoraRetornoPrevista: String(req.body?.dataHoraRetornoPrevista || ''),
+          nivelRiscoEscolta: (req.body?.nivelRiscoEscolta || 'BAIXO') as EscortRiskLevel,
+          despAcionada: Boolean(req.body?.despAcionada),
+          chefeEscoltaId: String(req.body?.chefeEscoltaId || ''),
+          chefeEscoltaName: req.body?.chefeEscoltaName,
+          agentesEscoltaIds: Array.isArray(req.body?.agentesEscoltaIds)
+            ? req.body.agentesEscoltaIds
+            : [],
+          agentesEscoltaNames: Array.isArray(req.body?.agentesEscoltaNames)
+            ? req.body.agentesEscoltaNames
+            : undefined,
+          viaturas: Array.isArray(req.body?.viaturas)
+            ? (req.body.viaturas as ExternalConductionVehicle[])
+            : [],
+          armamentoEquipamento: req.body?.armamentoEquipamento as
+            | Partial<ExternalConductionEquipment>
+            | undefined,
+          separacaoViaturaConfirmada: req.body?.separacaoViaturaConfirmada
+        }
+      );
+      res.status(201).json({ success: true, ...result });
+    } catch (err) {
+      if (err instanceof StateMachineError && err.statusCode === 403) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_CONDUCTION_CREATE',
+          'pnap/conducoes_externas',
+          err.message
+        );
+      }
+      handleServerError(err, res, 'Erro ao criar ordem de condução externa.');
+    }
+  });
+
+  app.post(
+    '/api/pnap/conducoes-externas/:conducaoId/authorize',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const conducaoId = String(req.params.conducaoId || '').trim();
+      try {
+        const result = await authorizeExternalConductionTransactional(
+          deps.getDb(),
+          { user, ipAddress: extractClientIp(req) },
+          conducaoId,
+          req.body?.notes
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        if (err instanceof StateMachineError && err.statusCode === 403) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_CONDUCTION_AUTHORIZE',
+            `pnap/conducoes_externas/${conducaoId}/authorize`,
+            err.message
+          );
+        }
+        handleServerError(err, res, 'Erro ao autorizar escolta.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/conducoes-externas/:conducaoId/depart',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const conducaoId = String(req.params.conducaoId || '').trim();
+      try {
+        const db = deps.getDb();
+        const condSnap = await db.collection('pnap_conducoes_externas').doc(conducaoId).get();
+        if (!condSnap.exists) {
+          res.status(404).json({ error: 'CONDUCTION_NOT_FOUND', message: 'Condução externa não encontrada.' });
+          return;
+        }
+        const cond = condSnap.data() as ExternalConductionRecord;
+        if (!canRegisterPhysicalMovement(user, cond.provinceId, cond.establishmentId)) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_CONDUCTION_DEPART',
+            `pnap/conducoes_externas/${conducaoId}/depart`,
+            'Tentativa não autorizada de registar saída na Portaria.'
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Acesso Negado: Sem competência de Portaria/Ordem Interna.'
+          });
+          return;
+        }
+
+        const result = await departExternalConductionTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          conducaoId
+        );
+        res.status(200).json({
+          success: true,
+          conduction: result.conduction,
+          inmates: result.inmates.map((i) => redactInmateClinicalData(i, user.assignments.role)),
+          movements: result.movements
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar saída na Portaria.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/conducoes-externas/:conducaoId/hospitalize',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const conducaoId = String(req.params.conducaoId || '').trim();
+      try {
+        const db = deps.getDb();
+        const condSnap = await db.collection('pnap_conducoes_externas').doc(conducaoId).get();
+        if (!condSnap.exists) {
+          res.status(404).json({ error: 'CONDUCTION_NOT_FOUND', message: 'Condução externa não encontrada.' });
+          return;
+        }
+        const cond = condSnap.data() as ExternalConductionRecord;
+        if (!canRegisterPhysicalMovement(user, cond.provinceId, cond.establishmentId)) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_CONDUCTION_HOSPITALIZE',
+            `pnap/conducoes_externas/${conducaoId}/hospitalize`,
+            'Tentativa não autorizada de converter condução em internamento hospitalar.'
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência operacional nesta unidade.' });
+          return;
+        }
+
+        const result = await hospitalizeExternalConductionTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          conducaoId,
+          {
+            hospitalUnitName: req.body?.hospitalUnitName,
+            hospitalAdmissionRef: req.body?.hospitalAdmissionRef,
+            agentesGuardaHospitalIds: Array.isArray(req.body?.agentesGuardaHospitalIds)
+              ? req.body.agentesGuardaHospitalIds
+              : [],
+            agentesGuardaHospitalNames: Array.isArray(req.body?.agentesGuardaHospitalNames)
+              ? req.body.agentesGuardaHospitalNames
+              : undefined,
+            turnoLabel: req.body?.turnoLabel,
+            notes: req.body?.notes
+          }
+        );
+        res.status(200).json({
+          success: true,
+          conduction: result.conduction,
+          inmates: result.inmates.map((i) => redactInmateClinicalData(i, user.assignments.role)),
+          movements: result.movements
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar internamento hospitalar.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/conducoes-externas/:conducaoId/hospital-shift',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const conducaoId = String(req.params.conducaoId || '').trim();
+      try {
+        const db = deps.getDb();
+        const condSnap = await db.collection('pnap_conducoes_externas').doc(conducaoId).get();
+        if (!condSnap.exists) {
+          res.status(404).json({ error: 'CONDUCTION_NOT_FOUND', message: 'Condução externa não encontrada.' });
+          return;
+        }
+        const cond = condSnap.data() as ExternalConductionRecord;
+        if (!canRegisterPhysicalMovement(user, cond.provinceId, cond.establishmentId)) {
+          res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência operacional nesta unidade.' });
+          return;
+        }
+
+        const result = await registerHospitalGuardShiftTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          conducaoId,
+          {
+            turnoLabel: String(req.body?.turnoLabel || ''),
+            agentesGuardaHospitalIds: Array.isArray(req.body?.agentesGuardaHospitalIds)
+              ? req.body.agentesGuardaHospitalIds
+              : [],
+            agentesGuardaHospitalNames: Array.isArray(req.body?.agentesGuardaHospitalNames)
+              ? req.body.agentesGuardaHospitalNames
+              : undefined,
+            notes: req.body?.notes
+          }
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar rendição de guarda hospitalar.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/conducoes-externas/:conducaoId/return',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const conducaoId = String(req.params.conducaoId || '').trim();
+      try {
+        const db = deps.getDb();
+        const condSnap = await db.collection('pnap_conducoes_externas').doc(conducaoId).get();
+        if (!condSnap.exists) {
+          res.status(404).json({ error: 'CONDUCTION_NOT_FOUND', message: 'Condução externa não encontrada.' });
+          return;
+        }
+        const cond = condSnap.data() as ExternalConductionRecord;
+        if (!canRegisterPhysicalMovement(user, cond.provinceId, cond.establishmentId)) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_CONDUCTION_RETURN',
+            `pnap/conducoes_externas/${conducaoId}/return`,
+            'Tentativa não autorizada de registar regresso na Portaria.'
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência de Portaria/Controlo.' });
+          return;
+        }
+
+        const result = await concludeExternalConductionTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          conducaoId,
+          {
+            resultadoDiligencia: String(req.body?.resultadoDiligencia || ''),
+            personalSearchOnReturnConfirmed: Boolean(req.body?.personalSearchOnReturnConfirmed),
+            judicialSituationChanged: Boolean(req.body?.judicialSituationChanged),
+            returnNotes: req.body?.returnNotes
+          }
+        );
+        res.status(200).json({
+          success: true,
+          conduction: result.conduction,
+          inmates: result.inmates.map((i) => redactInmateClinicalData(i, user.assignments.role)),
+          movements: result.movements
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao confirmar regresso na Portaria.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/conducoes-externas/:conducaoId/escape',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const conducaoId = String(req.params.conducaoId || '').trim();
+      try {
+        const result = await registerExternalConductionEscapeTransactional(
+          deps.getDb(),
+          { user, ipAddress: extractClientIp(req) },
+          conducaoId,
+          {
+            escapedFurIds: Array.isArray(req.body?.escapedFurIds)
+              ? req.body.escapedFurIds
+              : undefined,
+            occurredAt: req.body?.occurredAt,
+            exactLocation: String(req.body?.exactLocation || ''),
+            circumstancesAndMeans: String(req.body?.circumstancesAndMeans || '')
+          }
+        );
+        res.status(200).json({
+          success: true,
+          conduction: result.conduction,
+          inmates: result.inmates.map((i) => redactInmateClinicalData(i, user.assignments.role)),
+          releases: result.releases,
+          movements: result.movements
+        });
+      } catch (err) {
+        if (err instanceof StateMachineError && err.statusCode === 403) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_CONDUCTION_ESCAPE',
+            `pnap/conducoes_externas/${conducaoId}/escape`,
+            err.message
+          );
+        }
+        handleServerError(err, res, 'Erro ao registar evasão no percurso.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/conducoes-externas/:conducaoId/cancel',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const conducaoId = String(req.params.conducaoId || '').trim();
+      try {
+        const result = await cancelExternalConductionTransactional(
+          deps.getDb(),
+          { user, ipAddress: extractClientIp(req) },
+          conducaoId,
+          String(req.body?.reason || '')
+        );
+        res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        if (err instanceof StateMachineError && err.statusCode === 403) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_CONDUCTION_CANCEL',
+            `pnap/conducoes_externas/${conducaoId}/cancel`,
+            err.message
+          );
+        }
+        handleServerError(err, res, 'Erro ao cancelar condução externa.');
       }
     }
   );

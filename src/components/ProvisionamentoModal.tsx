@@ -1,13 +1,31 @@
-import React, { useState } from 'react';
-import { ProvinceId, PnapUser, EstablishmentProfile, Pavilion, Block, Cell } from '../types/pnap';
+import React, { useEffect, useState } from 'react';
+import {
+  ProvinceId,
+  PnapUser,
+  EstablishmentProfile,
+  Pavilion,
+  PavilionTipo,
+  Block,
+  BlocoFamiliaDelitiva,
+  Cell,
+  FaixaEtariaScope,
+  EstatutoPermitido
+} from '../types/pnap';
 import { PROVINCES_DATA } from '../data/mockPnapData';
 import { pnapStore } from '../services/pnapStore';
+import {
+  BLOCO_FAMILIA_LABELS,
+  PAVILION_TIPO_LABELS,
+  resolveBlockCrimeFamily,
+  resolvePavilionTipo
+} from '../utils/internalMovementEngine';
 import {
   fetchApiProvinceStats,
   fetchProvinceEstablishmentsViaApi,
   homologateEstablishmentViaApi,
   saveDraftEstablishmentViaApi
 } from '../services/apiClient';
+import { ModalBackButton } from './shared/ModalBackButton';
 import {
   Building2,
   Plus,
@@ -39,6 +57,7 @@ const createEmptyCell = (): Cell => ({
 const createEmptyBlock = (): Block => ({
   blockId: `blk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
   name: '',
+  blocoFamiliaDelitiva: 'MISTO_PROTECAO',
   cells: [createEmptyCell()],
   calculatedCapacity: 0
 });
@@ -46,7 +65,11 @@ const createEmptyBlock = (): Block => ({
 const createEmptyPavilion = (): Pavilion => ({
   pavilionId: `pav-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
   name: '',
-  securityType: 'FECHADO',
+  pavilhaoTipo: 'ORDINARIO',
+  securityType: 'ORDINARIO',
+  genderScope: 'MISTO',
+  allowedLegalStatus: 'MISTO',
+  ageScope: 'MISTO',
   blocks: [createEmptyBlock()],
   calculatedCapacity: 0
 });
@@ -61,6 +84,9 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
   const [activeTab, setActiveTab] = useState<'create' | 'list'>('create');
   const [editingEstId, setEditingEstId] = useState<string | null>(null);
   const [estName, setEstName] = useState('');
+  const [estType, setEstType] = useState<EstablishmentProfile['type']>('PENITENCIARIA');
+  const [estSecurityLevel, setEstSecurityLevel] = useState<EstablishmentProfile['securityLevel']>('MEDIA');
+  const [estGenderPolicy, setEstGenderPolicy] = useState<'MISTO' | 'MASCULINO' | 'FEMININO'>('MISTO');
   const [pavilions, setPavilions] = useState<Pavilion[]>(() => [createEmptyPavilion()]);
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -84,9 +110,13 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
     setPavilions((prev) => prev.filter((p) => p.pavilionId !== pavilionId));
   };
 
-  const handlePavilionNameChange = (pavilionId: string, name: string) => {
+  const handlePavilionFieldChange = <K extends keyof Pavilion>(
+    pavilionId: string,
+    field: K,
+    value: Pavilion[K]
+  ) => {
     setPavilions((prev) =>
-      prev.map((p) => (p.pavilionId === pavilionId ? { ...p, name } : p))
+      prev.map((p) => (p.pavilionId === pavilionId ? { ...p, [field]: value } : p))
     );
   };
 
@@ -111,12 +141,43 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
   };
 
   const handleBlockNameChange = (pavilionId: string, blockId: string, name: string) => {
+    const inferredFamily: BlocoFamiliaDelitiva =
+      name === 'Bloco A'
+        ? 'PESSOAS'
+        : name === 'Bloco B'
+        ? 'PROPRIEDADE'
+        : name === 'Bloco C'
+        ? 'ORDEM_TRANQUILIDADE'
+        : 'MISTO_PROTECAO';
     setPavilions((prev) =>
       prev.map((p) =>
         p.pavilionId === pavilionId
           ? {
               ...p,
-              blocks: p.blocks.map((b) => (b.blockId === blockId ? { ...b, name } : b))
+              blocks: p.blocks.map((b) =>
+                b.blockId === blockId
+                  ? { ...b, name, blocoFamiliaDelitiva: b.blocoFamiliaDelitiva || inferredFamily }
+                  : b
+              )
+            }
+          : p
+      )
+    );
+  };
+
+  const handleBlockFamilyChange = (
+    pavilionId: string,
+    blockId: string,
+    blocoFamiliaDelitiva: BlocoFamiliaDelitiva
+  ) => {
+    setPavilions((prev) =>
+      prev.map((p) =>
+        p.pavilionId === pavilionId
+          ? {
+              ...p,
+              blocks: p.blocks.map((b) =>
+                b.blockId === blockId ? { ...b, blocoFamiliaDelitiva } : b
+              )
             }
           : p
       )
@@ -159,7 +220,7 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
     pavilionId: string,
     blockId: string,
     cellId: string,
-    field: 'code' | 'capacity',
+    field: 'code' | 'capacity' | 'securityLevel' | 'sexoPermitido' | 'faixaEtaria' | 'estatutoPermitido',
     value: string
   ) => {
     setPavilions((prev) =>
@@ -171,17 +232,16 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                 b.blockId === blockId
                   ? {
                       ...b,
-                      cells: b.cells.map((c) =>
-                        c.cellId === cellId
-                          ? {
-                              ...c,
-                              [field]:
-                                field === 'capacity'
-                                  ? Math.max(0, parseInt(value || '0', 10) || 0)
-                                  : value
-                            }
-                          : c
-                      )
+                      cells: b.cells.map((c) => {
+                        if (c.cellId !== cellId) return c;
+                        if (field === 'capacity') {
+                          return { ...c, capacity: Math.max(0, parseInt(value || '0', 10) || 0) };
+                        }
+                        if (field === 'sexoPermitido' || field === 'faixaEtaria' || field === 'estatutoPermitido') {
+                          return { ...c, [field]: value ? value : undefined };
+                        }
+                        return { ...c, [field]: value };
+                      })
                     }
                   : b
               )
@@ -207,8 +267,9 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
       provinceId,
       name: estName.trim(),
       code: generatedCode,
-      type: 'PENITENCIARIA' as const,
-      securityLevel: 'MEDIA' as const,
+      type: estType,
+      securityLevel: estSecurityLevel,
+      genderPolicy: estGenderPolicy,
       directorName: '',
       address: '',
       activeInmatesCount: 0,
@@ -372,8 +433,22 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
     setSelectedProvince(est.provinceId);
     setEditingEstId(est.establishmentId);
     setEstName(est.name);
+    setEstType(est.type || 'PENITENCIARIA');
+    setEstSecurityLevel(est.securityLevel || 'MEDIA');
+    setEstGenderPolicy(est.genderPolicy || 'MISTO');
     setPavilions(
-      est.pavilions && est.pavilions.length > 0 ? est.pavilions : [createEmptyPavilion()]
+      est.pavilions && est.pavilions.length > 0
+        ? est.pavilions.map((p) => ({
+            ...p,
+            pavilhaoTipo: p.pavilhaoTipo || resolvePavilionTipo(p),
+            genderScope: p.genderScope || 'MISTO',
+            allowedLegalStatus: p.allowedLegalStatus || 'MISTO',
+            blocks: (p.blocks || []).map((b) => ({
+              ...b,
+              blocoFamiliaDelitiva: b.blocoFamiliaDelitiva || resolveBlockCrimeFamily(b)
+            }))
+          }))
+        : [createEmptyPavilion()]
     );
     setFeedback(null);
     setActiveTab('create');
@@ -383,8 +458,25 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
     ? pnapStore.getEstablishments(selectedProvince)
     : [];
 
+  useEffect(() => {
+    if (!targetEstForHomologation) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        setTargetEstForHomologation(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [targetEstForHomologation]);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-sm">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-sm"
+    >
       <div className="bg-[#0b192c] text-white w-full max-w-3xl rounded-2xl sm:rounded-3xl shadow-2xl border border-blue-800/70 overflow-hidden flex flex-col max-h-[94dvh]">
         {/* HEADER ULTRA-SINTÉTICO */}
         <div className="bg-[#10233f] px-3 py-2.5 sm:px-5 sm:py-3.5 border-b border-blue-800/70 flex items-center justify-between gap-2 shrink-0">
@@ -403,7 +495,7 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                 setFeedback(null);
               }}
               aria-label="Província"
-              className="bg-[#132847] text-white border border-blue-700/70 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer max-w-[150px] sm:max-w-none"
+              className="bg-[#132847] text-white border border-blue-700/70 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer max-w-[130px] sm:max-w-none"
             >
               <option value="">Província</option>
               {Object.values(PROVINCES_DATA).map((prov) => (
@@ -412,6 +504,8 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                 </option>
               ))}
             </select>
+
+            <ModalBackButton onClick={onClose} label="Voltar" />
 
             <button
               type="button"
@@ -483,8 +577,8 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
         <div className="p-3 sm:p-4 overflow-y-auto flex-1 space-y-3">
           {activeTab === 'create' ? (
             <>
-              {/* 1. ESTRUTURA / CAPACIDADE */}
-              <div className="bg-[#10233f] p-3 rounded-xl border border-blue-900/60">
+              {/* 1. ESTRUTURA / CAPACIDADE / REGRAS INSTITUCIONAIS */}
+              <div className="bg-[#10233f] p-3 rounded-xl border border-blue-900/60 space-y-2">
                 <div className="grid grid-cols-1 sm:grid-cols-[1fr_110px] gap-2 items-center">
                   <input
                     type="text"
@@ -498,6 +592,43 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                     {totalCalculated} vagas
                   </div>
                 </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <select
+                    value={estType}
+                    onChange={(e) => setEstType(e.target.value as EstablishmentProfile['type'])}
+                    aria-label="Tipologia do estabelecimento"
+                    className="bg-[#0b192c] border border-blue-800/80 rounded-lg px-2.5 py-1.5 text-[11px] text-white cursor-pointer"
+                  >
+                    <option value="PENITENCIARIA">Penitenciária</option>
+                    <option value="COMARCA">Comarca</option>
+                    <option value="CENTRO_JUVENIL">Centro Juvenil</option>
+                    <option value="HOSPITAL_PRISIONAL">Hospital Prisional</option>
+                  </select>
+                  <select
+                    value={estSecurityLevel}
+                    onChange={(e) =>
+                      setEstSecurityLevel(e.target.value as EstablishmentProfile['securityLevel'])
+                    }
+                    aria-label="Nível de segurança"
+                    className="bg-[#0b192c] border border-blue-800/80 rounded-lg px-2.5 py-1.5 text-[11px] text-white cursor-pointer"
+                  >
+                    <option value="MAXIMA">Segurança Máxima</option>
+                    <option value="MEDIA">Segurança Média</option>
+                    <option value="COMUM">Segurança Comum</option>
+                  </select>
+                  <select
+                    value={estGenderPolicy}
+                    onChange={(e) =>
+                      setEstGenderPolicy(e.target.value as 'MISTO' | 'MASCULINO' | 'FEMININO')
+                    }
+                    aria-label="Regime de sexo do estabelecimento"
+                    className="bg-[#0b192c] border border-blue-800/80 rounded-lg px-2.5 py-1.5 text-[11px] text-white cursor-pointer"
+                  >
+                    <option value="MISTO">Sexo: Misto (Alas Separadas)</option>
+                    <option value="MASCULINO">Sexo: Exclusivo Masculino</option>
+                    <option value="FEMININO">Sexo: Exclusivo Feminino</option>
+                  </select>
+                </div>
               </div>
 
               {/* 2. PAVILHÕES -> 3. BLOCOS (A/B/C) -> 4. CELAS */}
@@ -510,37 +641,153 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                       key={pav.pavilionId}
                       className="bg-[#10233f] p-3 rounded-xl border border-blue-900/60 space-y-2.5"
                     >
-                      {/* Linha do Pavilhão / Capacidade */}
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          value={pav.name}
-                          onChange={(e) => handlePavilionNameChange(pav.pavilionId, e.target.value)}
-                          placeholder="Pavilhão"
-                          aria-label="Pavilhão"
-                          className="flex-1 min-w-0 bg-[#0b192c] border border-blue-800/80 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
-                        />
-                        <span className="text-xs font-mono font-bold text-emerald-400 bg-[#0b192c] border border-blue-900/60 px-2.5 py-1.5 rounded-lg shrink-0">
-                          {pavCap} v
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleAddBlock(pav.pavilionId)}
-                          className="bg-[#132847] hover:bg-[#1a3863] text-blue-300 border border-blue-700/60 px-2 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
-                        >
-                          <Plus className="w-3 h-3" />
-                          <span>Bloco</span>
-                        </button>
-                        {pavilions.length > 1 && (
+                      {/* Linha do Pavilhão / Regras Institucionais / Capacidade */}
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={pav.name}
+                            onChange={(e) =>
+                              handlePavilionFieldChange(pav.pavilionId, 'name', e.target.value)
+                            }
+                            placeholder="Nome do Pavilhão (ex: Pavilhão A - Preventivos)"
+                            aria-label="Pavilhão"
+                            className="flex-1 min-w-0 bg-[#0b192c] border border-blue-800/80 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+                          />
+                          <span className="text-xs font-mono font-bold text-emerald-400 bg-[#0b192c] border border-blue-900/60 px-2.5 py-1.5 rounded-lg shrink-0">
+                            {pavCap} v
+                          </span>
                           <button
                             type="button"
-                            onClick={() => handleRemovePavilion(pav.pavilionId)}
-                            aria-label="Remover pavilhão"
-                            className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-900/60 text-slate-400 hover:text-rose-300 cursor-pointer shrink-0"
+                            onClick={() => handleAddBlock(pav.pavilionId)}
+                            className="bg-[#132847] hover:bg-[#1a3863] text-blue-300 border border-blue-700/60 px-2 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Plus className="w-3 h-3" />
+                            <span>Bloco</span>
                           </button>
-                        )}
+                          {pavilions.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemovePavilion(pav.pavilionId)}
+                              aria-label="Remover pavilhão"
+                              className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-900/60 text-slate-400 hover:text-rose-300 cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5">
+                          <select
+                            value={pav.pavilhaoTipo || resolvePavilionTipo(pav)}
+                            onChange={(e) => {
+                              const nextTipo = e.target.value as PavilionTipo;
+                              const mappedSecurity: Pavilion['securityType'] =
+                                nextTipo === 'ABERTO'
+                                  ? 'ABERTO'
+                                  : nextTipo === 'SEMIABERTO'
+                                  ? 'SEMIABERTO'
+                                  : nextTipo === 'ENFERMARIA'
+                                  ? 'HOSPITALAR'
+                                  : nextTipo === 'ORDINARIO'
+                                  ? 'ORDINARIO'
+                                  : 'FECHADO';
+                              setPavilions((prev) =>
+                                prev.map((p) =>
+                                  p.pavilionId === pav.pavilionId
+                                    ? { ...p, pavilhaoTipo: nextTipo, securityType: mappedSecurity }
+                                    : p
+                                )
+                              );
+                            }}
+                            aria-label="Tipologia legal do pavilhão"
+                            className="bg-[#0b192c] border border-blue-900/80 rounded-lg px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                          >
+                            {(Object.keys(PAVILION_TIPO_LABELS) as PavilionTipo[]).map((tipo) => (
+                              <option key={tipo} value={tipo}>
+                                {PAVILION_TIPO_LABELS[tipo]}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            value={pav.sexoPermitido || (pav.genderScope === 'M' || pav.genderScope === 'F' ? pav.genderScope : '')}
+                            onChange={(e) => {
+                              const val = e.target.value as 'M' | 'F' | '';
+                              setPavilions((prev) =>
+                                prev.map((p) =>
+                                  p.pavilionId === pav.pavilionId
+                                    ? {
+                                        ...p,
+                                        sexoPermitido: val || undefined,
+                                        genderScope: val || 'MISTO'
+                                      }
+                                    : p
+                                )
+                              );
+                            }}
+                            aria-label="Sexo permitido no pavilhão"
+                            className="bg-[#0b192c] border border-blue-900/80 rounded-lg px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                          >
+                            <option value="">Sexo: Misto</option>
+                            <option value="M">Sexo: Masculino (M)</option>
+                            <option value="F">Sexo: Feminino (F)</option>
+                          </select>
+                          <select
+                            value={pav.faixaEtaria || ''}
+                            onChange={(e) => {
+                              const val = e.target.value as FaixaEtariaScope | '';
+                              setPavilions((prev) =>
+                                prev.map((p) =>
+                                  p.pavilionId === pav.pavilionId
+                                    ? {
+                                        ...p,
+                                        faixaEtaria: val || undefined,
+                                        ageScope:
+                                          val === 'JOVEM_ADULTO_16_21'
+                                            ? 'JOVEM_16_21'
+                                            : val === 'ADULTO_21_MAIS'
+                                            ? 'ADULTO'
+                                            : 'MISTO'
+                                      }
+                                    : p
+                                )
+                              );
+                            }}
+                            aria-label="Faixa etária do pavilhão"
+                            className="bg-[#0b192c] border border-blue-900/80 rounded-lg px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                          >
+                            <option value="">Idade: Geral</option>
+                            <option value="JOVEM_ADULTO_16_21">Jovem Adulto (16–21)</option>
+                            <option value="ADULTO_21_MAIS">Adulto (21+)</option>
+                          </select>
+                          <select
+                            value={
+                              pav.estatutoPermitido ||
+                              (pav.allowedLegalStatus === 'PREVENTIVO' || pav.allowedLegalStatus === 'CONDENADO'
+                                ? pav.allowedLegalStatus
+                                : '')
+                            }
+                            onChange={(e) => {
+                              const val = e.target.value as EstatutoPermitido | '';
+                              setPavilions((prev) =>
+                                prev.map((p) =>
+                                  p.pavilionId === pav.pavilionId
+                                    ? {
+                                        ...p,
+                                        estatutoPermitido: val || undefined,
+                                        allowedLegalStatus: val || 'MISTO'
+                                      }
+                                    : p
+                                )
+                              );
+                            }}
+                            aria-label="Estatuto penal permitido no pavilhão"
+                            className="bg-[#0b192c] border border-blue-900/80 rounded-lg px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                          >
+                            <option value="">Estatuto: Definir por cela</option>
+                            <option value="PREVENTIVO">Estatuto: Preventivos</option>
+                            <option value="CONDENADO">Estatuto: Condenados</option>
+                          </select>
+                        </div>
                       </div>
 
                       {/* Blocos dentro do Pavilhão */}
@@ -553,15 +800,15 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                               key={blk.blockId}
                               className="bg-[#0b192c] p-2.5 rounded-xl border border-slate-800 space-y-2"
                             >
-                              {/* Select Bloco (A, B ou C) / Capacidade individual */}
-                              <div className="flex items-center gap-2">
+                              {/* Select Bloco (A, B ou C) + Família Delitiva / Capacidade individual */}
+                              <div className="flex flex-wrap items-center gap-2">
                                 <select
                                   value={blk.name}
                                   onChange={(e) =>
                                     handleBlockNameChange(pav.pavilionId, blk.blockId, e.target.value)
                                   }
                                   aria-label="Bloco"
-                                  className="flex-1 min-w-0 bg-[#10233f] border border-blue-800/80 rounded-lg px-2.5 py-1.5 text-xs text-white cursor-pointer focus:outline-none focus:border-blue-500"
+                                  className="min-w-[120px] flex-1 bg-[#10233f] border border-blue-800/80 rounded-lg px-2.5 py-1.5 text-xs text-white cursor-pointer focus:outline-none focus:border-blue-500"
                                 >
                                   <option value="">Bloco (A, B ou C)</option>
                                   <option value="Bloco A">Bloco A</option>
@@ -569,7 +816,28 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                                   <option value="Bloco C">Bloco C</option>
                                 </select>
 
-                                <span className="text-xs font-mono font-bold text-amber-300 bg-[#10233f] border border-slate-800 px-2.5 py-1.5 rounded-lg shrink-0">
+                                <select
+                                  value={blk.blocoFamiliaDelitiva || resolveBlockCrimeFamily(blk)}
+                                  onChange={(e) =>
+                                    handleBlockFamilyChange(
+                                      pav.pavilionId,
+                                      blk.blockId,
+                                      e.target.value as BlocoFamiliaDelitiva
+                                    )
+                                  }
+                                  aria-label="Família delitiva do bloco"
+                                  className="min-w-[160px] flex-1 bg-[#10233f] border border-blue-800/80 rounded-lg px-2 py-1.5 text-[11px] text-slate-200 cursor-pointer"
+                                >
+                                  {(Object.keys(BLOCO_FAMILIA_LABELS) as BlocoFamiliaDelitiva[]).map(
+                                    (fam) => (
+                                      <option key={fam} value={fam}>
+                                        {BLOCO_FAMILIA_LABELS[fam]}
+                                      </option>
+                                    )
+                                  )}
+                                </select>
+
+                                <span className="text-xs font-mono font-bold text-amber-300 bg-[#10233f] border border-slate-800 px-2.5 py-1.5 rounded-lg shrink-0 tabular-nums">
                                   {blkCap} v
                                 </span>
 
@@ -594,58 +862,135 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                                 )}
                               </div>
 
-                              {/* Celas individuais (Código + Capacidade própria) */}
+                              {/* Celas individuais (Código + Segurança + Estatuto/Sexo/Idade + Capacidade própria) */}
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                                 {blk.cells.map((cell) => (
                                   <div
                                     key={cell.cellId}
-                                    className="flex items-center gap-1.5 bg-[#10233f]/70 p-1.5 rounded-lg border border-slate-800/80"
+                                    className="bg-[#10233f]/70 p-1.5 rounded-lg border border-slate-800/80 space-y-1"
                                   >
-                                    <input
-                                      type="text"
-                                      value={cell.code}
-                                      onChange={(e) =>
-                                        handleCellChange(
-                                          pav.pavilionId,
-                                          blk.blockId,
-                                          cell.cellId,
-                                          'code',
-                                          e.target.value
-                                        )
-                                      }
-                                      placeholder="Cela"
-                                      aria-label="Código da cela"
-                                      className="flex-1 min-w-0 bg-[#0b192c] border border-blue-900/70 rounded-md px-2 py-1 text-xs text-white placeholder:text-slate-500 font-mono focus:outline-none focus:border-blue-500"
-                                    />
-                                    <input
-                                      type="number"
-                                      min={1}
-                                      value={cell.capacity > 0 ? cell.capacity : ''}
-                                      onChange={(e) =>
-                                        handleCellChange(
-                                          pav.pavilionId,
-                                          blk.blockId,
-                                          cell.cellId,
-                                          'capacity',
-                                          e.target.value
-                                        )
-                                      }
-                                      placeholder="Vagas"
-                                      aria-label="Vagas da cela"
-                                      className="w-16 bg-[#0b192c] border border-blue-900/70 rounded-md px-2 py-1 text-xs text-amber-300 placeholder:text-slate-500 font-mono text-center focus:outline-none focus:border-blue-500"
-                                    />
-                                    {blk.cells.length > 1 && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleRemoveCell(pav.pavilionId, blk.blockId, cell.cellId)
+                                    <div className="flex items-center gap-1.5">
+                                      <input
+                                        type="text"
+                                        value={cell.code}
+                                        onChange={(e) =>
+                                          handleCellChange(
+                                            pav.pavilionId,
+                                            blk.blockId,
+                                            cell.cellId,
+                                            'code',
+                                            e.target.value
+                                          )
                                         }
-                                        aria-label="Remover cela"
-                                        className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer shrink-0"
+                                        placeholder="Cela"
+                                        aria-label="Código da cela"
+                                        className="flex-1 min-w-0 bg-[#0b192c] border border-blue-900/70 rounded-md px-2 py-1 text-xs text-white placeholder:text-slate-500 font-mono focus:outline-none focus:border-blue-500"
+                                      />
+                                      <select
+                                        value={cell.securityLevel}
+                                        onChange={(e) =>
+                                          handleCellChange(
+                                            pav.pavilionId,
+                                            blk.blockId,
+                                            cell.cellId,
+                                            'securityLevel',
+                                            e.target.value
+                                          )
+                                        }
+                                        aria-label="Segurança da cela"
+                                        className="bg-[#0b192c] border border-blue-900/70 rounded-md px-1.5 py-1 text-[10px] text-slate-300 cursor-pointer"
                                       >
-                                        <X className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
+                                        <option value="MEDIA">Méd</option>
+                                        <option value="MAXIMA">Máx</option>
+                                        <option value="MINIMA">Mín</option>
+                                        <option value="DISCIPLINAR">Disc</option>
+                                      </select>
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        value={cell.capacity > 0 ? cell.capacity : ''}
+                                        onChange={(e) =>
+                                          handleCellChange(
+                                            pav.pavilionId,
+                                            blk.blockId,
+                                            cell.cellId,
+                                            'capacity',
+                                            e.target.value
+                                          )
+                                        }
+                                        placeholder="Vagas"
+                                        aria-label="Vagas da cela"
+                                        className="w-14 bg-[#0b192c] border border-blue-900/70 rounded-md px-1.5 py-1 text-xs text-amber-300 placeholder:text-slate-500 font-mono text-center focus:outline-none focus:border-blue-500 tabular-nums"
+                                      />
+                                      {blk.cells.length > 1 && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleRemoveCell(pav.pavilionId, blk.blockId, cell.cellId)
+                                          }
+                                          aria-label="Remover cela"
+                                          className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer shrink-0"
+                                        >
+                                          <X className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-1">
+                                      <select
+                                        value={cell.sexoPermitido || ''}
+                                        onChange={(e) =>
+                                          handleCellChange(
+                                            pav.pavilionId,
+                                            blk.blockId,
+                                            cell.cellId,
+                                            'sexoPermitido',
+                                            e.target.value
+                                          )
+                                        }
+                                        aria-label="Sexo permitido na cela"
+                                        className="bg-[#0b192c] border border-blue-900/60 rounded px-1 py-0.5 text-[10px] text-slate-300"
+                                      >
+                                        <option value="">Sexo: Pav.</option>
+                                        <option value="M">M</option>
+                                        <option value="F">F</option>
+                                      </select>
+                                      <select
+                                        value={cell.faixaEtaria || ''}
+                                        onChange={(e) =>
+                                          handleCellChange(
+                                            pav.pavilionId,
+                                            blk.blockId,
+                                            cell.cellId,
+                                            'faixaEtaria',
+                                            e.target.value
+                                          )
+                                        }
+                                        aria-label="Faixa etária da cela"
+                                        className="bg-[#0b192c] border border-blue-900/60 rounded px-1 py-0.5 text-[10px] text-slate-300"
+                                      >
+                                        <option value="">Idade: Pav.</option>
+                                        <option value="JOVEM_ADULTO_16_21">16–21</option>
+                                        <option value="ADULTO_21_MAIS">21+</option>
+                                      </select>
+                                      <select
+                                        value={cell.estatutoPermitido || ''}
+                                        onChange={(e) =>
+                                          handleCellChange(
+                                            pav.pavilionId,
+                                            blk.blockId,
+                                            cell.cellId,
+                                            'estatutoPermitido',
+                                            e.target.value
+                                          )
+                                        }
+                                        aria-label="Estatuto permitido na cela"
+                                        className="bg-[#0b192c] border border-blue-900/60 rounded px-1 py-0.5 text-[10px] text-slate-300"
+                                      >
+                                        <option value="">Est.: Pav.</option>
+                                        <option value="PREVENTIVO">Prev.</option>
+                                        <option value="CONDENADO">Cond.</option>
+                                      </select>
+                                    </div>
                                   </div>
                                 ))}
                               </div>
@@ -713,8 +1058,10 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                             )}
                           </span>
                         </div>
-                        <div className="text-[11px] font-mono text-amber-400 mt-0.5">
-                          {est.totalCapacity} vagas
+                        <div className="text-[11px] font-mono text-amber-400 mt-0.5 flex flex-wrap gap-2">
+                          <span>{est.totalCapacity} vagas</span>
+                          <span className="text-slate-400">· {est.genderPolicy || 'MISTO'}</span>
+                          <span className="text-blue-300">· {est.pavilions?.length || 0} pav.</span>
                         </div>
                       </div>
 
@@ -774,17 +1121,29 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
 
         {/* MODAL DE DESPACHO HOMOLOGATÓRIO */}
         {targetEstForHomologation && (
-          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/90 backdrop-blur-sm">
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setTargetEstForHomologation(null);
+            }}
+            className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/90 backdrop-blur-sm"
+          >
             <div className="bg-[#0b192c] text-white w-full max-w-sm rounded-2xl border border-emerald-500 shadow-2xl p-4 space-y-3">
-              <div className="flex items-center justify-between border-b border-emerald-500/30 pb-2">
+              <div className="flex items-center justify-between border-b border-emerald-500/30 pb-2 gap-2">
                 <span className="text-xs font-bold uppercase text-emerald-400">Homologação</span>
-                <button
-                  type="button"
-                  onClick={() => setTargetEstForHomologation(null)}
-                  className="text-slate-400 hover:text-white cursor-pointer"
-                >
-                  ✕
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <ModalBackButton
+                    onClick={() => setTargetEstForHomologation(null)}
+                    label="Voltar"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setTargetEstForHomologation(null)}
+                    aria-label="Fechar homologação"
+                    className="text-slate-400 hover:text-white cursor-pointer px-1"
+                  >
+                    ✕
+                  </button>
+                </div>
               </div>
 
               <div className="text-xs space-y-1 bg-[#10233f] p-2.5 rounded-xl">

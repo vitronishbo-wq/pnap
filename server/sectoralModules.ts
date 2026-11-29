@@ -15,6 +15,13 @@ import type {
   VisitorRecord
 } from '../src/types/pnap';
 import { buildIndexSearchText, buildVisitorKeywords } from '../src/utils/inmateSearch';
+import { buildUnifiedMovementRecord } from '../src/utils/movementLedger';
+import {
+  applyAtomicAllocationHistoryCloseAndOpen,
+  moveInmateBetweenCellsAtomic,
+  normalizePrisonRegime,
+  validateInternalCellCompatibility
+} from '../src/utils/internalMovementEngine';
 import {
   StateMachineError,
   assertExpectedVersion,
@@ -89,16 +96,14 @@ export function redactInmateClinicalData(inmate: Inmate, callerRole: UserRole): 
   return {
     ...inmate,
     health: {
-      bloodType: inmate.health?.bloodType || 'N/D',
+      bloodType: '[Reservado a Saúde]',
       chronicDiseases: [],
-      allergies: inmate.healthAlerts?.allergyFlags || inmate.health?.allergies || [],
+      allergies: inmate.healthAlerts?.allergyFlags || [],
       dailyMedication: [],
-      mentalHealthStatus: '[SIGILO CLÍNICO — ACESSO RESTRITO A SAÚDE]',
+      mentalHealthStatus: '[SIGILO CLÍNICO — ACESSO RESTRITO A HEALTH_SPECIALIST]',
       lastMedicalCheckup: inmate.health?.lastMedicalCheckup || '',
       dietaryRestrictions:
-        (inmate.healthAlerts?.dietFlags || []).join(', ') ||
-        inmate.health?.dietaryRestrictions ||
-        'Sem restrições'
+        (inmate.healthAlerts?.dietFlags || []).join(', ') || 'Comum'
     }
   };
 }
@@ -253,7 +258,11 @@ export async function recordClinicalEvaluationTransactional(
       allergyFlags,
       dietFlags,
       specialUnitRecommended,
-      lastTriagedAt: nowIso
+      clinicalReferralPriority:
+        inmate.healthAlerts?.clinicalReferralPriority || 'ROTINA_24H',
+      initialScreeningStatus: 'AVALIADO_SAUDE',
+      confidentialityAcknowledged: true,
+      lastTriagedAt: nowIso.split('T')[0]
     };
 
     const nextVersion = currentVersion + 1;
@@ -307,6 +316,12 @@ export async function updateRehabilitationTransactional(
     conductClassification?: Inmate['rehabilitation']['conductClassification'];
     riskLevel?: Inmate['rehabilitation']['riskLevel'];
     cellCompatibilityFlags?: string[];
+    rehabOpinion?: Inmate['rehabilitation']['rehabOpinion'];
+    rehabOpinionNotes?: string;
+    coarguidosIds?: string[];
+    inimigosDeclaradosIds?: string[];
+    youngAdultAdultCellOverride?: boolean;
+    youngAdultOverrideReason?: string;
     reintegrationPlanStatus?: Inmate['postInstitutional']['reintegrationPlanStatus'];
     familyShelterConfirmed?: boolean;
     assignedSocialWorker?: string;
@@ -339,15 +354,40 @@ export async function updateRehabilitationTransactional(
 
     const estRef = db.collection('pnap_establishments').doc(inmate.establishmentId);
     const indexRef = db.collection('pnap_national_inmate_index').doc(inmateId);
-    const [estSnap, indexSnap] = await Promise.all([tx.get(estRef), tx.get(indexRef)]);
+    const unitInmatesQuery = db
+      .collection('pnap_inmates')
+      .where('establishmentId', '==', inmate.establishmentId);
+    const [estSnap, indexSnap, unitInmatesSnap] = await Promise.all([
+      tx.get(estRef),
+      tx.get(indexRef),
+      tx.get(unitInmatesQuery)
+    ]);
 
     const nextRiskLevel = input.riskLevel ?? inmate.rehabilitation?.riskLevel;
     let nextPavilionId = inmate.pavilionId;
     let nextBlockId = inmate.blockId;
     let nextCellId = inmate.cellId;
     let resolvedCellCode = inmate.cellId;
+    let nextPhysicalLabel = inmate.admission?.physicalLocationLabel;
+    let nextAllocationHistory = inmate.admission?.allocationHistory;
     let healthSafetyNote = '';
     let updatedEst: EstablishmentProfile | null = null;
+    const nowIso = new Date().toISOString();
+
+    const canDirectorOverride =
+      actor.user.assignments.role === 'ESTABLISHMENT_DIRECTOR' ||
+      actor.user.assignments.role === 'PROVINCIAL_COMMAND' ||
+      actor.user.assignments.role === 'CENTRAL_ADMIN';
+
+    if (input.youngAdultAdultCellOverride && !canDirectorOverride) {
+      throw new StateMachineError(
+        403,
+        'FORBIDDEN',
+        'Apenas o Diretor do Estabelecimento ou Comando pode autorizar exceção etária (16–21 anos) no Plano Individual.'
+      );
+    }
+
+    const allInmatesInUnit = unitInmatesSnap.docs.map((d) => d.data() as Inmate);
 
     if (input.targetCellId && input.targetCellId !== inmate.cellId) {
       if (custodyState !== 'ATIVO_NA_UNIDADE') {
@@ -366,72 +406,30 @@ export async function updateRehabilitationTransactional(
       }
 
       const est = estSnap.data() as EstablishmentProfile;
+      let targetPav = est.pavilions?.[0];
+      let targetBlk = targetPav?.blocks?.[0];
+      let targetCell = targetBlk?.cells?.[0];
       let foundTarget = false;
-      let newPav = inmate.pavilionId;
-      let newBlk = inmate.blockId;
 
-      const pavsWithMove = (est.pavilions || []).map((pav) => ({
-        ...pav,
-        blocks: (pav.blocks || []).map((blk) => ({
-          ...blk,
-          cells: (blk.cells || []).map((cell) => {
-            const isTarget =
-              cell.cellId === input.targetCellId || cell.code === input.targetCellId;
-            const isSource = cell.cellId === inmate.cellId || cell.inmateIds.includes(inmateId);
+      for (const pav of est.pavilions || []) {
+        if (input.targetPavilionId && pav.pavilionId !== input.targetPavilionId) continue;
+        for (const blk of pav.blocks || []) {
+          if (input.targetBlockId && blk.blockId !== input.targetBlockId) continue;
+          const match = (blk.cells || []).find(
+            (c) => c.cellId === input.targetCellId || c.code === input.targetCellId
+          );
+          if (match) {
+            targetPav = pav;
+            targetBlk = blk;
+            targetCell = match;
+            foundTarget = true;
+            break;
+          }
+        }
+        if (foundTarget) break;
+      }
 
-            if (isTarget) {
-              if (cell.currentOccupants >= cell.capacity && !cell.inmateIds.includes(inmateId)) {
-                throw new StateMachineError(
-                  409,
-                  'CELL_CAPACITY_EXCEEDED',
-                  `Cela de destino ${cell.code} já está lotada (${cell.currentOccupants}/${cell.capacity}).`
-                );
-              }
-              if (
-                nextRiskLevel === 'MAXIMO' &&
-                cell.securityLevel === 'MINIMA' &&
-                !input.securityOverride
-              ) {
-                throw new StateMachineError(
-                  409,
-                  'CELL_SECURITY_MISMATCH',
-                  `Incompatibilidade de segurança: recluso de risco MAXIMO não pode ser alocado à cela ${cell.code} (segurança MINIMA) sem autorização de Direção.`
-                );
-              }
-              if (
-                inmate.healthAlerts?.infectiousRisk &&
-                cell.securityLevel !== 'DISCIPLINAR' &&
-                !input.securityOverride
-              ) {
-                healthSafetyNote = ' · Alerta sanitário: risco infeccioso ativo';
-              }
-              foundTarget = true;
-              newPav = pav.pavilionId;
-              newBlk = blk.blockId;
-              nextCellId = cell.cellId;
-              resolvedCellCode = cell.code;
-              return cell.inmateIds.includes(inmateId)
-                ? cell
-                : {
-                    ...cell,
-                    currentOccupants: cell.currentOccupants + 1,
-                    inmateIds: [...cell.inmateIds, inmateId]
-                  };
-            }
-
-            if (isSource) {
-              return {
-                ...cell,
-                currentOccupants: Math.max(0, cell.currentOccupants - 1),
-                inmateIds: cell.inmateIds.filter((id) => id !== inmateId)
-              };
-            }
-            return cell;
-          })
-        }))
-      }));
-
-      if (!foundTarget) {
+      if (!foundTarget || !targetPav || !targetBlk || !targetCell) {
         throw new StateMachineError(
           400,
           'CELL_NOT_FOUND',
@@ -439,12 +437,80 @@ export async function updateRehabilitationTransactional(
         );
       }
 
-      nextPavilionId = newPav;
-      nextBlockId = newBlk;
-      updatedEst = { ...est, pavilions: pavsWithMove };
+      if (
+        nextRiskLevel === 'MAXIMO' &&
+        targetCell.securityLevel === 'MINIMA' &&
+        !input.securityOverride
+      ) {
+        throw new StateMachineError(
+          422,
+          'CELL_SECURITY_MISMATCH',
+          `Incompatibilidade de segurança: recluso de risco MAXIMO não pode ser alocado à cela ${targetCell.code} (segurança MINIMA) sem autorização de Direção.`
+        );
+      }
+
+      const compatibility = validateInternalCellCompatibility({
+        est,
+        inmate,
+        allInmatesInUnit,
+        targetPavilion: targetPav,
+        targetBlock: targetBlk,
+        targetCell,
+        movInternaTipo: 'MUDANCA_CELA_PAVILHAO',
+        directorYoungAdultOverride: input.youngAdultAdultCellOverride,
+        directorOverrideReason: input.youngAdultOverrideReason
+      });
+
+      if (!compatibility.valid) {
+        throw new StateMachineError(
+          422,
+          'CELL_COMPATIBILITY_VIOLATION',
+          compatibility.message || 'Cela incompatível pelas regras de separação (Art. 17.º–18.º NEP).',
+          { violatedRules: compatibility.violatedRules }
+        );
+      }
+
+      if (compatibility.capacityWarning) {
+        healthSafetyNote = ` · ${compatibility.capacityWarning}`;
+      }
+
+      const atomic = moveInmateBetweenCellsAtomic({
+        est,
+        inmateId,
+        targetPavilionId: targetPav.pavilionId,
+        targetBlockId: targetBlk.blockId,
+        targetCellId: targetCell.cellId
+      });
+      if (!atomic) {
+        throw new StateMachineError(500, 'ATOMIC_CELL_MOVE_FAILED', 'Falha ao realojar cela.');
+      }
+
+      updatedEst = atomic.updatedEst;
+      nextPavilionId = targetPav.pavilionId;
+      nextBlockId = targetBlk.blockId;
+      nextCellId = targetCell.cellId;
+      resolvedCellCode = targetCell.code;
+      nextPhysicalLabel = atomic.physicalLocationLabel;
+      nextAllocationHistory = applyAtomicAllocationHistoryCloseAndOpen({
+        existingHistory: inmate.admission?.allocationHistory,
+        inmate,
+        movInternaTipo: 'MUDANCA_CELA_PAVILHAO',
+        pavilionId: targetPav.pavilionId,
+        pavilionName: targetPav.name,
+        blockId: targetBlk.blockId,
+        blockName: targetBlk.name,
+        cellId: targetCell.cellId,
+        cellCode: targetCell.code,
+        regime: normalizePrisonRegime(inmate.admission?.penalRegime),
+        startedAt: nowIso,
+        reason: 'Realojamento por Classificação / Reabilitação',
+        documentNumber: `REAB-${nowIso.split('T')[0]}`,
+        authorizedByUid: actor.user.uid,
+        authorizedByName: actor.user.profile.fullName,
+        directorOverrideReason: input.youngAdultOverrideReason?.trim()
+      });
     }
 
-    const nowIso = new Date().toISOString();
     const nextVersion = currentVersion + 1;
 
     const updatedInmate: Inmate = {
@@ -452,6 +518,15 @@ export async function updateRehabilitationTransactional(
       pavilionId: nextPavilionId,
       blockId: nextBlockId,
       cellId: nextCellId,
+      ...(updatedEst
+        ? {
+            admission: {
+              ...inmate.admission,
+              physicalLocationLabel: nextPhysicalLabel,
+              allocationHistory: nextAllocationHistory
+            }
+          }
+        : {}),
       rehabilitation: {
         ...inmate.rehabilitation,
         ...(input.educationLevel !== undefined ? { educationLevel: input.educationLevel.trim() } : {}),
@@ -464,6 +539,26 @@ export async function updateRehabilitationTransactional(
         ...(nextRiskLevel !== undefined ? { riskLevel: nextRiskLevel } : {}),
         ...(input.cellCompatibilityFlags !== undefined
           ? { cellCompatibilityFlags: input.cellCompatibilityFlags }
+          : {}),
+        ...(input.rehabOpinion !== undefined ? { rehabOpinion: input.rehabOpinion } : {}),
+        ...(input.rehabOpinionNotes !== undefined
+          ? { rehabOpinionNotes: input.rehabOpinionNotes.trim() }
+          : {}),
+        ...(input.coarguidosIds !== undefined
+          ? { coarguidosIds: Array.from(new Set(input.coarguidosIds.filter((id) => id && id !== inmateId))) }
+          : {}),
+        ...(input.inimigosDeclaradosIds !== undefined
+          ? {
+              inimigosDeclaradosIds: Array.from(
+                new Set(input.inimigosDeclaradosIds.filter((id) => id && id !== inmateId))
+              )
+            }
+          : {}),
+        ...(input.youngAdultAdultCellOverride !== undefined
+          ? { youngAdultAdultCellOverride: Boolean(input.youngAdultAdultCellOverride) }
+          : {}),
+        ...(input.youngAdultOverrideReason !== undefined
+          ? { youngAdultOverrideReason: input.youngAdultOverrideReason.trim() }
           : {})
       },
       postInstitutional: {
@@ -506,11 +601,52 @@ export async function updateRehabilitationTransactional(
     const auditEvt = buildAuditRecord(actor, {
       action: 'INMATE_REHABILITATION_UPDATED',
       targetResource: `pnap/inmates/${inmateId}`,
-      details: `Classificação/Reabilitação atualizada (${inmate.profile.fullName} · Risco: ${nextRiskLevel || 'N/D'} · Conduta: ${updatedInmate.rehabilitation.conductClassification}${updatedEst ? ` · Realojado para cela ${resolvedCellCode}` : ''}${healthSafetyNote}).`,
+      details: `Classificação/Reabilitação atualizada (${inmate.profile.fullName} · Risco: ${nextRiskLevel || 'N/D'} · Parecer: ${updatedInmate.rehabilitation.rehabOpinion || 'N/D'} · Conduta: ${updatedInmate.rehabilitation.conductClassification}${updatedEst ? ` · Realojado para cela ${resolvedCellCode}` : ''}${healthSafetyNote}).`,
       expectedVersion: currentVersion,
       resultingVersion: nextVersion
     });
     tx.set(db.collection('pnap_audit_logs').doc(auditEvt.eventId), cleanUndefined(auditEvt));
+
+    if (updatedEst) {
+      const cellMove = buildUnifiedMovementRecord({
+        movementId: uniqueId('mov'),
+        inmateId,
+        inmateName: inmate.profile.fullName,
+        matricula: inmate.profile.matricula,
+        provinceId: inmate.provinceId,
+        establishmentId: inmate.establishmentId,
+        type: 'MUDANCA_CELA_PAVILHAO',
+        operationCategory: 'MOVIMENTACAO_INTERNA',
+        internalMovementType: 'MUDANCA_CELA_PAVILHAO',
+        legalBasis: 'Realojamento por Classificação / Reabilitação',
+        originProvinceId: inmate.provinceId,
+        originEstablishmentId: inmate.establishmentId,
+        originPavilionId: inmate.pavilionId,
+        originBlockId: inmate.blockId,
+        originCellId: inmate.cellId,
+        documentNumber: `REAB-${nowIso.split('T')[0]}`,
+        authorityOrEscort: actor.user.profile.fullName,
+        destinationLabel: `${updatedEst.name} · Cela ${resolvedCellCode}`,
+        targetProvinceId: inmate.provinceId,
+        targetEstablishmentId: inmate.establishmentId,
+        targetPavilionId: nextPavilionId,
+        targetBlockId: nextBlockId,
+        targetCellId: nextCellId,
+        reserveOriginCell: false,
+        timestamp: nowIso,
+        startedAt: nowIso,
+        completedAt: nowIso,
+        operationStatus: 'CONCLUIDA',
+        receptionConfirmedAt: nowIso,
+        receptionConfirmedByUid: actor.user.uid,
+        receptionConfirmedByName: actor.user.profile.fullName,
+        auditRefId: auditEvt.eventId,
+        registeredByUid: actor.user.uid,
+        registeredByName: actor.user.profile.fullName,
+        notes: `Risco: ${nextRiskLevel || 'N/D'} · Conduta: ${updatedInmate.rehabilitation.conductClassification}`
+      });
+      tx.set(db.collection('pnap_movements').doc(cellMove.movementId), cleanUndefined(cellMove));
+    }
 
     return { inmate: updatedInmate };
   });
@@ -589,10 +725,25 @@ export async function registerIncidentAndSanctionTransactional(
       ...(input.visitorBi?.trim() ? { visitorBi: input.visitorBi.trim() } : {})
     };
 
+    const isGraveTrigger =
+      input.severity === 'ALTA' ||
+      input.severity === 'CRITICA' ||
+      input.type === 'TENTATIVA_FUGA';
+    const graveReason = isGraveTrigger
+      ? `Infração disciplinar grave (${incident.type} · ${incident.severity}) em ${incidentDate}`
+      : undefined;
+
     const nextDisciplinary = {
       ...inmate.disciplinary,
       infractionsCount: (inmate.disciplinary?.infractionsCount || 0) + 1,
       lastInfractionDate: incidentDate,
+      ...(isGraveTrigger
+        ? {
+            graveInfractionTrigger: true,
+            graveInfractionTriggerDate: incidentDate,
+            graveInfractionTriggerReason: graveReason
+          }
+        : {}),
       ...(input.sanctionMeasure?.trim()
         ? {
             activeSanction: input.sanctionMeasure.trim(),
@@ -635,6 +786,14 @@ export async function registerIncidentAndSanctionTransactional(
 
     const updatedInmate: Inmate = {
       ...inmate,
+      ...(isGraveTrigger && normalizePrisonRegime(inmate.admission?.penalRegime) === 'ABERTO'
+        ? {
+            admission: {
+              ...inmate.admission,
+              pendingRegimeReviewReason: graveReason
+            }
+          }
+        : {}),
       ...(nextVisitors ? { visitors: nextVisitors } : {}),
       incidents: [incident, ...(inmate.incidents || [])],
       disciplinary: nextDisciplinary,

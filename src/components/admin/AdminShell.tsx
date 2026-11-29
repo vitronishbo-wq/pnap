@@ -146,6 +146,14 @@ export const AdminShell: React.FC<AdminShellProps> = ({
 
       {/* Navegação Compacta Mobile do Painel Administrativo */}
       <div className="lg:hidden shrink-0 flex gap-1.5 overflow-x-auto pb-1">
+        <button
+          type="button"
+          onClick={onExitAdmin}
+          className="shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border bg-blue-600/20 text-blue-200 border-blue-500/40 hover:bg-blue-600/30 cursor-pointer"
+        >
+          <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+          <span>Voltar</span>
+        </button>
         {visibleSections.map((sec) => {
           const isActive = activeSection === sec.id;
           return (

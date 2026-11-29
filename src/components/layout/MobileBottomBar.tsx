@@ -1,15 +1,17 @@
 import React from 'react';
-import { UserPlus, ArrowRightLeft, Users, Search, Plus } from 'lucide-react';
+import { Map, ArrowLeftRight, Users, AlertTriangle, Plus } from 'lucide-react';
 import type { PrimaryOperationalId } from '../../navigation/pnapNavigation';
 
 interface MobileBottomBarProps {
   activePrimary: PrimaryOperationalId | 'mais' | null;
+  onSelectHome: () => void;
   onSelectPrimary: (id: PrimaryOperationalId) => void;
   onOpenMais: () => void;
 }
 
 export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({
   activePrimary,
+  onSelectHome,
   onSelectPrimary,
   onOpenMais
 }) => {
@@ -20,34 +22,34 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({
     >
       <button
         type="button"
-        onClick={() => onSelectPrimary('entrada_saida')}
-        className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all cursor-pointer ${
-          activePrimary === 'entrada_saida'
-            ? 'text-blue-400 scale-105'
-            : 'text-slate-400 hover:text-slate-200'
+        onClick={onSelectHome}
+        className={`flex flex-col items-center gap-0.5 py-1.5 px-2 rounded-xl transition-all cursor-pointer ${
+          activePrimary === null
+            ? 'text-blue-300 bg-blue-950/60 border border-blue-700/50 scale-105'
+            : 'text-slate-400 hover:text-slate-200 border border-transparent'
         }`}
       >
-        <UserPlus className="w-4 h-4 md:w-5 md:h-5" />
-        <span className="text-[9px] md:text-[10px] font-medium leading-none">Entrada-Saída</span>
+        <Map className="w-4 h-4 md:w-5 md:h-5" />
+        <span className="text-[9px] md:text-[10px] font-semibold leading-none">Mapa</span>
       </button>
 
       <button
         type="button"
-        onClick={() => onSelectPrimary('transicao')}
-        className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all cursor-pointer ${
-          activePrimary === 'transicao'
-            ? 'text-purple-400 scale-105'
-            : 'text-slate-400 hover:text-slate-200'
+        onClick={() => onSelectPrimary('movimentacao')}
+        className={`flex flex-col items-center gap-0.5 py-1.5 px-2 rounded-xl transition-all cursor-pointer ${
+          activePrimary === 'movimentacao'
+            ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-700/60 scale-105'
+            : 'text-slate-400 hover:text-slate-200 border border-transparent'
         }`}
       >
-        <ArrowRightLeft className="w-4 h-4 md:w-5 md:h-5" />
-        <span className="text-[9px] md:text-[10px] font-medium leading-none">Transição</span>
+        <ArrowLeftRight className="w-4 h-4 md:w-5 md:h-5" />
+        <span className="text-[9px] md:text-[10px] font-semibold leading-none">Movimentação</span>
       </button>
 
       <button
         type="button"
         onClick={() => onSelectPrimary('visitas')}
-        className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all cursor-pointer ${
+        className={`flex flex-col items-center gap-0.5 py-1.5 px-2 rounded-xl transition-all cursor-pointer ${
           activePrimary === 'visitas'
             ? 'text-emerald-400 scale-105'
             : 'text-slate-400 hover:text-slate-200'
@@ -59,21 +61,21 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({
 
       <button
         type="button"
-        onClick={() => onSelectPrimary('consulta')}
-        className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all cursor-pointer ${
-          activePrimary === 'consulta'
-            ? 'text-blue-400 scale-105'
+        onClick={() => onSelectPrimary('ocorrencias')}
+        className={`flex flex-col items-center gap-0.5 py-1.5 px-2 rounded-xl transition-all cursor-pointer ${
+          activePrimary === 'ocorrencias'
+            ? 'text-amber-400 scale-105'
             : 'text-slate-400 hover:text-slate-200'
         }`}
       >
-        <Search className="w-4 h-4 md:w-5 md:h-5" />
-        <span className="text-[9px] md:text-[10px] font-medium leading-none">Consulta</span>
+        <AlertTriangle className="w-4 h-4 md:w-5 md:h-5" />
+        <span className="text-[9px] md:text-[10px] font-medium leading-none">Ocorrências</span>
       </button>
 
       <button
         type="button"
         onClick={onOpenMais}
-        className="flex flex-col items-center gap-0.5 transition-all cursor-pointer group py-0.5"
+        className="flex flex-col items-center gap-0.5 transition-all cursor-pointer group py-0.5 px-1.5"
       >
         <div
           className={`w-7 h-7 md:w-8 md:h-8 rounded-full flex items-center justify-center shadow transition-all ${

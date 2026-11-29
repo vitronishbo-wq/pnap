@@ -1,0 +1,780 @@
+import type {
+  AdmissionModality,
+  AdmissionRecord,
+  AdmissionSpecialMedicalCondition,
+  AdmissionWorkflowStage,
+  CrimeFamilyCode,
+  DefinitiveBlockCode,
+  DetentionLegalCategory,
+  PnapUser,
+  ProvinceId,
+  PsychicStateClassification,
+  UserRole,
+  WarrantIssuerType
+} from '../types/pnap';
+import { computeSentenceLiquidation } from './penalDeadlinesEngine';
+
+export const ADMISSION_MODALITY_LABELS: Record<AdmissionModality, string> = {
+  MANDADO_JUDICIAL_MP: 'Mandado Judicial / Ministério Público',
+  APRESENTACAO_VOLUNTARIA: 'Apresentação Voluntária',
+  TRANSFERENCIA: 'Transferência (Receção de Guia)',
+  EM_TRANSITO: 'Em Trânsito (Pernoita / Temporária)',
+  CAPTURA_FLAGRANTE_EVADIDO: 'Captura de Evadido / Flagrante Delito'
+};
+
+export const WARRANT_ISSUER_LABELS: Record<WarrantIssuerType, string> = {
+  TRIBUNAL: 'Tribunal',
+  PGR: 'Procuradoria-Geral (PGR)',
+  SIC: 'SIC',
+  POLICIA_NACIONAL: 'Polícia Nacional'
+};
+
+export const CRIME_FAMILY_LABELS: Record<CrimeFamilyCode, string> = {
+  CONTRA_PESSOAS: 'Contra as Pessoas (Bloco A)',
+  CONTRA_PATRIMONIO: 'Contra a Propriedade (Bloco B)',
+  ORDEM_PUBLICA: 'Contra Ordem e Tranquilidade Pública (Bloco C)',
+  TRAFICO_ESTUPEFACIENTES: 'Tráfico de Estupefacientes (Bloco C)',
+  CRIMINALIDADE_ORGANIZADA: 'Criminalidade Organizada (Bloco C)',
+  ECONOMICO_FINANCEIRO: 'Económico-Financeiro (Bloco B)',
+  OUTRO: 'Outra Família Delitiva'
+};
+
+export const DETENTION_CATEGORY_LABELS: Record<DetentionLegalCategory, string> = {
+  DETIDO_PREVENTIVO: 'Detido / Prisão Preventiva',
+  CONDENADO: 'Condenado',
+  MEDIDA_SEGURANCA: 'Medida de Segurança'
+};
+
+export const PSYCHIC_STATE_LABELS: Record<PsychicStateClassification, string> = {
+  ORIENTADO: 'Orientado',
+  SEMI_ORIENTADO: 'Semi-orientado',
+  DESORIENTADO: 'Desorientado'
+};
+
+export const DEFINITIVE_BLOCK_LABELS: Record<DefinitiveBlockCode, string> = {
+  BLOCO_A_PESSOAS: 'Bloco A · Crimes contra as Pessoas',
+  BLOCO_B_PROPRIEDADE: 'Bloco B · Crimes contra a Propriedade',
+  BLOCO_C_ORDEM_PUBLICA: 'Bloco C · Ordem e Tranquilidade Pública'
+};
+
+export const ADMISSION_STAGE_LABELS: Record<AdmissionWorkflowStage, string> = {
+  ENTRADA_REGISTADA: '1. Controlo Penal',
+  BIOMETRIA_ESPOLIO_OK: '2. Ordem Interna',
+  CELA_TRIAGEM_ATRIBUIDA: '3. Psicologia / Reabilitação',
+  EXAME_MEDICO_CONCLUIDO: '4. Saúde (72h)',
+  HOMOLOGADO: '5. Direção / Homologado',
+  DEVOLVIDO_PROCEDENCIA: 'Devolvido à Procedência'
+};
+
+export const SPECIAL_MEDICAL_CONDITION_LABELS: Record<AdmissionSpecialMedicalCondition, string> = {
+  NENHUMA: 'Sem condição especial',
+  GESTANTE_8_MES: 'Gestante >= 8.º mês (Art. 15.º)',
+  MAE_FILHO_ATE_3_ANOS: 'Mãe com filho até 3 anos (Art. 15.º)',
+  PORTADOR_DEFICIENCIA: 'Portador de Deficiência / Mobilidade',
+  DOENCA_CRONICA_GRAVE: 'Acompanhamento Clínico Contínuo',
+  ISOLAMENTO_OBRIGATORIO: 'Isolamento Clínico Obrigatório'
+};
+
+export interface AdmissionActionPermission {
+  allowed: boolean;
+  viewOnly?: boolean;
+  viewStatusOnly?: boolean;
+  viewRiskAlerts?: boolean;
+  reason: string;
+}
+
+const OPERATOR_ROLES: readonly UserRole[] = [
+  'PENAL_CONTROL',
+  'OPERATIONAL_OFFICER',
+  'CENTRAL_ADMIN'
+];
+
+const INTERNAL_ORDER_ROLES: readonly UserRole[] = [
+  'GATE_SECURITY',
+  'OPERATIONAL_OFFICER',
+  'PENAL_CONTROL',
+  'CENTRAL_ADMIN'
+];
+
+const DIRECTOR_ROLES: readonly UserRole[] = [
+  'ESTABLISHMENT_DIRECTOR',
+  'PROVINCIAL_COMMAND',
+  'CENTRAL_ADMIN'
+];
+
+const CLINICIAN_PSYCH_ROLES: readonly UserRole[] = [
+  'HEALTH_SPECIALIST',
+  'REHABILITATION'
+];
+
+function matchesUnitScope(
+  user: PnapUser,
+  provinceId: ProvinceId | string,
+  establishmentId?: string
+): boolean {
+  const role = user.assignments.role;
+  if (role === 'CENTRAL_ADMIN') return true;
+  if (user.assignments.assignedProvinceId !== provinceId) return false;
+  if (
+    (role === 'PROVINCIAL_COMMAND' || role === 'AUDITOR_INSPECTOR') &&
+    !user.assignments.assignedEstablishmentId
+  ) {
+    return true;
+  }
+  if (user.assignments.assignedEstablishmentId && establishmentId) {
+    return user.assignments.assignedEstablishmentId === establishmentId;
+  }
+  return true;
+}
+
+/**
+ * Trava legal de idade mínima (< 16 anos — Art. 5.º e 29.º NEP)
+ */
+export function calculateAgeYearsAtDate(
+  dateOfBirth?: string,
+  referenceDate?: string
+): number | null {
+  if (!dateOfBirth?.trim()) return null;
+  const dob = new Date(dateOfBirth);
+  if (Number.isNaN(dob.getTime())) return null;
+  const ref = referenceDate ? new Date(referenceDate) : new Date();
+  let age = ref.getUTCFullYear() - dob.getUTCFullYear();
+  const m = ref.getUTCMonth() - dob.getUTCMonth();
+  if (m < 0 || (m === 0 && ref.getUTCDate() < dob.getUTCDate())) {
+    age -= 1;
+  }
+  return age >= 0 && age <= 120 ? age : null;
+}
+
+export function validateMinimumAdmissionAge16(
+  dateOfBirth?: string,
+  referenceDate?: string
+): { valid: boolean; ageYears: number | null; message?: string } {
+  const ageYears = calculateAgeYearsAtDate(dateOfBirth, referenceDate);
+  if (ageYears !== null && ageYears < 16) {
+    return {
+      valid: false,
+      ageYears,
+      message: `Bloqueio Legal (Art. 5.º e 29.º NEP): idade apurada (${ageYears} anos) inferior a 16 anos. Proibido o internamento.`
+    };
+  }
+  return { valid: true, ageYears };
+}
+
+/**
+ * Cálculo automático de 1/4, 1/2, 2/3 e Termo da Pena (Art. 59.º/60.º CP e Art. 72.º Lei 8/08)
+ */
+export function computeSentenceMilestones(
+  startDateIso: string | undefined,
+  years: number,
+  months: number,
+  options?: {
+    days?: number;
+    diasDetracao?: number;
+    diasFuga?: number;
+    diasPerdao?: number;
+    crimeInadmissivelLc?: boolean;
+    crimeGraveTwoThirds?: boolean;
+  }
+): {
+  quarterDate: string;
+  halfDate: string;
+  twoThirdsDate?: string;
+  lcDate: string | null;
+  endOfSentenceDate: string;
+  totalSentenceDays: number;
+} | null {
+  const y = Math.max(0, Math.floor(Number(years) || 0));
+  const m = Math.max(0, Math.floor(Number(months) || 0));
+  const d = Math.max(0, Math.floor(Number(options?.days) || 0));
+  if (y === 0 && m === 0 && d === 0) return null;
+
+  const liq = computeSentenceLiquidation({
+    startDate: startDateIso || new Date().toISOString().slice(0, 10),
+    penaAnos: y,
+    penaMeses: m,
+    penaDias: d,
+    diasDetracao: options?.diasDetracao,
+    diasFuga: options?.diasFuga,
+    diasPerdao: options?.diasPerdao,
+    crimeInadmissivelLc: options?.crimeInadmissivelLc,
+    crimeGraveTwoThirds: options?.crimeGraveTwoThirds
+  });
+  if (liq.totalDiasPena <= 0) return null;
+
+  return {
+    quarterDate: liq.dataLicenca14 || liq.dataTermoPena,
+    halfDate: liq.dataLc || liq.dataTermoPena,
+    ...(liq.twoThirdsDate ? { twoThirdsDate: liq.twoThirdsDate } : {}),
+    lcDate: liq.dataLc,
+    endOfSentenceDate: liq.dataTermoPena,
+    totalSentenceDays: liq.totalDiasPena
+  };
+}
+
+/**
+ * Cruzamento automático Bloco A / B / C (Art. 17.º NEP)
+ */
+export function resolveDefinitiveBlockByCrimeFamily(
+  crimeFamily?: CrimeFamilyCode | string
+): DefinitiveBlockCode {
+  if (crimeFamily === 'CONTRA_PESSOAS') return 'BLOCO_A_PESSOAS';
+  if (crimeFamily === 'CONTRA_PATRIMONIO' || crimeFamily === 'ECONOMICO_FINANCEIRO') {
+    return 'BLOCO_B_PROPRIEDADE';
+  }
+  return 'BLOCO_C_ORDEM_PUBLICA';
+}
+
+export function isForeignNationality(nationality?: string): boolean {
+  const n = (nationality || '').trim().toLowerCase();
+  if (!n) return false;
+  return !['angolana', 'angolano', 'angola', 'ao'].includes(n);
+}
+
+/**
+ * Etapa 1 / Bloco A: Controlo Penal (Controlador Dia)
+ */
+export function canRegisterAdmissionAndWarrant(
+  user: PnapUser,
+  provinceId?: ProvinceId | string,
+  establishmentId?: string
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (provinceId && !matchesUnitScope(user, provinceId, establishmentId)) {
+    return { allowed: false, reason: 'Sem jurisdição territorial nesta unidade.' };
+  }
+  if (OPERATOR_ROLES.includes(role)) {
+    return { allowed: true, reason: 'Permitido ao Controlo Penal / Secretaria.' };
+  }
+  if (CLINICIAN_PSYCH_ROLES.includes(role)) {
+    return {
+      allowed: false,
+      viewOnly: true,
+      reason: 'Saúde/Psicologia/Reabilitação apenas visualizam novo ingresso.'
+    };
+  }
+  if (DIRECTOR_ROLES.includes(role)) {
+    return {
+      allowed: false,
+      viewOnly: true,
+      reason: 'Diretor visualiza a entrada registada antes da homologação final.'
+    };
+  }
+  return { allowed: false, reason: 'Perfil sem permissão para registar entrada.' };
+}
+
+/**
+ * Momento Zero: Despacho de Devolução à Procedência (Art. 13.º al. h) / Art. 89.º al. e))
+ */
+export function canIssueOriginReturnOrder(
+  user: PnapUser,
+  provinceId?: ProvinceId | string,
+  establishmentId?: string
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (provinceId && !matchesUnitScope(user, provinceId, establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (DIRECTOR_ROLES.includes(role) || INTERNAL_ORDER_ROLES.includes(role)) {
+    return {
+      allowed: true,
+      reason: 'Portaria / Ordem Interna / Direção autorizada a registar devolução por ferimento sem certificado.'
+    };
+  }
+  return { allowed: false, reason: 'Sem permissão para registar devolução à procedência.' };
+}
+
+/**
+ * Etapa 2 / Bloco B: Ordem Interna (Espólio, Uniforme, Corte <= 3mm, Cartilha, Mod. 12/17)
+ */
+export function canCollectBiometricsAndProperty(
+  user: PnapUser,
+  adm?: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (adm && !matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (INTERNAL_ORDER_ROLES.includes(role)) {
+    return { allowed: true, reason: 'Ordem Interna / Controlo Penal habilitado.' };
+  }
+  return {
+    allowed: false,
+    reason: 'Exclusivo da Ordem Interna / Controlo Penal.'
+  };
+}
+
+/**
+ * Bloco C: Entrevista Primária Psicológica (Especialista Psicólogo Dia)
+ */
+export function canRecordPsychologyInterview(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (role === 'REHABILITATION' || role === 'HEALTH_SPECIALIST') {
+    return { allowed: true, reason: 'Especialista Psicólogo / Reabilitação autorizado.' };
+  }
+  return {
+    allowed: false,
+    reason: 'Entrevista Psicológica reservada ao Especialista Psicólogo / Saúde.'
+  };
+}
+
+/**
+ * Bloco D: Entrevista Primária Reabilitativa & Compartimentação 30 dias (Reabilitador Dia)
+ */
+export function canRecordRehabilitationIntake(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (role === 'REHABILITATION') {
+    return { allowed: true, reason: 'Especialista de Reabilitação autorizado.' };
+  }
+  return {
+    allowed: false,
+    reason: 'Entrevista Reabilitativa reservada ao Reabilitador.'
+  };
+}
+
+/**
+ * Etapa 3A: Atribuir / Alterar Cela de Triagem / Receção
+ */
+export function canAssignOrUpdateTriageCell(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (
+    OPERATOR_ROLES.includes(role) ||
+    DIRECTOR_ROLES.includes(role) ||
+    role === 'REHABILITATION'
+  ) {
+    return {
+      allowed: true,
+      reason: DIRECTOR_ROLES.includes(role)
+        ? 'Diretor pode ajustar cela de triagem por razões de segurança.'
+        : 'Permitido atribuir cela compatível na Receção/Observação.'
+    };
+  }
+  return {
+    allowed: false,
+    reason: 'Atribuição de cela reservada ao Operador, Reabilitação ou Diretor.'
+  };
+}
+
+/**
+ * Etapa 3B: Solicitar Isolamento Clínico (Saúde / Psicossocial)
+ */
+export function canRequestClinicalIsolation(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (CLINICIAN_PSYCH_ROLES.includes(role)) {
+    return { allowed: true, reason: 'Equipa clínica/psicossocial pode solicitar isolamento.' };
+  }
+  return {
+    allowed: false,
+    reason: 'Solicitação de isolamento reservada à Saúde / Psicossocial.'
+  };
+}
+
+/**
+ * Bloco E1: Exame Médico-Sanitário (até 72h ou imediato se lesões)
+ */
+export function canPerformMedicalExam72h(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (CLINICIAN_PSYCH_ROLES.includes(role)) {
+    return {
+      allowed: true,
+      reason:
+        role === 'HEALTH_SPECIALIST'
+          ? 'Especialista de Saúde preenche triagem e História Clínica em sigilo.'
+          : 'Reabilitação preenche exame criminológico/social.'
+    };
+  }
+  if (DIRECTOR_ROLES.includes(role)) {
+    return {
+      allowed: false,
+      viewRiskAlerts: true,
+      reason: 'Diretor visualiza apenas alertas de risco (sigilo médico preservado).'
+    };
+  }
+  return {
+    allowed: false,
+    viewStatusOnly: true,
+    reason: 'Vê apenas estado SLA (Pendente / Concluído / Restrição Clínica).'
+  };
+}
+
+/**
+ * Bloco E2: Ofício ao Juiz da Causa / MP (15 a 30 dias)
+ */
+export function canManageCourtRequestOficio(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (OPERATOR_ROLES.includes(role) || DIRECTOR_ROLES.includes(role)) {
+    return { allowed: true, reason: 'Controlo Penal / Direção autorizado a gerir Ofício ao Juiz.' };
+  }
+  return { allowed: false, reason: 'Reservado à Direção / Controlo Penal.' };
+}
+
+/**
+ * Bloco E3: Acta de Conclusão de Observação (aos 30 dias — Art. 19.º, n.º 2)
+ */
+export function canSignObservationConclusionAct(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (DIRECTOR_ROLES.includes(role)) {
+    return { allowed: true, reason: 'Diretor conclui e assina a Acta de Observação (30 dias).' };
+  }
+  return { allowed: false, reason: 'Exclusivo do Diretor do Estabelecimento / Provincial.' };
+}
+
+/**
+ * Bloco E4: Plano Individual de Reabilitação / Acompanhamento (pós-30 dias — Art. 21.º)
+ */
+export function canCreateIndividualPlan(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (role === 'REHABILITATION' || role === 'HEALTH_SPECIALIST') {
+    return { allowed: true, reason: 'Reabilitação + Psicologia autorizada a elaborar Plano Individual.' };
+  }
+  return { allowed: false, reason: 'Reservado à Reabilitação + Psicologia.' };
+}
+
+/**
+ * Etapa 5A: Preparar processo físico/digital (Operador)
+ */
+export function canPrepareIndividualProcess(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (OPERATOR_ROLES.includes(role)) {
+    return { allowed: true, reason: 'Operador prepara o dossiê físico e digital.' };
+  }
+  return { allowed: false, reason: 'Preparação do processo compete ao Operador.' };
+}
+
+/**
+ * Etapa 5B: Anexar parecer inicial (Saúde / Psicossocial)
+ */
+export function canAttachInitialOpinion(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (CLINICIAN_PSYCH_ROLES.includes(role)) {
+    return { allowed: true, reason: 'Saúde / Psicossocial anexa parecer inicial.' };
+  }
+  return { allowed: false, reason: 'Parecer inicial compete à Saúde / Psicossocial.' };
+}
+
+/**
+ * Etapa 5C: Homologar Processo Individual (Diretor)
+ */
+export function canHomologateIndividualProcess(
+  user: PnapUser,
+  adm: Pick<AdmissionRecord, 'provinceId' | 'establishmentId'>
+): AdmissionActionPermission {
+  const role = user.assignments.role;
+  if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
+    return { allowed: false, reason: 'Unidade fora da jurisdição.' };
+  }
+  if (DIRECTOR_ROLES.includes(role)) {
+    return { allowed: true, reason: 'Diretor valida admissão e define regime inicial.' };
+  }
+  return {
+    allowed: false,
+    reason: 'Homologação exclusiva do Diretor do Estabelecimento / Provincial.'
+  };
+}
+
+export function resolveAdmissionStage(adm: Pick<AdmissionRecord, 'stage'>): AdmissionWorkflowStage {
+  return adm.stage || 'ENTRADA_REGISTADA';
+}
+
+export function getAdmissionStepIndex(adm: Pick<AdmissionRecord, 'stage'>): number {
+  switch (resolveAdmissionStage(adm)) {
+    case 'ENTRADA_REGISTADA':
+      return 1;
+    case 'BIOMETRIA_ESPOLIO_OK':
+      return 2;
+    case 'CELA_TRIAGEM_ATRIBUIDA':
+      return 3;
+    case 'EXAME_MEDICO_CONCLUIDO':
+      return 4;
+    case 'HOMOLOGADO':
+      return 5;
+    case 'DEVOLVIDO_PROCEDENCIA':
+      return 0;
+    default:
+      return 1;
+  }
+}
+
+export function computeSla72hDeadline(fromIso?: string): string {
+  const base = fromIso ? new Date(fromIso) : new Date();
+  const ms = Number.isNaN(base.getTime()) ? Date.now() : base.getTime();
+  return new Date(ms + 72 * 3600 * 1000).toISOString();
+}
+
+export function computeSlaDaysDeadline(fromIso: string | undefined, days: number): string {
+  const base = fromIso ? new Date(fromIso) : new Date();
+  const ms = Number.isNaN(base.getTime()) ? Date.now() : base.getTime();
+  return new Date(ms + days * 24 * 3600 * 1000).toISOString();
+}
+
+export function evaluateSla72hStatus(
+  dueAtIso: string | undefined,
+  triageStatus?: 'PENDENTE' | 'CONCLUIDO' | 'RESTRICAO_CLINICA',
+  immediateRequired?: boolean
+): { remainingHours: number; isOverdue: boolean; label: string } {
+  if (triageStatus === 'CONCLUIDO' || triageStatus === 'RESTRICAO_CLINICA') {
+    return {
+      remainingHours: 0,
+      isOverdue: false,
+      label: triageStatus === 'RESTRICAO_CLINICA' ? 'Restrição Clínica' : 'Concluído'
+    };
+  }
+  if (immediateRequired) {
+    return { remainingHours: 0, isOverdue: true, label: 'IMEDIATO (Lesões / Agudo)' };
+  }
+  if (!dueAtIso) {
+    return { remainingHours: 72, isOverdue: false, label: 'SLA 72h Pendente' };
+  }
+  const dueMs = new Date(dueAtIso).getTime();
+  if (Number.isNaN(dueMs)) {
+    return { remainingHours: 72, isOverdue: false, label: 'SLA 72h Pendente' };
+  }
+  const diffH = Math.round((dueMs - Date.now()) / (1000 * 3600));
+  if (diffH < 0) {
+    return { remainingHours: diffH, isOverdue: true, label: `Atrasado ${Math.abs(diffH)}h` };
+  }
+  return { remainingHours: diffH, isOverdue: false, label: `${diffH}h restantes` };
+}
+
+export function evaluateDaysCountdown(
+  dueAtIso: string | undefined,
+  completed: boolean,
+  completedLabel: string
+): { remainingDays: number; isOverdue: boolean; label: string } {
+  if (completed) {
+    return { remainingDays: 0, isOverdue: false, label: completedLabel };
+  }
+  if (!dueAtIso) {
+    return { remainingDays: 0, isOverdue: false, label: 'Pendente' };
+  }
+  const dueMs = new Date(dueAtIso).getTime();
+  if (Number.isNaN(dueMs)) return { remainingDays: 0, isOverdue: false, label: 'Pendente' };
+  const diffDays = Math.ceil((dueMs - Date.now()) / (1000 * 3600 * 24));
+  if (diffDays < 0) {
+    return { remainingDays: diffDays, isOverdue: true, label: `Vencido ${Math.abs(diffDays)}d` };
+  }
+  return { remainingDays: diffDays, isOverdue: false, label: `${diffDays}d restantes` };
+}
+
+function prefixCode(provinceId: string): string {
+  return (provinceId || 'AO').slice(0, 3).toUpperCase();
+}
+
+export function generateLivroEntradaNumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(1000 + Math.random() * 9000);
+  return `LE-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateProcessoIndividualNumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(10000 + Math.random() * 90000);
+  return `PI-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateBoletimBiograficoNumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(1000 + Math.random() * 9000);
+  return `BB-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateModelo4Number(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(1000 + Math.random() * 9000);
+  return `MOD4-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateModelo4ANumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(1000 + Math.random() * 9000);
+  return `MOD4A-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateEspolioReceiptNumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(1000 + Math.random() * 9000);
+  return `ESP-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateUniformAutoNumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(1000 + Math.random() * 9000);
+  return `UNF-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateModelo12_17Number(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(1000 + Math.random() * 9000);
+  return `M12-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateInternalIdCardNumber(provinceId: string): string {
+  const yr = new Date().getFullYear().toString().slice(-2);
+  const seq = Math.floor(10000 + Math.random() * 90000);
+  return `CID-${prefixCode(provinceId)}${yr}-${seq}`;
+}
+
+export function generateCourtOficioNumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(100 + Math.random() * 900);
+  return `OF-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateObservationActNumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(100 + Math.random() * 900);
+  return `ACTA30-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateIndividualPlanNumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(100 + Math.random() * 900);
+  return `PIR-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+export function generateReturnOriginOrderNumber(provinceId: string): string {
+  const yr = new Date().getFullYear();
+  const seq = Math.floor(100 + Math.random() * 900);
+  return `DEV-${prefixCode(provinceId)}-${yr}-${seq}`;
+}
+
+/**
+ * Redige o registo de internamento consoante a matriz RBAC de sigilo clínico:
+ * - Operador / Ordem Interna: vê estado e SLA (sem diagnósticos/medicação ou notas clínicas/psicológicas privadas).
+ * - Diretor: vê alertas operacionais de risco, pedido de isolamento e parecer inicial (sem diagnósticos/medicação).
+ * - Saúde / Psicologia / Reabilitação: acesso completo às áreas da sua competência.
+ */
+export function redactAdmissionForViewer(
+  adm: AdmissionRecord,
+  viewerRole: UserRole
+): AdmissionRecord {
+  if (CLINICIAN_PSYCH_ROLES.includes(viewerRole)) {
+    return adm;
+  }
+
+  const triage = adm.medicalTriage72h;
+  const redactedPsych = adm.psychologyInterview
+    ? {
+        ...adm.psychologyInterview,
+        observations:
+          DIRECTOR_ROLES.includes(viewerRole) || viewerRole === 'AUDITOR_INSPECTOR'
+            ? adm.psychologyInterview.observations
+            : 'Registado em sigilo técnico'
+      }
+    : undefined;
+
+  if (!triage) {
+    return redactedPsych ? { ...adm, psychologyInterview: redactedPsych } : adm;
+  }
+
+  if (DIRECTOR_ROLES.includes(viewerRole) || viewerRole === 'AUDITOR_INSPECTOR') {
+    return {
+      ...adm,
+      ...(redactedPsych ? { psychologyInterview: redactedPsych } : {}),
+      medicalTriage72h: {
+        status: triage.status,
+        ...(triage.immediateRequired ? { immediateRequired: triage.immediateRequired } : {}),
+        dueAt: triage.dueAt,
+        ...(triage.completedAt ? { completedAt: triage.completedAt } : {}),
+        ...(triage.specialCondition && triage.specialCondition !== 'NENHUMA'
+          ? { specialCondition: triage.specialCondition }
+          : {}),
+        ...(triage.isolationRequested ? { isolationRequested: triage.isolationRequested } : {}),
+        ...(triage.isolationRequestedReason
+          ? { isolationRequestedReason: triage.isolationRequestedReason }
+          : {}),
+        ...(triage.criminologicalExamCompleted !== undefined
+          ? { criminologicalExamCompleted: triage.criminologicalExamCompleted }
+          : {}),
+        ...(triage.initialOpinionAttached !== undefined
+          ? { initialOpinionAttached: triage.initialOpinionAttached }
+          : {}),
+        ...(triage.initialOpinionSummary
+          ? { initialOpinionSummary: triage.initialOpinionSummary }
+          : {}),
+        ...(triage.operationalRiskAlerts?.length
+          ? { operationalRiskAlerts: triage.operationalRiskAlerts }
+          : {})
+      }
+    };
+  }
+
+  // Operador / Ordem Interna / Portaria: vê apenas estado e SLA (sigilo médico e clínico preservado)
+  return {
+    ...adm,
+    ...(redactedPsych ? { psychologyInterview: redactedPsych } : {}),
+    medicalTriage72h: {
+      status: triage.status,
+      ...(triage.immediateRequired ? { immediateRequired: triage.immediateRequired } : {}),
+      dueAt: triage.dueAt,
+      ...(triage.completedAt ? { completedAt: triage.completedAt } : {}),
+      ...(triage.isolationRequested ? { isolationRequested: triage.isolationRequested } : {}),
+      ...(triage.criminologicalExamCompleted !== undefined
+        ? { criminologicalExamCompleted: triage.criminologicalExamCompleted }
+        : {}),
+      ...(triage.initialOpinionAttached !== undefined
+        ? { initialOpinionAttached: triage.initialOpinionAttached }
+        : {})
+    }
+  };
+}

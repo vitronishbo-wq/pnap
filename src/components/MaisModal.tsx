@@ -4,6 +4,7 @@ import type { PnapCatalog } from '../types/pnap';
 import { pnapStore } from '../services/pnapStore';
 import { fetchAuditLogsViaApi, fetchCatalogsViaApi } from '../services/apiClient';
 import { Settings, X, Building2, Lock, Sparkles } from 'lucide-react';
+import { ModalBackButton } from './shared/ModalBackButton';
 
 interface MaisModalProps {
   onClose: () => void;
@@ -43,7 +44,12 @@ export const MaisModal: React.FC<MaisModalProps> = ({
   const isCentralAdmin = currentUserRole === 'CENTRAL_ADMIN';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/80 backdrop-blur-sm">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/80 backdrop-blur-sm"
+    >
       <div className="bg-[#0b192c] text-white w-full max-w-3xl rounded-2xl sm:rounded-3xl shadow-2xl border border-blue-900/60 overflow-hidden flex flex-col max-h-[90dvh]">
         {/* Header sintético */}
         <div className="bg-[#10233f] px-3 py-3 sm:px-5 sm:py-4 border-b border-blue-800/60 flex items-center justify-between gap-2 shrink-0">
@@ -64,14 +70,17 @@ export const MaisModal: React.FC<MaisModalProps> = ({
               </span>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar"
-            className="text-slate-400 hover:text-white bg-slate-800/60 p-1.5 sm:p-2 rounded-xl cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4 sm:w-5 sm:h-5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <ModalBackButton onClick={onClose} label="Voltar" />
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar"
+              className="text-slate-400 hover:text-white bg-slate-800/60 p-1.5 sm:p-2 rounded-xl cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4 sm:w-5 sm:h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Tabs compactas */}

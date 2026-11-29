@@ -105,6 +105,9 @@ service cloud.firestore {
         'ATIVO_NA_UNIDADE',
         'EM_DILIGENCIA_EXTERNA',
         'HOSPITALIZADO_EXTERNO',
+        'EM_ATIVIDADE_PRODUTIVA_EXTERNA',
+        'EM_PASSE_EXTRAPENAL',
+        'NAO_RETORNADO_PASSE',
         'EM_TRANSITO_TRANSFERENCIA',
         'LIBERTADO',
         'EVADIDO',
@@ -185,8 +188,14 @@ service cloud.firestore {
           'profile', 'admission', 'legal', 'health', 'rehabilitation', 'disciplinary',
           'incidents', 'postInstitutional', 'documents', 'visitors', 'visits', 'currentStatus',
           'version', 'custodyState', 'consolidatedLegalStatus', 'activeProcessesCount',
-          'identityLockKey', 'healthAlerts', 'pendingTransferId', 'lastMovementAt',
-          'updatedAt', 'updatedBy'
+          'identityLockKey', 'healthAlerts', 'pendingTransferId', 'activeExternalConductionId',
+          'lastMovementAt', 'updatedAt', 'updatedBy', 'admissionCycles', 'reentryCount',
+          'lastExitModality', 'lastExitDate', 'lastExitDocumentNumber', 'activePass',
+          'pendingExitLicense', 'exitLicenseHistory', 'licenseRevocationBanUntil',
+          'licenseRevocationBanReason', 'postEscapeLicenseBlockedUntilCouncil',
+          'lastLiquidation', 'lastRecaptureData', 'lastRecaptureDocuments',
+          'judicialRecidivismStatus', 'deceasedConfirmedAt', 'deceasedCertificateNumber',
+          'isTerminalClosure'
         ]) &&
         isValidId(data.inmateId) &&
         data.inmateId == inmateId &&
@@ -199,12 +208,33 @@ service cloud.firestore {
         (!('version' in data) || (data.version is int && data.version >= 1)) &&
         (!('identityLockKey' in data) || isValidId(data.identityLockKey)) &&
         (!('pendingTransferId' in data) || isValidId(data.pendingTransferId)) &&
+        (!('activeExternalConductionId' in data) || isValidId(data.activeExternalConductionId)) &&
         (!('healthAlerts' in data) || (data.healthAlerts is map && data.healthAlerts.keys().size() <= 12)) &&
         (!('visitors' in data) || (data.visitors is list && data.visitors.size() <= 100)) &&
         (!('visits' in data) || (data.visits is list && data.visits.size() <= 200)) &&
         (!('lastMovementAt' in data) || (data.lastMovementAt is string && data.lastMovementAt.size() <= 64)) &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
-        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200));
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200)) &&
+        (!('admissionCycles' in data) || (data.admissionCycles is list && data.admissionCycles.size() <= 100)) &&
+        (!('reentryCount' in data) || (data.reentryCount is int && data.reentryCount >= 0)) &&
+        (!('lastExitModality' in data) || (data.lastExitModality is string && data.lastExitModality.size() <= 64)) &&
+        (!('lastExitDate' in data) || (data.lastExitDate is string && data.lastExitDate.size() <= 64)) &&
+        (!('lastExitDocumentNumber' in data) || (data.lastExitDocumentNumber is string && data.lastExitDocumentNumber.size() <= 128)) &&
+        (!('activePass' in data) || (data.activePass is map && data.activePass.keys().size() <= 24)) &&
+        (!('pendingExitLicense' in data) || (data.pendingExitLicense is map && data.pendingExitLicense.keys().size() <= 24)) &&
+        (!('exitLicenseHistory' in data) || (data.exitLicenseHistory is list && data.exitLicenseHistory.size() <= 200)) &&
+        (!('licenseRevocationBanUntil' in data) || (data.licenseRevocationBanUntil is string && data.licenseRevocationBanUntil.size() <= 64)) &&
+        (!('licenseRevocationBanReason' in data) || (data.licenseRevocationBanReason is string && data.licenseRevocationBanReason.size() <= 400)) &&
+        (!('postEscapeLicenseBlockedUntilCouncil' in data) || data.postEscapeLicenseBlockedUntilCouncil is bool) &&
+        (!('lastLiquidation' in data) || (data.lastLiquidation is map && data.lastLiquidation.keys().size() <= 20)) &&
+        (!('lastRecaptureData' in data) || (data.lastRecaptureData is map && data.lastRecaptureData.keys().size() <= 30)) &&
+        (!('lastRecaptureDocuments' in data) || (data.lastRecaptureDocuments is map && data.lastRecaptureDocuments.keys().size() <= 20)) &&
+        (!('judicialRecidivismStatus' in data) || data.judicialRecidivismStatus in [
+          'NAO_APLICAVEL', 'PRIMARIO', 'REINCIDENCIA_DECLARADA_SENTENCA', 'REINTERNAMENTO_OPERACIONAL_SEM_DECLARACAO'
+        ]) &&
+        (!('deceasedConfirmedAt' in data) || (data.deceasedConfirmedAt is string && data.deceasedConfirmedAt.size() <= 64)) &&
+        (!('deceasedCertificateNumber' in data) || (data.deceasedCertificateNumber is string && data.deceasedCertificateNumber.size() <= 128)) &&
+        (!('isTerminalClosure' in data) || data.isTerminalClosure is bool);
     }
 
     function isValidHealthRecord(data, inmateId, recordId) {
@@ -255,7 +285,8 @@ service cloud.firestore {
           'establishmentId', 'establishmentName', 'pavilionName', 'cellCode', 'processNumber',
           'legalStatus', 'crimeCategory', 'penalCodeArticle', 'parentName', 'emergencyContactName',
           'emergencyPhone', 'neighborhood', 'photoUrl', 'lastUpdated', 'custodyStatus',
-          'custodyState', 'version', 'visitorKeywords', 'searchText'
+          'custodyState', 'version', 'visitorKeywords', 'searchText',
+          'lastExitModality', 'passDueAt', 'reentryCount', 'activeProcessesCount'
         ]) &&
         isValidId(data.inmateId) &&
         data.inmateId == inmateId &&
@@ -268,7 +299,11 @@ service cloud.firestore {
         (!('version' in data) || (data.version is int && data.version >= 1)) &&
         (!('processNumber' in data) || (data.processNumber is string && data.processNumber.size() <= 100)) &&
         (!('visitorKeywords' in data) || (data.visitorKeywords is string && data.visitorKeywords.size() <= 600)) &&
-        (!('searchText' in data) || (data.searchText is string && data.searchText.size() <= 1500));
+        (!('searchText' in data) || (data.searchText is string && data.searchText.size() <= 1500)) &&
+        (!('lastExitModality' in data) || (data.lastExitModality is string && data.lastExitModality.size() <= 64)) &&
+        (!('passDueAt' in data) || (data.passDueAt is string && data.passDueAt.size() <= 64)) &&
+        (!('reentryCount' in data) || (data.reentryCount is int && data.reentryCount >= 0)) &&
+        (!('activeProcessesCount' in data) || (data.activeProcessesCount is int && data.activeProcessesCount >= 0));
     }
 
     function isValidAdmission(data, admissionId) {
@@ -286,16 +321,29 @@ service cloud.firestore {
       return data.keys().hasAll(['releaseId', 'inmateId', 'provinceId', 'establishmentId', 'reason']) &&
         data.keys().hasOnly([
           'releaseId', 'inmateId', 'fullName', 'matricula', 'provinceId', 'establishmentId',
-          'alvaraNumber', 'judgeName', 'releaseDate', 'reason', 'resultingStatus',
+          'alvaraNumber', 'judgeName', 'releaseDate', 'reason', 'resultingStatus', 'workflowStage',
           'destinationProvinceId', 'destinationEstablishmentId', 'notes', 'registeredBy',
-          'registeredAt', 'approvedByDirector'
+          'registeredAt', 'instructedByUid', 'instructedByName', 'instructedAt',
+          'approvedByDirector', 'validatedDirectorAt', 'releaseGuideNumber',
+          'returnDueAt', 'extinguishProcessId', 'extinguishedProcessNumber', 'nextActiveProcessNumber',
+          'exitChecklist', 'escapeData', 'deathData', 'licenseData', 'stageHistory'
         ]) &&
         isValidId(data.releaseId) &&
         data.releaseId == releaseId &&
         isValidId(data.inmateId) &&
         isValidProvince(data.provinceId) &&
         isValidId(data.establishmentId) &&
-        data.reason in ['CUMPRIMENTO_PENA', 'LIBERDADE_CONDICIONAL', 'LIBERDADE_PROVISORIA', 'ABSOLVICAO', 'INDULTO', 'OBITO', 'EVASAO', 'TRANSFERENCIA'];
+        data.reason in [
+          'CUMPRIMENTO_PENA', 'LIBERDADE_CONDICIONAL', 'LIBERDADE_PROVISORIA',
+          'ABSOLVICAO', 'INDULTO', 'PAGAMENTO_MULTA', 'EXPULSAO_JUDICIAL',
+          'PASSE_EXTRAPENAL', 'OBITO', 'EVASAO', 'TRANSFERENCIA'
+        ] &&
+        (!('resultingStatus' in data) || data.resultingStatus in [
+          'LIBERTADO', 'FALECIDO', 'EVADIDO', 'TRANSFERIDO',
+          'EM_PASSE_EXTRAPENAL', 'PENDENTE_ASSINATURA', 'MANTIDO_OUTRO_PROCESSO'
+        ]) &&
+        (!('returnDueAt' in data) || (data.returnDueAt is string && data.returnDueAt.size() <= 64)) &&
+        (!('extinguishProcessId' in data) || isValidId(data.extinguishProcessId));
     }
 
     function isValidTransition(data, transitionId) {
@@ -328,7 +376,10 @@ service cloud.firestore {
         isValidId(data.inmateId) &&
         isValidProvince(data.originProvinceId) &&
         isValidProvince(data.destinationProvinceId) &&
-        data.status in ['PENDENTE', 'AUTORIZADO_CENTRAL', 'EM_TRANSITO', 'CONCLUIDO', 'REJEITADO'];
+        data.status in [
+          'PENDENTE', 'AUTORIZADO_CENTRAL', 'AUTORIZADA',
+          'GUIA_EMITIDA', 'EM_TRANSITO', 'CONCLUIDO', 'REJEITADO'
+        ];
     }
 
     function isValidVisitor(data, visitorId) {
@@ -448,6 +499,9 @@ service cloud.firestore {
       allow update: if isValidId(inmateId) && isVerifiedUser() && isValidInmate(incoming(), inmateId) &&
         incoming().inmateId == existing().inmateId &&
         incoming().provinceId == existing().provinceId &&
+        existing().currentStatus != 'FALECIDO' &&
+        (!('custodyState' in existing()) || existing().custodyState != 'FALECIDO') &&
+        (!('isTerminalClosure' in existing()) || existing().isTerminalClosure == false) &&
         (!('version' in existing()) || incoming().version == existing().version + 1) && (
           isAdmin() || (
             isActivePnapUser() &&
@@ -521,7 +575,8 @@ service cloud.firestore {
           'establishmentId', 'establishmentName', 'pavilionName', 'cellCode', 'processNumber',
           'legalStatus', 'crimeCategory', 'penalCodeArticle', 'parentName', 'emergencyContactName',
           'emergencyPhone', 'neighborhood', 'photoUrl', 'lastUpdated', 'custodyStatus',
-          'custodyState', 'version', 'visitorKeywords', 'searchText'
+          'custodyState', 'version', 'visitorKeywords', 'searchText',
+          'lastExitModality', 'passDueAt', 'reentryCount', 'activeProcessesCount'
         ]);
       allow delete: if false;
     }
@@ -635,6 +690,15 @@ service cloud.firestore {
         (getUserRole() == 'PROVINCIAL_COMMAND' || getUserRole() == 'AUDITOR_INSPECTOR') &&
         resource.data.userScopeProvince == getUserProvince()
       );
+      allow create, update, delete: if false;
+    }
+
+    // 21. External Conductions & Escorts (Backend Admin SDK Transactional Only)
+    match /pnap_conducoes_externas/{conducaoId} {
+      allow get: if isValidId(conducaoId) && (
+        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+      );
+      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
       allow create, update, delete: if false;
     }
   }

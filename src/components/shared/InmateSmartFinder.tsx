@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { NationalInmateIndexItem, PnapUser, ProvinceId } from '../../types/pnap';
 import { NATIONAL_INMATE_INDEX, PROVINCES_DATA } from '../../data/mockPnapData';
 import { pnapStore } from '../../services/pnapStore';
@@ -6,11 +6,24 @@ import { fetchNationalIndexViaApi } from '../../services/apiClient';
 import {
   filterAndRankNationalIndex,
   inmateToNationalIndexItem,
+  isPassOverdue,
   resolveIndexCustodyState,
   type SearchCategory,
   type SearchCustodyScope
 } from '../../utils/inmateSearch';
-import { Search, UserCheck, AlertCircle, X, MapPin, Phone, Users } from 'lucide-react';
+import {
+  Search,
+  UserCheck,
+  AlertCircle,
+  X,
+  MapPin,
+  Phone,
+  Users,
+  Lock,
+  CheckCircle,
+  Maximize2,
+  Send
+} from 'lucide-react';
 
 interface InmateSmartFinderProps {
   currentUser: PnapUser;
@@ -25,6 +38,11 @@ interface InmateSmartFinderProps {
   emptyHint?: string;
   showFilters?: boolean;
   maxResults?: number;
+  floatingDropdown?: boolean;
+  showJurisdictionStatus?: boolean;
+  inputRef?: React.RefObject<HTMLInputElement | null>;
+  onRequestTransfer?: (item: NationalInmateIndexItem) => void;
+  onExpandFullSearch?: (currentQuery: string) => void;
 }
 
 const FILTER_CHIPS: Array<{ id: SearchCategory; label: string }> = [
@@ -48,6 +66,10 @@ function getCustodyBadgeClass(state: string): string {
       return 'bg-blue-950 text-blue-300 border-blue-700';
     case 'EVADIDO':
       return 'bg-rose-950 text-rose-300 border-rose-700';
+    case 'EM_PASSE_EXTRAPENAL':
+      return 'bg-amber-950 text-amber-300 border-amber-700';
+    case 'NAO_RETORNADO_PASSE':
+      return 'bg-orange-950 text-orange-300 border-orange-600';
     case 'FALECIDO':
       return 'bg-slate-900 text-slate-300 border-slate-700';
     case 'EM_TRANSITO_TRANSFERENCIA':
@@ -69,7 +91,12 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
   placeholder = 'Procurar por matrícula, nome, BI, parente, tel, cela, processo ou visitante...',
   emptyHint = 'Nenhum recluso encontrado para este critério.',
   showFilters = true,
-  maxResults = 12
+  maxResults = 12,
+  floatingDropdown = false,
+  showJurisdictionStatus = false,
+  inputRef,
+  onRequestTransfer,
+  onExpandFullSearch
 }) => {
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<SearchCategory>('all');
@@ -77,10 +104,32 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
   const [apiResults, setApiResults] = useState<NationalInmateIndexItem[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [isFocused, setIsFocused] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     return pnapStore.subscribe(() => setStoreTick((t) => t + 1));
   }, []);
+
+  useEffect(() => {
+    if (!floatingDropdown) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setIsFocused(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFocused(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [floatingDropdown]);
 
   useEffect(() => {
     if (!apiActive) {
@@ -224,29 +273,22 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
     );
   }
 
-  return (
-    <div className="space-y-2">
-      <div className="relative">
-        <Search className="w-4 h-4 text-blue-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="text"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={placeholder}
-          aria-label="Pesquisar Ficha Única"
-          className="w-full bg-[#0b192c] border border-blue-800/80 rounded-xl pl-9 pr-14 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-400"
-        />
-        {query && (
-          <button
-            type="button"
-            onClick={() => setQuery('')}
-            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 hover:text-white cursor-pointer"
-          >
-            Limpar
-          </button>
-        )}
-      </div>
+  const hasDirectJurisdiction = (item: NationalInmateIndexItem) => {
+    if (currentUser.assignments.role === 'CENTRAL_ADMIN') return true;
+    if (
+      currentUser.assignments.role === 'AUDITOR_INSPECTOR' &&
+      currentUser.assignments.assignedProvinceId === 'all'
+    ) {
+      return true;
+    }
+    return item.provinceId === currentUser.assignments.assignedProvinceId;
+  };
 
+  const showFloatingPanel =
+    !floatingDropdown || isFocused || query.trim().length > 0 || category !== 'all';
+
+  const resultsSection = (
+    <>
       {showFilters && (
         <div className="flex items-center gap-1 overflow-x-auto pb-1 scrollbar-none">
           {FILTER_CHIPS.map((chip) => (
@@ -283,17 +325,27 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
           {emptyHint}
         </div>
       ) : (
-        <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+        <div
+          className={`space-y-1.5 overflow-y-auto pr-0.5 ${
+            floatingDropdown ? 'max-h-72' : 'max-h-56'
+          }`}
+        >
           {visibleResults.map((item) => {
             const custodyState = resolveIndexCustodyState(item);
+            const directAccess = hasDirectJurisdiction(item);
             return (
-              <button
+              <div
                 key={item.inmateId}
-                type="button"
-                onClick={() => onSelect(item)}
-                className="w-full text-left bg-[#0b192c] hover:bg-[#132847] border border-blue-900/60 hover:border-blue-500/70 p-2.5 rounded-xl flex items-center justify-between gap-2 transition-all cursor-pointer"
+                className="w-full text-left bg-[#0b192c] hover:bg-[#132847] border border-blue-900/60 hover:border-blue-500/70 p-2.5 rounded-xl flex items-center justify-between gap-2 transition-all"
               >
-                <div className="flex items-center gap-2.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsFocused(false);
+                    onSelect(item);
+                  }}
+                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                >
                   {item.photoUrl ? (
                     <img
                       src={item.photoUrl}
@@ -341,9 +393,21 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
                       </div>
                     )}
                   </div>
-                </div>
+                </button>
 
                 <div className="flex flex-col items-end gap-1 shrink-0">
+                  {showJurisdictionStatus &&
+                    (directAccess ? (
+                      <span className="text-[9px] text-blue-300 font-semibold flex items-center gap-0.5">
+                        <CheckCircle className="w-2.5 h-2.5 text-emerald-400" />
+                        {item.provinceName}
+                      </span>
+                    ) : (
+                      <span className="text-[9px] text-purple-300 font-semibold flex items-center gap-0.5">
+                        <Lock className="w-2.5 h-2.5 text-purple-400" />
+                        {item.provinceName}
+                      </span>
+                    ))}
                   <span
                     className={`text-[9px] font-bold px-2 py-0.5 rounded-full border ${getCustodyBadgeClass(
                       custodyState
@@ -351,14 +415,125 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
                   >
                     {custodyState}
                   </span>
-                  <span className="text-[9px] text-amber-300 font-semibold">
-                    {item.legalStatus}
-                  </span>
+                  {(custodyState === 'EM_PASSE_EXTRAPENAL' || custodyState === 'NAO_RETORNADO_PASSE') &&
+                    item.passDueAt && (
+                      <span
+                        className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                          isPassOverdue(item.passDueAt)
+                            ? 'bg-orange-950 text-orange-300 border-orange-600'
+                            : 'bg-amber-950/70 text-amber-200 border-amber-800'
+                        }`}
+                      >
+                        {isPassOverdue(item.passDueAt) ? 'PASSE VENCIDO' : `Até ${item.passDueAt.split('T')[0]}`}
+                      </span>
+                    )}
+                  {(item.reentryCount || 0) > 0 && (
+                    <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-900 text-blue-300 border border-blue-800">
+                      Ciclo #{(item.reentryCount || 0) + 1}
+                    </span>
+                  )}
+                  {showJurisdictionStatus && !directAccess && custodyState !== 'FALECIDO' && onRequestTransfer ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsFocused(false);
+                        onRequestTransfer(item);
+                      }}
+                      className="text-[9px] font-semibold bg-purple-700 hover:bg-purple-600 text-white px-2 py-0.5 rounded flex items-center gap-1 cursor-pointer"
+                    >
+                      <Send className="w-2.5 h-2.5" />
+                      Transferência
+                    </button>
+                  ) : (
+                    <span className="text-[9px] text-amber-300 font-semibold">
+                      {item.legalStatus}
+                    </span>
+                  )}
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>
+      )}
+
+      {floatingDropdown && onExpandFullSearch && (
+        <div className="pt-1 border-t border-blue-900/60 flex items-center justify-between text-[10px]">
+          <span className="text-slate-400">
+            {visibleResults.length} resultado(s) rápidos · Índice federado 21 províncias
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setIsFocused(false);
+              onExpandFullSearch(query);
+            }}
+            className="text-blue-300 hover:text-white font-semibold flex items-center gap-1 cursor-pointer"
+          >
+            <Maximize2 className="w-3 h-3" />
+            <span>Vista Completa</span>
+          </button>
+        </div>
+      )}
+    </>
+  );
+
+  return (
+    <div ref={containerRef} className={floatingDropdown ? 'relative w-full z-30' : 'space-y-2'}>
+      <div className="relative flex items-center gap-1.5">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-blue-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            ref={inputRef}
+            type="text"
+            value={query}
+            onFocus={() => setIsFocused(true)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              if (floatingDropdown) setIsFocused(true);
+            }}
+            placeholder={placeholder}
+            aria-label="Pesquisar Ficha Única"
+            className={`w-full bg-[#0b192c] border border-blue-800/80 pl-9 ${
+              query ? 'pr-16' : 'pr-3'
+            } ${
+              floatingDropdown ? 'py-2.5 rounded-2xl shadow-lg' : 'py-2 rounded-xl'
+            } text-xs text-white placeholder:text-slate-400 focus:outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-500/30`}
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 hover:text-white cursor-pointer"
+            >
+              Limpar
+            </button>
+          )}
+        </div>
+
+        {floatingDropdown && onExpandFullSearch && (
+          <button
+            type="button"
+            onClick={() => {
+              setIsFocused(false);
+              onExpandFullSearch(query);
+            }}
+            title="Abrir Índice Nacional Completo"
+            className="shrink-0 bg-[#0b192c] hover:bg-[#132847] border border-blue-800/80 text-blue-300 hover:text-white rounded-2xl px-3 py-2.5 text-xs font-semibold flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Índice</span>
+          </button>
+        )}
+      </div>
+
+      {floatingDropdown ? (
+        showFloatingPanel && (
+          <div className="absolute left-0 right-0 top-full mt-1.5 bg-[#081526]/95 backdrop-blur-md border border-blue-700/80 rounded-2xl shadow-2xl p-2.5 space-y-2 z-40">
+            {resultsSection}
+          </div>
+        )
+      ) : (
+        resultsSection
       )}
     </div>
   );

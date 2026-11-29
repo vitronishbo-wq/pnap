@@ -1,20 +1,32 @@
 import type { EstablishmentProfile } from '../src/types/pnap';
+import { resolveBlockCrimeFamily, resolvePavilionTipo } from '../src/utils/internalMovementEngine';
 
 export function computeStructureCapacities(establishment: EstablishmentProfile): EstablishmentProfile {
   let estTotal = 0;
   const updatedPavilions = (establishment.pavilions || []).map((pav) => {
     let pavTotal = 0;
     const updatedBlocks = (pav.blocks || []).map((blk) => {
-      const blkTotal = (blk.cells || []).reduce((acc, c) => acc + (Number(c.capacity) || 0), 0);
+      const normalizedCells = (blk.cells || []).map((c) => ({
+        ...c,
+        capacity: Math.max(0, Number(c.capacity) || 0),
+        currentOccupants: Math.max(0, Number(c.currentOccupants) || 0),
+        inmateIds: Array.isArray(c.inmateIds) ? c.inmateIds : []
+      }));
+      const blkTotal = normalizedCells.reduce((acc, c) => acc + c.capacity, 0);
       pavTotal += blkTotal;
       return {
         ...blk,
+        blocoFamiliaDelitiva: blk.blocoFamiliaDelitiva || resolveBlockCrimeFamily(blk),
+        cells: normalizedCells,
         calculatedCapacity: blkTotal
       };
     });
     estTotal += pavTotal;
     return {
       ...pav,
+      pavilhaoTipo: pav.pavilhaoTipo || resolvePavilionTipo(pav),
+      genderScope: pav.genderScope || 'MISTO',
+      allowedLegalStatus: pav.allowedLegalStatus || 'MISTO',
       blocks: updatedBlocks,
       calculatedCapacity: pavTotal
     };
@@ -22,6 +34,7 @@ export function computeStructureCapacities(establishment: EstablishmentProfile):
 
   return {
     ...establishment,
+    genderPolicy: establishment.genderPolicy || 'MISTO',
     pavilions: updatedPavilions,
     totalCapacity: estTotal > 0 ? estTotal : Number(establishment.totalCapacity) || 0
   };

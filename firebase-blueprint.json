@@ -174,6 +174,9 @@
             "ATIVO_NA_UNIDADE",
             "EM_DILIGENCIA_EXTERNA",
             "HOSPITALIZADO_EXTERNO",
+            "EM_ATIVIDADE_PRODUTIVA_EXTERNA",
+            "EM_PASSE_EXTRAPENAL",
+            "NAO_RETORNADO_PASSE",
             "EM_TRANSITO_TRANSFERENCIA",
             "LIBERTADO",
             "EVADIDO",
@@ -220,6 +223,9 @@
             "ATIVO_NA_UNIDADE",
             "EM_DILIGENCIA_EXTERNA",
             "HOSPITALIZADO_EXTERNO",
+            "EM_ATIVIDADE_PRODUTIVA_EXTERNA",
+            "EM_PASSE_EXTRAPENAL",
+            "NAO_RETORNADO_PASSE",
             "EM_TRANSITO_TRANSFERENCIA",
             "LIBERTADO",
             "EVADIDO",
@@ -254,6 +260,87 @@
           "type": "array",
           "maxItems": 200,
           "description": "Histórico de entradas de visitantes na portaria armazenado diretamente na FUR."
+        },
+        "admissionCycles": {
+          "type": "array",
+          "maxItems": 100,
+          "description": "Histórico imutável de ciclos de internamento vitalícios na mesma FUR."
+        },
+        "reentryCount": {
+          "type": "integer"
+        },
+        "lastExitModality": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastExitDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastExitDocumentNumber": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "activePass": {
+          "type": "object",
+          "description": "Dados do passe extrapenal / licença de saída ativa ou em atraso vinculada à FUR."
+        },
+        "pendingExitLicense": {
+          "type": "object",
+          "description": "Pedido de Licença de Saída a aguardar despacho do Diretor do Estabelecimento."
+        },
+        "exitLicenseHistory": {
+          "type": "array",
+          "maxItems": 200,
+          "description": "Histórico anual e vitalício de licenças de saída (para controlo de cotas anuais de 5x/60d)."
+        },
+        "licenseRevocationBanUntil": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "licenseRevocationBanReason": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "judicialRecidivismStatus": {
+          "type": "string",
+          "enum": [
+            "NAO_APLICAVEL",
+            "PRIMARIO",
+            "REINCIDENCIA_DECLARADA_SENTENCA",
+            "REINTERNAMENTO_OPERACIONAL_SEM_DECLARACAO"
+          ]
+        },
+        "deceasedConfirmedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "deceasedCertificateNumber": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "isTerminalClosure": {
+          "type": "boolean"
+        },
+        "postEscapeLicenseBlockedUntilCouncil": {
+          "type": "boolean",
+          "description": "Bloqueia licenças de saída após evasão até deliberação expressa do Conselho Técnico."
+        },
+        "lastLiquidation": {
+          "type": "object",
+          "description": "Último recálculo matemático da liquidação de pena após recaptura (desconto de dias em fuga)."
+        },
+        "lastRecaptureData": {
+          "type": "object",
+          "description": "Dados estruturados dos Blocos A/B/C da última recaptura ou apresentação de evadido."
+        },
+        "lastRecaptureDocuments": {
+          "type": "object",
+          "description": "Referências e resumo do pacote oficial de 4 documentos gerados na recaptura."
+        },
+        "activeExternalConductionId": {
+          "type": "string",
+          "maxLength": 128
         }
       },
       "required": ["inmateId", "provinceId", "establishmentId", "currentStatus"]
@@ -302,6 +389,112 @@
         },
         "isActive": {
           "type": "boolean"
+        },
+        "suspendedForParole": {
+          "type": "boolean"
+        },
+        "paroleAlvaraNumber": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "paroleDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "revokedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "revocationOrderNumber": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "judicialRecidivismDeclared": {
+          "type": "boolean"
+        },
+        "cycleId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "twoThirdsDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "quarterSentenceDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "processPhaseStatus": {
+          "type": "string",
+          "enum": [
+            "PREVENTIVO_INSTRUCAO",
+            "PREVENTIVO_PRONUNCIA",
+            "PREVENTIVO_JULGAMENTO",
+            "PREVENTIVO_RECURSO",
+            "CONDENADO_ATIVO",
+            "ABSORVIDO_CUMULO",
+            "SUSPENSO_EVASAO"
+          ]
+        },
+        "initialDetentionDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "especialComplexidade": {
+          "type": "boolean"
+        },
+        "maxAbstractPenaltyYears": {
+          "type": "number"
+        },
+        "complexityDispatchRef": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "maintenanceDispatchRef": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "excessJudgeDecisionRef": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "crimeInadmissivelLc": {
+          "type": "boolean"
+        },
+        "crimeGraveTwoThirds": {
+          "type": "boolean"
+        },
+        "totalSentenceDays": {
+          "type": "integer"
+        },
+        "diasDetracao": {
+          "type": "integer"
+        },
+        "detractionIntervals": {
+          "type": "array",
+          "maxItems": 100
+        },
+        "diasFuga": {
+          "type": "integer"
+        },
+        "escapeIntervals": {
+          "type": "array",
+          "maxItems": 50
+        },
+        "diasPerdao": {
+          "type": "integer"
+        },
+        "cumuloTargetProcessId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "absorbedProcessIds": {
+          "type": "array",
+          "maxItems": 50
+        },
+        "escapePausedAt": {
+          "type": "string",
+          "maxLength": 64
         },
         "updatedAt": {
           "type": "string",
@@ -395,6 +588,14 @@
             "RETORNO_DILIGENCIA",
             "HOSPITALIZACAO_EXTERNA",
             "RETORNO_HOSPITAL",
+            "SAIDA_PASSE_EXTRAPENAL",
+            "RETORNO_PASSE_NO_PRAZO",
+            "RETORNO_PASSE_ATRASO_JUSTIFICADO",
+            "MARCACAO_NAO_REGRESSO_PASSE",
+            "APRESENTACAO_VOLUNTARIA_PASSE",
+            "CAPTURA_NAO_REGRESSO_PASSE",
+            "REINTERNAMENTO_POS_LIBERTACAO",
+            "REVOGACAO_LIBERDADE_CONDICIONAL",
             "TRANSFERENCIA_DESPACHO",
             "TRANSFERENCIA_RECEPCAO",
             "RECAPTURA",
@@ -491,6 +692,9 @@
             "ATIVO_NA_UNIDADE",
             "EM_DILIGENCIA_EXTERNA",
             "HOSPITALIZADO_EXTERNO",
+            "EM_ATIVIDADE_PRODUTIVA_EXTERNA",
+            "EM_PASSE_EXTRAPENAL",
+            "NAO_RETORNADO_PASSE",
             "EM_TRANSITO_TRANSFERENCIA",
             "LIBERTADO",
             "EVADIDO",
@@ -508,6 +712,20 @@
         "searchText": {
           "type": "string",
           "maxLength": 1500
+        },
+        "lastExitModality": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "passDueAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "reentryCount": {
+          "type": "integer"
+        },
+        "activeProcessesCount": {
+          "type": "integer"
         }
       },
       "required": ["inmateId", "matricula", "fullName", "provinceId", "establishmentId", "legalStatus"]
@@ -579,6 +797,9 @@
             "LIBERDADE_PROVISORIA",
             "ABSOLVICAO",
             "INDULTO",
+            "PAGAMENTO_MULTA",
+            "EXPULSAO_JUDICIAL",
+            "PASSE_EXTRAPENAL",
             "OBITO",
             "EVASAO",
             "TRANSFERENCIA"
@@ -586,7 +807,72 @@
         },
         "resultingStatus": {
           "type": "string",
-          "enum": ["LIBERTADO", "FALECIDO", "EVADIDO", "TRANSFERIDO"]
+          "enum": [
+            "LIBERTADO",
+            "FALECIDO",
+            "EVADIDO",
+            "TRANSFERIDO",
+            "EM_PASSE_EXTRAPENAL",
+            "MANTIDO_OUTRO_PROCESSO",
+            "PENDENTE_ASSINATURA"
+          ]
+        },
+        "returnDueAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "extinguishProcessId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "licenseData": {
+          "type": "object",
+          "description": "Dados estruturados da Licença de Saída (Lei n.º 8/08, Art. 72.º–76.º)."
+        },
+        "workflowStage": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "releaseGuideNumber": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "extinguishedProcessNumber": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "nextActiveProcessNumber": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "instructedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "instructedByName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "instructedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "validatedDirectorAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "exitChecklist": {
+          "type": "object"
+        },
+        "escapeData": {
+          "type": "object"
+        },
+        "deathData": {
+          "type": "object"
+        },
+        "stageHistory": {
+          "type": "array",
+          "maxItems": 40
         }
       },
       "required": ["releaseId", "inmateId", "provinceId", "establishmentId", "reason"]
@@ -652,11 +938,27 @@
         },
         "status": {
           "type": "string",
-          "enum": ["PENDENTE", "AUTORIZADO_CENTRAL", "EM_TRANSITO", "CONCLUIDO", "REJEITADO"]
+          "enum": [
+            "PENDENTE",
+            "AUTORIZADO_CENTRAL",
+            "AUTORIZADA",
+            "GUIA_EMITIDA",
+            "EM_TRANSITO",
+            "CONCLUIDO",
+            "REJEITADO"
+          ]
         },
         "stage": {
           "type": "string",
-          "enum": ["DISPATCHED", "RECEIVED", "CANCELLED"]
+          "enum": [
+            "REQUESTED",
+            "APPROVED",
+            "MARCHING_ORDER_ISSUED",
+            "DISPATCHED",
+            "RECEIVED",
+            "REJECTED",
+            "CANCELLED"
+          ]
         }
       },
       "required": ["transferId", "inmateId", "originProvinceId", "destinationProvinceId", "status"]
@@ -708,6 +1010,38 @@
         "jurisdictionStatus": {
           "type": "string",
           "enum": ["AUTHORIZED", "CROSS_PROVINCE_QUERY", "BLOCKED_ATTEMPT"]
+        },
+        "furId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "internamentoId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "epId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "fromStatus": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "toStatus": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "event": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "actorUserId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "docRef": {
+          "type": "string",
+          "maxLength": 200
         }
       },
       "required": ["eventId", "timestamp", "userId", "userRole", "userScopeProvince", "action", "jurisdictionStatus"]
@@ -808,6 +1142,76 @@
         }
       },
       "required": ["visitId", "visitorId", "inmateId", "provinceId", "establishmentId", "date", "inspectionPassed"]
+    },
+    "ConducaoExterna": {
+      "title": "ConducaoExterna",
+      "description": "Ordem de condução externa e escolta penitenciária vinculada à FUR (Lei n.º 8/08, Art. 22.º–23.º).",
+      "type": "object",
+      "properties": {
+        "conducaoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "furId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "furIds": {
+          "type": "array",
+          "maxItems": 40
+        },
+        "internamentoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "provinceId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "establishmentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "tipo": {
+          "type": "string",
+          "enum": [
+            "DILIGENCIA_JUDICIAL",
+            "SAUDE_EXTERNA",
+            "ATO_CIVIL_URGENTE",
+            "TRABALHO_EXTERNO_CUSTODIA"
+          ]
+        },
+        "urgencia": {
+          "type": "boolean"
+        },
+        "destinoEntidade": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "nivelRiscoEscolta": {
+          "type": "string",
+          "enum": ["BAIXO", "MEDIO", "ALTO_DESP"]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "RASCUNHO",
+            "AUTORIZADA",
+            "EM_CONDUCAO",
+            "INTERNADO_HOSPITAL",
+            "CONCLUIDA",
+            "EVADIDO_PERCURSO",
+            "CANCELADA"
+          ]
+        }
+      },
+      "required": ["conducaoId", "furId", "internamentoId", "provinceId", "establishmentId", "tipo", "status"]
     }
   },
   "firestore": {
@@ -882,6 +1286,10 @@
     "/pnap_audit_logs/{eventId}": {
       "schema": { "$ref": "#/entities/AuditLogEvent" },
       "description": "Trilha imutável de auditoria RBAC escrita exclusivamente pelo Backend Admin SDK."
+    },
+    "/pnap_conducoes_externas/{conducaoId}": {
+      "schema": { "$ref": "#/entities/ConducaoExterna" },
+      "description": "Conduções externas, escoltas, baixas hospitalares e retornos na Portaria."
     }
   }
 }
