@@ -64,12 +64,31 @@ service cloud.firestore {
       return getUserDoc().assignments.role;
     }
 
+    function hasUserEstablishment() {
+      return 'assignedEstablishmentId' in getUserDoc().assignments &&
+        getUserDoc().assignments.assignedEstablishmentId is string &&
+        getUserDoc().assignments.assignedEstablishmentId.size() > 0;
+    }
+
+    function getUserEstablishment() {
+      return getUserDoc().assignments.assignedEstablishmentId;
+    }
+
+    function matchesUnitScope(provinceId, estId) {
+      return isActivePnapUser() &&
+        provinceId == getUserProvince() && (
+          (!hasUserEstablishment() && getUserRole() in ['PROVINCIAL_COMMAND', 'AUDITOR_INSPECTOR']) ||
+          (hasUserEstablishment() && estId == getUserEstablishment())
+        );
+    }
+
     function isHealthSpecialist() {
       return isVerifiedUser() && isActivePnapUser() && getUserRole() == 'HEALTH_SPECIALIST';
     }
 
-    function matchesHealthScope(provinceId) {
-      return getUserProvince() == 'all' || getUserProvince() == provinceId;
+    function matchesHealthScope(provinceId, estId) {
+      return (getUserProvince() == 'all' || getUserProvince() == provinceId) &&
+        (!hasUserEstablishment() || estId == getUserEstablishment());
     }
 
     function isGlobalAuditor() {
@@ -96,32 +115,6 @@ service cloud.firestore {
         'REHABILITATION',
         'GATE_SECURITY',
         'AUDITOR_INSPECTOR'
-      ];
-    }
-
-    function isValidCustodyState(state) {
-      return state is string && state in [
-        'PRE_ADMISSAO',
-        'ATIVO_NA_UNIDADE',
-        'EM_DILIGENCIA_EXTERNA',
-        'HOSPITALIZADO_EXTERNO',
-        'EM_ATIVIDADE_PRODUTIVA_EXTERNA',
-        'EM_PASSE_EXTRAPENAL',
-        'NAO_RETORNADO_PASSE',
-        'EM_TRANSITO_TRANSFERENCIA',
-        'LIBERTADO',
-        'EVADIDO',
-        'FALECIDO'
-      ];
-    }
-
-    function isValidConsolidatedLegalStatus(status) {
-      return status is string && status in [
-        'PREVENTIVO',
-        'CONDENADO',
-        'RECORRENTE',
-        'TRANSITO_EM_JULGADO',
-        'EXTINTO'
       ];
     }
 
@@ -181,62 +174,6 @@ service cloud.firestore {
         data.provisioningStatus in ['DRAFT', 'HOMOLOGATED'];
     }
 
-    function isValidInmate(data, inmateId) {
-      return data.keys().hasAll(['inmateId', 'provinceId', 'establishmentId', 'currentStatus']) &&
-        data.keys().hasOnly([
-          'inmateId', 'provinceId', 'establishmentId', 'pavilionId', 'blockId', 'cellId',
-          'profile', 'admission', 'legal', 'health', 'rehabilitation', 'disciplinary',
-          'incidents', 'postInstitutional', 'documents', 'visitors', 'visits', 'currentStatus',
-          'version', 'custodyState', 'consolidatedLegalStatus', 'activeProcessesCount',
-          'identityLockKey', 'healthAlerts', 'pendingTransferId', 'activeExternalConductionId',
-          'lastMovementAt', 'updatedAt', 'updatedBy', 'admissionCycles', 'reentryCount',
-          'lastExitModality', 'lastExitDate', 'lastExitDocumentNumber', 'activePass',
-          'pendingExitLicense', 'exitLicenseHistory', 'licenseRevocationBanUntil',
-          'licenseRevocationBanReason', 'postEscapeLicenseBlockedUntilCouncil',
-          'lastLiquidation', 'lastRecaptureData', 'lastRecaptureDocuments',
-          'judicialRecidivismStatus', 'deceasedConfirmedAt', 'deceasedCertificateNumber',
-          'isTerminalClosure'
-        ]) &&
-        isValidId(data.inmateId) &&
-        data.inmateId == inmateId &&
-        isValidProvince(data.provinceId) &&
-        isValidId(data.establishmentId) &&
-        data.currentStatus in ['ATIVO', 'TRANSFERIDO', 'LIBERTADO', 'EVADIDO', 'FALECIDO'] &&
-        (!('custodyState' in data) || isValidCustodyState(data.custodyState)) &&
-        (!('consolidatedLegalStatus' in data) || isValidConsolidatedLegalStatus(data.consolidatedLegalStatus)) &&
-        (!('activeProcessesCount' in data) || (data.activeProcessesCount is int && data.activeProcessesCount >= 0)) &&
-        (!('version' in data) || (data.version is int && data.version >= 1)) &&
-        (!('identityLockKey' in data) || isValidId(data.identityLockKey)) &&
-        (!('pendingTransferId' in data) || isValidId(data.pendingTransferId)) &&
-        (!('activeExternalConductionId' in data) || isValidId(data.activeExternalConductionId)) &&
-        (!('healthAlerts' in data) || (data.healthAlerts is map && data.healthAlerts.keys().size() <= 12)) &&
-        (!('visitors' in data) || (data.visitors is list && data.visitors.size() <= 100)) &&
-        (!('visits' in data) || (data.visits is list && data.visits.size() <= 200)) &&
-        (!('lastMovementAt' in data) || (data.lastMovementAt is string && data.lastMovementAt.size() <= 64)) &&
-        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
-        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200)) &&
-        (!('admissionCycles' in data) || (data.admissionCycles is list && data.admissionCycles.size() <= 100)) &&
-        (!('reentryCount' in data) || (data.reentryCount is int && data.reentryCount >= 0)) &&
-        (!('lastExitModality' in data) || (data.lastExitModality is string && data.lastExitModality.size() <= 64)) &&
-        (!('lastExitDate' in data) || (data.lastExitDate is string && data.lastExitDate.size() <= 64)) &&
-        (!('lastExitDocumentNumber' in data) || (data.lastExitDocumentNumber is string && data.lastExitDocumentNumber.size() <= 128)) &&
-        (!('activePass' in data) || (data.activePass is map && data.activePass.keys().size() <= 24)) &&
-        (!('pendingExitLicense' in data) || (data.pendingExitLicense is map && data.pendingExitLicense.keys().size() <= 24)) &&
-        (!('exitLicenseHistory' in data) || (data.exitLicenseHistory is list && data.exitLicenseHistory.size() <= 200)) &&
-        (!('licenseRevocationBanUntil' in data) || (data.licenseRevocationBanUntil is string && data.licenseRevocationBanUntil.size() <= 64)) &&
-        (!('licenseRevocationBanReason' in data) || (data.licenseRevocationBanReason is string && data.licenseRevocationBanReason.size() <= 400)) &&
-        (!('postEscapeLicenseBlockedUntilCouncil' in data) || data.postEscapeLicenseBlockedUntilCouncil is bool) &&
-        (!('lastLiquidation' in data) || (data.lastLiquidation is map && data.lastLiquidation.keys().size() <= 20)) &&
-        (!('lastRecaptureData' in data) || (data.lastRecaptureData is map && data.lastRecaptureData.keys().size() <= 30)) &&
-        (!('lastRecaptureDocuments' in data) || (data.lastRecaptureDocuments is map && data.lastRecaptureDocuments.keys().size() <= 20)) &&
-        (!('judicialRecidivismStatus' in data) || data.judicialRecidivismStatus in [
-          'NAO_APLICAVEL', 'PRIMARIO', 'REINCIDENCIA_DECLARADA_SENTENCA', 'REINTERNAMENTO_OPERACIONAL_SEM_DECLARACAO'
-        ]) &&
-        (!('deceasedConfirmedAt' in data) || (data.deceasedConfirmedAt is string && data.deceasedConfirmedAt.size() <= 64)) &&
-        (!('deceasedCertificateNumber' in data) || (data.deceasedCertificateNumber is string && data.deceasedCertificateNumber.size() <= 128)) &&
-        (!('isTerminalClosure' in data) || data.isTerminalClosure is bool);
-    }
-
     function isValidHealthRecord(data, inmateId, recordId) {
       return data.keys().hasAll([
           'recordId', 'inmateId', 'provinceId', 'establishmentId',
@@ -276,144 +213,6 @@ service cloud.firestore {
         (data.items.size() == 0 || data.items[0] is map) &&
         data.updatedAt is string && data.updatedAt.size() <= 64 &&
         (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
-    }
-
-    function isValidNationalIndex(data, inmateId) {
-      return data.keys().hasAll(['inmateId', 'matricula', 'fullName', 'provinceId', 'establishmentId', 'legalStatus']) &&
-        data.keys().hasOnly([
-          'inmateId', 'matricula', 'fullName', 'alias', 'biNumber', 'provinceId', 'provinceName',
-          'establishmentId', 'establishmentName', 'pavilionName', 'cellCode', 'processNumber',
-          'legalStatus', 'crimeCategory', 'penalCodeArticle', 'parentName', 'emergencyContactName',
-          'emergencyPhone', 'neighborhood', 'photoUrl', 'lastUpdated', 'custodyStatus',
-          'custodyState', 'version', 'visitorKeywords', 'searchText',
-          'lastExitModality', 'passDueAt', 'reentryCount', 'activeProcessesCount'
-        ]) &&
-        isValidId(data.inmateId) &&
-        data.inmateId == inmateId &&
-        data.matricula is string && data.matricula.size() >= 1 && data.matricula.size() <= 64 &&
-        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 200 &&
-        isValidProvince(data.provinceId) &&
-        isValidId(data.establishmentId) &&
-        data.legalStatus in ['PREVENTIVO', 'CONDENADO', 'RECORRENTE', 'TRANSITO_EM_JULGADO'] &&
-        (!('custodyState' in data) || isValidCustodyState(data.custodyState)) &&
-        (!('version' in data) || (data.version is int && data.version >= 1)) &&
-        (!('processNumber' in data) || (data.processNumber is string && data.processNumber.size() <= 100)) &&
-        (!('visitorKeywords' in data) || (data.visitorKeywords is string && data.visitorKeywords.size() <= 600)) &&
-        (!('searchText' in data) || (data.searchText is string && data.searchText.size() <= 1500)) &&
-        (!('lastExitModality' in data) || (data.lastExitModality is string && data.lastExitModality.size() <= 64)) &&
-        (!('passDueAt' in data) || (data.passDueAt is string && data.passDueAt.size() <= 64)) &&
-        (!('reentryCount' in data) || (data.reentryCount is int && data.reentryCount >= 0)) &&
-        (!('activeProcessesCount' in data) || (data.activeProcessesCount is int && data.activeProcessesCount >= 0));
-    }
-
-    function isValidAdmission(data, admissionId) {
-      return data.keys().hasAll(['admissionId', 'inmateId', 'provinceId', 'establishmentId', 'timestamp']) &&
-        data.keys().hasOnly(['admissionId', 'inmateId', 'fullName', 'matricula', 'provinceId', 'establishmentId', 'courtName', 'crime', 'timestamp', 'registeredBy']) &&
-        isValidId(data.admissionId) &&
-        data.admissionId == admissionId &&
-        isValidId(data.inmateId) &&
-        isValidProvince(data.provinceId) &&
-        isValidId(data.establishmentId) &&
-        data.timestamp is string && data.timestamp.size() <= 64;
-    }
-
-    function isValidRelease(data, releaseId) {
-      return data.keys().hasAll(['releaseId', 'inmateId', 'provinceId', 'establishmentId', 'reason']) &&
-        data.keys().hasOnly([
-          'releaseId', 'inmateId', 'fullName', 'matricula', 'provinceId', 'establishmentId',
-          'alvaraNumber', 'judgeName', 'releaseDate', 'reason', 'resultingStatus', 'workflowStage',
-          'destinationProvinceId', 'destinationEstablishmentId', 'notes', 'registeredBy',
-          'registeredAt', 'instructedByUid', 'instructedByName', 'instructedAt',
-          'approvedByDirector', 'validatedDirectorAt', 'releaseGuideNumber',
-          'returnDueAt', 'extinguishProcessId', 'extinguishedProcessNumber', 'nextActiveProcessNumber',
-          'exitChecklist', 'escapeData', 'deathData', 'licenseData', 'stageHistory'
-        ]) &&
-        isValidId(data.releaseId) &&
-        data.releaseId == releaseId &&
-        isValidId(data.inmateId) &&
-        isValidProvince(data.provinceId) &&
-        isValidId(data.establishmentId) &&
-        data.reason in [
-          'CUMPRIMENTO_PENA', 'LIBERDADE_CONDICIONAL', 'LIBERDADE_PROVISORIA',
-          'ABSOLVICAO', 'INDULTO', 'PAGAMENTO_MULTA', 'EXPULSAO_JUDICIAL',
-          'PASSE_EXTRAPENAL', 'OBITO', 'EVASAO', 'TRANSFERENCIA'
-        ] &&
-        (!('resultingStatus' in data) || data.resultingStatus in [
-          'LIBERTADO', 'FALECIDO', 'EVADIDO', 'TRANSFERIDO',
-          'EM_PASSE_EXTRAPENAL', 'PENDENTE_ASSINATURA', 'MANTIDO_OUTRO_PROCESSO'
-        ]) &&
-        (!('returnDueAt' in data) || (data.returnDueAt is string && data.returnDueAt.size() <= 64)) &&
-        (!('extinguishProcessId' in data) || isValidId(data.extinguishProcessId));
-    }
-
-    function isValidTransition(data, transitionId) {
-      return data.keys().hasAll(['transitionId', 'inmateId', 'provinceId', 'establishmentId', 'newStatus']) &&
-        data.keys().hasOnly([
-          'transitionId', 'inmateId', 'processId', 'inmateName', 'matricula', 'provinceId', 'establishmentId',
-          'previousStatus', 'newStatus', 'courtName', 'sentenceAcordaoNumber', 'sentenceDate',
-          'transitDate', 'totalSentenceYears', 'totalSentenceMonths', 'regime', 'judgeName',
-          'effectiveDate', 'registeredBy', 'notes'
-        ]) &&
-        isValidId(data.transitionId) &&
-        data.transitionId == transitionId &&
-        isValidId(data.inmateId) &&
-        isValidProvince(data.provinceId) &&
-        isValidId(data.establishmentId) &&
-        data.newStatus in ['CONDENADO', 'TRANSITO_EM_JULGADO'];
-    }
-
-    function isValidTransfer(data, transferId) {
-      return data.keys().hasAll(['transferId', 'inmateId', 'originProvinceId', 'destinationProvinceId', 'status']) &&
-        data.keys().hasOnly([
-          'transferId', 'inmateId', 'inmateName', 'matricula', 'originProvinceId',
-          'originEstablishmentId', 'destinationProvinceId', 'destinationEstablishmentId',
-          'requestDate', 'status', 'stage', 'dispatchedAt', 'dispatchedBy',
-          'receivedAt', 'receivedBy', 'targetPavilionId', 'targetBlockId', 'targetCellId',
-          'justification', 'securityEscort', 'authorizedBy'
-        ]) &&
-        isValidId(data.transferId) &&
-        data.transferId == transferId &&
-        isValidId(data.inmateId) &&
-        isValidProvince(data.originProvinceId) &&
-        isValidProvince(data.destinationProvinceId) &&
-        data.status in [
-          'PENDENTE', 'AUTORIZADO_CENTRAL', 'AUTORIZADA',
-          'GUIA_EMITIDA', 'EM_TRANSITO', 'CONCLUIDO', 'REJEITADO'
-        ];
-    }
-
-    function isValidVisitor(data, visitorId) {
-      return data.keys().hasAll(['visitorId', 'fullName', 'biNumber', 'inmateId', 'provinceId', 'establishmentId', 'status']) &&
-        data.keys().hasOnly([
-          'visitorId', 'fullName', 'biNumber', 'phone', 'relationship',
-          'inmateId', 'inmateName', 'provinceId', 'establishmentId',
-          'lastVisitDate', 'status'
-        ]) &&
-        isValidId(data.visitorId) &&
-        data.visitorId == visitorId &&
-        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 200 &&
-        data.biNumber is string && data.biNumber.size() >= 1 && data.biNumber.size() <= 64 &&
-        isValidId(data.inmateId) &&
-        isValidProvince(data.provinceId) &&
-        isValidId(data.establishmentId) &&
-        data.status in ['AUTORIZADO', 'SUSPENSO'];
-    }
-
-    function isValidVisit(data, visitId) {
-      return data.keys().hasAll(['visitId', 'visitorId', 'inmateId', 'provinceId', 'establishmentId', 'date', 'inspectionPassed']) &&
-        data.keys().hasOnly([
-          'visitId', 'visitorId', 'visitorName', 'inmateId', 'inmateName',
-          'provinceId', 'establishmentId', 'date', 'timeSlot',
-          'inspectionPassed', 'dutyOfficer'
-        ]) &&
-        isValidId(data.visitId) &&
-        data.visitId == visitId &&
-        isValidId(data.visitorId) &&
-        isValidId(data.inmateId) &&
-        isValidProvince(data.provinceId) &&
-        isValidId(data.establishmentId) &&
-        data.date is string && data.date.size() <= 32 &&
-        data.inspectionPassed is bool;
     }
 
     // 4. Connection Probe Path (Zero PII, Read-Only Get)
@@ -467,9 +266,9 @@ service cloud.firestore {
     // 8. Establishments (Two-Phase Provisioning Restricted to CENTRAL_ADMIN)
     match /pnap_establishments/{establishmentId} {
       allow get: if isValidId(establishmentId) && (
-        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+        isAdmin() || isGlobalAuditor() || matchesUnitScope(existing().provinceId, establishmentId)
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
+      allow list: if isAdmin() || isGlobalAuditor() || matchesUnitScope(resource.data.provinceId, resource.data.establishmentId);
       allow create: if isValidId(establishmentId) && isAdmin() && isValidEstablishment(incoming(), establishmentId);
       allow update: if isValidId(establishmentId) && isAdmin() && isValidEstablishment(incoming(), establishmentId) &&
         incoming().establishmentId == existing().establishmentId &&
@@ -489,47 +288,37 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // 10. Inmates (FUR — Provincial Isolation + Terminal Custody Lock + Optimistic Concurrency)
+    // 10. Inmates (FUR — Territorial Isolation + Backend-Only Authoritative Mutations)
+    // Legal/custody fields of FUR cannot be mutated directly via Client SDK.
+    // HEALTH_SPECIALIST is denied direct read of FUR root (contains legal status/process fields).
     match /pnap_inmates/{inmateId} {
       allow get: if isValidId(inmateId) && (
-        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().establishmentId)
+        )
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
-      allow create: if isValidId(inmateId) && isAdmin() && isValidInmate(incoming(), inmateId);
-      allow update: if isValidId(inmateId) && isVerifiedUser() && isValidInmate(incoming(), inmateId) &&
-        incoming().inmateId == existing().inmateId &&
-        incoming().provinceId == existing().provinceId &&
-        existing().currentStatus != 'FALECIDO' &&
-        (!('custodyState' in existing()) || existing().custodyState != 'FALECIDO') &&
-        (!('isTerminalClosure' in existing()) || existing().isTerminalClosure == false) &&
-        (!('version' in existing()) || incoming().version == existing().version + 1) && (
-          isAdmin() || (
-            isActivePnapUser() &&
-            getUserRole() != 'AUDITOR_INSPECTOR' &&
-            existing().provinceId == getUserProvince() &&
-            existing().currentStatus == 'ATIVO' &&
-            (!('custodyState' in existing()) || existing().custodyState in ['ATIVO_NA_UNIDADE', 'EM_DILIGENCIA_EXTERNA', 'HOSPITALIZADO_EXTERNO']) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'legal', 'documents', 'currentStatus', 'custodyState', 'version', 'updatedAt', 'updatedBy'
-            ])
-          )
-        );
-      allow delete: if false;
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        matchesUnitScope(resource.data.provinceId, resource.data.establishmentId)
+      );
+      allow create, update, delete: if false;
 
-      // 10a. Judicial Processes (Melhorias 2 & 3 — Read Scoped, Mutated Only via Transactional Backend)
+      // 10a. Judicial Processes (Strictly Backend-Authoritative + Zero Access for HEALTH_SPECIALIST)
       match /judicial_processes/{processId} {
         allow get: if isValidId(inmateId) && isValidId(processId) && (
           isAdmin() || isGlobalAuditor() || (
-            isActivePnapUser() &&
             getUserRole() != 'HEALTH_SPECIALIST' &&
-            get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.provinceId == getUserProvince()
+            matchesUnitScope(
+              get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.provinceId,
+              get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.establishmentId
+            )
           )
         );
         allow list: if isValidId(inmateId) && (
           isAdmin() || isGlobalAuditor() || (
-            isActivePnapUser() &&
             getUserRole() != 'HEALTH_SPECIALIST' &&
-            resource.data.provinceId == getUserProvince()
+            matchesUnitScope(resource.data.provinceId, resource.data.establishmentId)
           )
         );
         allow create, update, delete: if false;
@@ -538,22 +327,30 @@ service cloud.firestore {
       // 10b. Clinical Health Records (Melhoria 6 — Strictly Isolated to HEALTH_SPECIALIST ONLY)
       match /health_records/{recordId} {
         allow get: if isValidId(inmateId) && isValidId(recordId) && isHealthSpecialist() &&
-          matchesHealthScope(get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.provinceId) &&
+          matchesHealthScope(
+            get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.provinceId,
+            get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.establishmentId
+          ) &&
           existing().inmateId == inmateId;
         allow list: if isValidId(inmateId) && isHealthSpecialist() &&
-          matchesHealthScope(resource.data.provinceId) &&
+          matchesHealthScope(resource.data.provinceId, resource.data.establishmentId) &&
           resource.data.inmateId == inmateId;
         allow create: if isValidId(inmateId) && isValidId(recordId) && isHealthSpecialist() &&
           isValidHealthRecord(incoming(), inmateId, recordId) &&
-          matchesHealthScope(get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.provinceId) &&
+          matchesHealthScope(
+            get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.provinceId,
+            get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.establishmentId
+          ) &&
           incoming().provinceId == get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.provinceId &&
+          incoming().establishmentId == get(/databases/$(database)/documents/pnap_inmates/$(inmateId)).data.establishmentId &&
           incoming().recordedByUid == request.auth.uid;
         allow update: if isValidId(inmateId) && isValidId(recordId) && isHealthSpecialist() &&
           isValidHealthRecord(incoming(), inmateId, recordId) &&
-          matchesHealthScope(existing().provinceId) &&
+          matchesHealthScope(existing().provinceId, existing().establishmentId) &&
           incoming().inmateId == existing().inmateId &&
           incoming().recordId == existing().recordId &&
           incoming().provinceId == existing().provinceId &&
+          incoming().establishmentId == existing().establishmentId &&
           incoming().recordedByUid == existing().recordedByUid &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'bloodType', 'clinicalDiagnosis', 'chronicDiseases', 'prescribedMedication',
@@ -563,30 +360,25 @@ service cloud.firestore {
       }
     }
 
-    // 11. National Inmate Index (Federated Read for Active Operators, Admin/Backend Controlled Writes)
+    // 11. National Inmate Index (Federated Read for Non-Clinical Operators, Backend-Controlled Writes)
     match /pnap_national_inmate_index/{inmateId} {
-      allow get: if isValidId(inmateId) && (isAdmin() || isActivePnapUser());
-      allow list: if isAdmin() || (isActivePnapUser() && resource.data.provinceId is string);
-      allow create: if isValidId(inmateId) && isAdmin() && isValidNationalIndex(incoming(), inmateId);
-      allow update: if isValidId(inmateId) && isAdmin() && isValidNationalIndex(incoming(), inmateId) &&
-        incoming().inmateId == existing().inmateId &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'matricula', 'fullName', 'alias', 'biNumber', 'provinceId', 'provinceName',
-          'establishmentId', 'establishmentName', 'pavilionName', 'cellCode', 'processNumber',
-          'legalStatus', 'crimeCategory', 'penalCodeArticle', 'parentName', 'emergencyContactName',
-          'emergencyPhone', 'neighborhood', 'photoUrl', 'lastUpdated', 'custodyStatus',
-          'custodyState', 'version', 'visitorKeywords', 'searchText',
-          'lastExitModality', 'passDueAt', 'reentryCount', 'activeProcessesCount'
-        ]);
-      allow delete: if false;
+      allow get: if isValidId(inmateId) && (
+        isAdmin() || (isActivePnapUser() && getUserRole() != 'HEALTH_SPECIALIST')
+      );
+      allow list: if isAdmin() || (
+        isActivePnapUser() &&
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        resource.data.provinceId is string
+      );
+      allow create, update, delete: if false;
     }
 
     // 12. Physical Movements, Two-Stage Transfers & Recapture (Melhorias 4 & 5 — Backend Only)
     match /pnap_movements/{movementId} {
       allow get: if isValidId(movementId) && (
-        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+        isAdmin() || isGlobalAuditor() || matchesUnitScope(existing().provinceId, existing().establishmentId)
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
+      allow list: if isAdmin() || isGlobalAuditor() || matchesUnitScope(resource.data.provinceId, resource.data.establishmentId);
       allow create, update, delete: if false;
     }
 
@@ -602,78 +394,73 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 14. Admissions (Immutable History)
+    // 14. Admissions (Immutable History, Backend Transactional Writes Only)
     match /pnap_admissions/{admissionId} {
       allow get: if isValidId(admissionId) && (
-        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+        isAdmin() || isGlobalAuditor() || matchesUnitScope(existing().provinceId, existing().establishmentId)
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
-      allow create: if isValidId(admissionId) && isAdmin() && isValidAdmission(incoming(), admissionId);
-      allow update, delete: if false;
+      allow list: if isAdmin() || isGlobalAuditor() || matchesUnitScope(resource.data.provinceId, resource.data.establishmentId);
+      allow create, update, delete: if false;
     }
 
-    // 15. Releases / Exits (Immutable History)
+    // 15. Releases / Exits (Immutable History, Backend Only, Denied to HEALTH_SPECIALIST)
     match /pnap_releases/{releaseId} {
       allow get: if isValidId(releaseId) && (
-        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().establishmentId)
+        )
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
-      allow create: if isValidId(releaseId) && isAdmin() && isValidRelease(incoming(), releaseId);
-      allow update, delete: if false;
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        matchesUnitScope(resource.data.provinceId, resource.data.establishmentId)
+      );
+      allow create, update, delete: if false;
     }
 
-    // 16. Legal Transitions (Immutable History)
+    // 16. Legal Transitions (Immutable History, Backend Only, Denied to HEALTH_SPECIALIST)
     match /pnap_legal_transitions/{transitionId} {
       allow get: if isValidId(transitionId) && (
-        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().establishmentId)
+        )
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
-      allow create: if isValidId(transitionId) && isAdmin() && isValidTransition(incoming(), transitionId);
-      allow update, delete: if false;
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        matchesUnitScope(resource.data.provinceId, resource.data.establishmentId)
+      );
+      allow create, update, delete: if false;
     }
 
-    // 17. Physical Transfers (Two-Stage Interprovincial Guides)
+    // 17. Physical Transfers (Two-Stage Interprovincial Guides, Backend Only)
     match /pnap_transfers/{transferId} {
       allow get: if isValidId(transferId) && (
         isAdmin() || isGlobalAuditor() || (
-          isActivePnapUser() &&
-          (existing().originProvinceId == getUserProvince() || existing().destinationProvinceId == getUserProvince())
+          matchesUnitScope(existing().originProvinceId, existing().originEstablishmentId) ||
+          matchesUnitScope(existing().destinationProvinceId, existing().destinationEstablishmentId)
         )
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.originProvinceId == getUserProvince());
-      allow create: if isValidId(transferId) && isAdmin() && isValidTransfer(incoming(), transferId);
-      allow update: if isValidId(transferId) && isAdmin() && isValidTransfer(incoming(), transferId) &&
-        incoming().transferId == existing().transferId &&
-        incoming().inmateId == existing().inmateId &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'stage', 'dispatchedAt', 'dispatchedBy', 'receivedAt', 'receivedBy',
-          'targetPavilionId', 'targetBlockId', 'targetCellId', 'securityEscort', 'authorizedBy', 'justification'
-        ]);
-      allow delete: if false;
+      allow list: if isAdmin() || isGlobalAuditor() || matchesUnitScope(resource.data.originProvinceId, resource.data.originEstablishmentId);
+      allow create, update, delete: if false;
     }
 
-    // 18. Visitors Registry (Provincial Isolation + Backend-Authoritative Writes)
+    // 18. Visitors Registry (Territorial Isolation + Backend-Authoritative Writes)
     match /pnap_visitors/{visitorId} {
       allow get: if isValidId(visitorId) && (
-        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+        isAdmin() || isGlobalAuditor() || matchesUnitScope(existing().provinceId, existing().establishmentId)
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
-      allow create: if isValidId(visitorId) && isAdmin() && isValidVisitor(incoming(), visitorId);
-      allow update: if isValidId(visitorId) && isAdmin() && isValidVisitor(incoming(), visitorId) &&
-        incoming().visitorId == existing().visitorId &&
-        incoming().inmateId == existing().inmateId &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'lastVisitDate', 'phone', 'relationship']);
-      allow delete: if false;
+      allow list: if isAdmin() || isGlobalAuditor() || matchesUnitScope(resource.data.provinceId, resource.data.establishmentId);
+      allow create, update, delete: if false;
     }
 
     // 19. Visits History (Immutable History, Backend-Authoritative Gate Check-In)
     match /pnap_visits/{visitId} {
       allow get: if isValidId(visitId) && (
-        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+        isAdmin() || isGlobalAuditor() || matchesUnitScope(existing().provinceId, existing().establishmentId)
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
-      allow create: if isValidId(visitId) && isAdmin() && isValidVisit(incoming(), visitId);
-      allow update, delete: if false;
+      allow list: if isAdmin() || isGlobalAuditor() || matchesUnitScope(resource.data.provinceId, resource.data.establishmentId);
+      allow create, update, delete: if false;
     }
 
     // 20. Tamper-Proof Immutable Audit Logs (Melhoria 7 — Write Strictly Denied to ALL Client SDKs)
@@ -696,9 +483,144 @@ service cloud.firestore {
     // 21. External Conductions & Escorts (Backend Admin SDK Transactional Only)
     match /pnap_conducoes_externas/{conducaoId} {
       allow get: if isValidId(conducaoId) && (
-        isAdmin() || isGlobalAuditor() || (isActivePnapUser() && existing().provinceId == getUserProvince())
+        isAdmin() || isGlobalAuditor() || matchesUnitScope(existing().provinceId, existing().establishmentId)
       );
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
+      allow list: if isAdmin() || isGlobalAuditor() || matchesUnitScope(resource.data.provinceId, resource.data.establishmentId);
+      allow create, update, delete: if false;
+    }
+
+    // 22. Disciplinary Proceedings (Backend Admin SDK Transactional Only)
+    match /pnap_disciplinary_cases/{caseId} {
+      allow get: if isValidId(caseId) && (
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().estabelecimentoId)
+        )
+      );
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        matchesUnitScope(resource.data.provinceId, resource.data.estabelecimentoId)
+      );
+      allow create, update, delete: if false;
+    }
+
+    // 23. Daily Isolation Medical Assistance Tasks (Clinical Secrecy: HEALTH_SPECIALIST + Backend Only)
+    match /pnap_isolation_health_tasks/{taskId} {
+      allow get: if isValidId(taskId) && isHealthSpecialist() &&
+        matchesHealthScope(existing().provinceId, existing().estabelecimentoId);
+      allow list: if isHealthSpecialist() &&
+        matchesHealthScope(resource.data.provinceId, resource.data.estabelecimentoId);
+      allow create, update, delete: if false;
+    }
+
+    // 24. Admission 72h Clinical Triage (Clinical Secrecy: HEALTH_SPECIALIST + Backend Only)
+    match /pnap_health_triages/{triageId} {
+      allow get: if isValidId(triageId) && isHealthSpecialist() &&
+        matchesHealthScope(existing().provinceId, existing().estabelecimentoId);
+      allow list: if isHealthSpecialist() &&
+        matchesHealthScope(resource.data.provinceId, resource.data.estabelecimentoId);
+      allow create, update, delete: if false;
+    }
+
+    // 25. Clinical Consultations (Immutable Art. 120 NEP — HEALTH_SPECIALIST + Backend Only)
+    match /pnap_health_consultations/{atendimentoId} {
+      allow get: if isValidId(atendimentoId) && isHealthSpecialist() &&
+        matchesHealthScope(existing().provinceId, existing().estabelecimentoId);
+      allow list: if isHealthSpecialist() &&
+        matchesHealthScope(resource.data.provinceId, resource.data.estabelecimentoId);
+      allow create, update, delete: if false;
+    }
+
+    // 26. Prescriptions & EP Pharmacy Control (Clinical Secrecy: HEALTH_SPECIALIST + Backend Only)
+    match /pnap_health_prescriptions/{prescricaoId} {
+      allow get: if isValidId(prescricaoId) && isHealthSpecialist() &&
+        matchesHealthScope(existing().provinceId, existing().estabelecimentoId);
+      allow list: if isHealthSpecialist() &&
+        matchesHealthScope(resource.data.provinceId, resource.data.estabelecimentoId);
+      allow create, update, delete: if false;
+    }
+
+    // 27. Medical Exit Requests (Clinical Justification Restricted: HEALTH_SPECIALIST + Backend Only)
+    match /pnap_health_exit_requests/{requestId} {
+      allow get: if isValidId(requestId) && isHealthSpecialist() &&
+        matchesHealthScope(existing().provinceId, existing().estabelecimentoId);
+      allow list: if isHealthSpecialist() &&
+        matchesHealthScope(resource.data.provinceId, resource.data.estabelecimentoId);
+      allow create, update, delete: if false;
+    }
+
+    // 28. Rehabilitation Individual Plans — PIR/PIA (Scoped Non-Clinical Read, Backend Transactional Writes Only)
+    match /pnap_rehab_plans/{planId} {
+      allow get: if isValidId(planId) && (
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().estabelecimentoId)
+        )
+      );
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        matchesUnitScope(resource.data.provinceId, resource.data.estabelecimentoId)
+      );
+      allow create, update, delete: if false;
+    }
+
+    // 29. Rehabilitation Education & Vocational Training (Scoped Non-Clinical Read, Backend Transactional Writes Only)
+    match /pnap_rehab_education/{educationId} {
+      allow get: if isValidId(educationId) && (
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().estabelecimentoId)
+        )
+      );
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        matchesUnitScope(resource.data.provinceId, resource.data.estabelecimentoId)
+      );
+      allow create, update, delete: if false;
+    }
+
+    // 30. Rehabilitation Work & Workshops (Scoped Non-Clinical Read, Backend Transactional Writes Only)
+    match /pnap_rehab_work/{workId} {
+      allow get: if isValidId(workId) && (
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().estabelecimentoId)
+        )
+      );
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        matchesUnitScope(resource.data.provinceId, resource.data.estabelecimentoId)
+      );
+      allow create, update, delete: if false;
+    }
+
+    // 31. Rehabilitation Technical Opinions (Informative Only — Scoped Non-Clinical Read, Backend Transactional Writes Only)
+    match /pnap_rehab_opinions/{opinionId} {
+      allow get: if isValidId(opinionId) && (
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().estabelecimentoId)
+        )
+      );
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        matchesUnitScope(resource.data.provinceId, resource.data.estabelecimentoId)
+      );
+      allow create, update, delete: if false;
+    }
+
+    // 32. Penal Control Judicial Communications (Scoped Non-Clinical Read, Backend Transactional Writes Only)
+    match /pnap_judicial_communications/{communicationId} {
+      allow get: if isValidId(communicationId) && (
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().establishmentId)
+        )
+      );
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        getUserRole() != 'HEALTH_SPECIALIST' &&
+        matchesUnitScope(resource.data.provinceId, resource.data.establishmentId)
+      );
       allow create, update, delete: if false;
     }
   }

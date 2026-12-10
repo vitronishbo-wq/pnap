@@ -11,6 +11,7 @@ import {
   type SearchCategory,
   type SearchCustodyScope
 } from '../../utils/inmateSearch';
+import { getFurStatusMetadata } from '../../utils/furStateMachine';
 import {
   Search,
   UserCheck,
@@ -56,6 +57,11 @@ const FILTER_CHIPS: Array<{ id: SearchCategory; label: string }> = [
   { id: 'process', label: 'Processo' },
   { id: 'visitor', label: 'Visitante' }
 ];
+
+function getCustodyLabel(state: string): string {
+  if (state === 'PRE_ADMISSAO') return 'Pré-Admissão';
+  return getFurStatusMetadata(state as Parameters<typeof getFurStatusMetadata>[0]).label;
+}
 
 function getCustodyBadgeClass(state: string): string {
   switch (state) {
@@ -155,6 +161,7 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
         })
         .catch((err) => {
           if (!cancelled) {
+            setApiResults(null);
             setApiError(
               err instanceof Error ? err.message : 'Falha na pesquisa ao servidor nacional.'
             );
@@ -174,9 +181,11 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
   const localResults = useMemo(() => {
     const mergedById = new Map<string, NationalInmateIndexItem>();
 
-    NATIONAL_INMATE_INDEX.forEach((item) => {
-      mergedById.set(item.inmateId, item);
-    });
+    if (!apiActive) {
+      NATIONAL_INMATE_INDEX.forEach((item) => {
+        mergedById.set(item.inmateId, item);
+      });
+    }
 
     pnapStore.getInmates().forEach((inm) => {
       const estList = pnapStore.getEstablishments(inm.provinceId);
@@ -202,6 +211,7 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
       limit: maxResults
     }).results;
   }, [
+    apiActive,
     storeTick,
     query,
     category,
@@ -249,7 +259,7 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
                   custodyState
                 )}`}
               >
-                {custodyState}
+                {getCustodyLabel(custodyState)}
               </span>
             </div>
             <div className="text-[11px] text-slate-400 truncate mt-0.5">
@@ -313,6 +323,10 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
         </div>
       )}
 
+      {!showFilters && searching && (
+        <div className="text-[10px] text-blue-300 px-1">A consultar servidor nacional...</div>
+      )}
+
       {apiError && (
         <div className="text-[11px] text-amber-300 bg-amber-950/60 border border-amber-700/50 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
           <AlertCircle className="w-3.5 h-3.5 shrink-0" />
@@ -322,7 +336,7 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
 
       {visibleResults.length === 0 ? (
         <div className="p-3 text-center text-slate-400 bg-[#0b192c] rounded-xl border border-blue-900/40 text-[11px]">
-          {emptyHint}
+          {searching ? 'A pesquisar...' : emptyHint}
         </div>
       ) : (
         <div
@@ -332,6 +346,7 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
         >
           {visibleResults.map((item) => {
             const custodyState = resolveIndexCustodyState(item);
+            const custodyLabel = getCustodyLabel(custodyState);
             const directAccess = hasDirectJurisdiction(item);
             return (
               <div
@@ -358,7 +373,7 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="font-bold text-white text-xs truncate">{item.fullName}</span>
-                      {item.alias && (
+                      {!floatingDropdown && item.alias && (
                         <span className="text-[10px] text-amber-300 truncate">
                           &quot;{item.alias}&quot;
                         </span>
@@ -366,28 +381,28 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
                     </div>
                     <div className="text-[10px] text-slate-400 font-mono truncate">
                       {item.matricula}
-                      {item.biNumber ? ` · BI ${item.biNumber}` : ''}
-                      {item.processNumber ? ` · Proc. ${item.processNumber}` : ''}
+                      {!floatingDropdown && item.biNumber ? ` · BI ${item.biNumber}` : ''}
+                      {!floatingDropdown && item.processNumber ? ` · Proc. ${item.processNumber}` : ''}
                     </div>
                     <div className="text-[10px] text-slate-400 flex items-center gap-2 truncate mt-0.5">
                       <span className="flex items-center gap-0.5 truncate">
                         <MapPin className="w-2.5 h-2.5 text-blue-400 shrink-0" />
                         {item.provinceName} · {item.cellCode || item.establishmentName}
                       </span>
-                      {item.parentName && (
+                      {!floatingDropdown && item.parentName && (
                         <span className="hidden sm:flex items-center gap-0.5 truncate">
                           <Users className="w-2.5 h-2.5 text-slate-500 shrink-0" />
                           {item.parentName}
                         </span>
                       )}
-                      {item.emergencyPhone && (
+                      {!floatingDropdown && item.emergencyPhone && (
                         <span className="hidden md:flex items-center gap-0.5 truncate">
                           <Phone className="w-2.5 h-2.5 text-slate-500 shrink-0" />
                           {item.emergencyPhone}
                         </span>
                       )}
                     </div>
-                    {item.visitorKeywords && (
+                    {!floatingDropdown && item.visitorKeywords && (
                       <div className="text-[10px] text-emerald-300/80 truncate">
                         Visitantes: {item.visitorKeywords}
                       </div>
@@ -413,7 +428,7 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
                       custodyState
                     )}`}
                   >
-                    {custodyState}
+                    {custodyLabel}
                   </span>
                   {(custodyState === 'EM_PASSE_EXTRAPENAL' || custodyState === 'NAO_RETORNADO_PASSE') &&
                     item.passDueAt && (
@@ -427,7 +442,7 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
                         {isPassOverdue(item.passDueAt) ? 'PASSE VENCIDO' : `Até ${item.passDueAt.split('T')[0]}`}
                       </span>
                     )}
-                  {(item.reentryCount || 0) > 0 && (
+                  {!floatingDropdown && (item.reentryCount || 0) > 0 && (
                     <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-900 text-blue-300 border border-blue-800">
                       Ciclo #{(item.reentryCount || 0) + 1}
                     </span>
@@ -445,9 +460,11 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
                       Transferência
                     </button>
                   ) : (
-                    <span className="text-[9px] text-amber-300 font-semibold">
-                      {item.legalStatus}
-                    </span>
+                    !floatingDropdown && (
+                      <span className="text-[9px] text-amber-300 font-semibold">
+                        {item.legalStatus}
+                      </span>
+                    )
                   )}
                 </div>
               </div>

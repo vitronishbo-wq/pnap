@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   checkAdminGateFirestore,
+  formatFirebaseAuthError,
   getEnrolledMfaInfo,
   reauthenticateWithGoogle,
   signInWithGoogle
@@ -101,8 +102,7 @@ export const AdminAuthGateModal: React.FC<AdminAuthGateModalProps> = ({
         setStatusNote(`Conta autenticada: ${signed.email}. Conclua a 2.ª verificação individual abaixo.`);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Autenticação Google cancelada ou recusada.';
-      setErrorMsg(msg);
+      setErrorMsg(formatFirebaseAuthError(err));
     } finally {
       setBusyStep(null);
     }
@@ -176,7 +176,7 @@ export const AdminAuthGateModal: React.FC<AdminAuthGateModalProps> = ({
       if (err instanceof ApiClientError) {
         setErrorMsg(`${err.message} (${err.code})`);
       } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Falha na confirmação de segunda verificação.');
+        setErrorMsg(formatFirebaseAuthError(err));
       }
     } finally {
       setBusyStep(null);

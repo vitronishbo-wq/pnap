@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   AlertCircle,
   ExternalLink,
+  Gavel,
   ShieldAlert
 } from 'lucide-react';
 import type {
@@ -15,7 +16,17 @@ import type {
   ProvinceId
 } from '../types/pnap';
 import { pnapStore } from '../services/pnapStore';
-import { fetchInmateByIdViaApi, registerIncidentViaApi } from '../services/apiClient';
+import {
+  createDisciplinaryCaseViaApi,
+  fetchDisciplinaryCasesViaApi,
+  fetchInmateByIdViaApi,
+  registerIncidentViaApi
+} from '../services/apiClient';
+import {
+  DISCIPLINARY_SEVERITY_LABELS,
+  DISCIPLINARY_STATE_LABELS,
+  mapIncidentSeverityToDisciplinary
+} from '../utils/disciplinaryWorkflow';
 import { InmateSmartFinder } from './shared/InmateSmartFinder';
 import { ModalBackButton } from './shared/ModalBackButton';
 
@@ -28,6 +39,7 @@ interface OcorrenciasModalProps {
     inmateId: string,
     tab: 'profile' | 'legal' | 'health' | 'rehabilitation' | 'disciplinary'
   ) => void;
+  onOpenDisciplinaryCase?: (caseId: string) => void;
 }
 
 export const OcorrenciasModal: React.FC<OcorrenciasModalProps> = ({
@@ -35,7 +47,8 @@ export const OcorrenciasModal: React.FC<OcorrenciasModalProps> = ({
   currentUser,
   apiActive = false,
   onClose,
-  onOpenInmateDossierTab
+  onOpenInmateDossierTab,
+  onOpenDisciplinaryCase
 }) => {
   const [, setStoreTick] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -50,6 +63,10 @@ export const OcorrenciasModal: React.FC<OcorrenciasModalProps> = ({
   const [incSanction, setIncSanction] = useState('');
   const [incBlockVisitsUntil, setIncBlockVisitsUntil] = useState('');
 
+  // Conversão para Auto Disciplinar (AUTO_NOTICIA)
+  const [convertingIncidentId, setConvertingIncidentId] = useState<string | null>(null);
+  const [convertLocalFatos, setConvertLocalFatos] = useState('Unidade Prisional');
+
   useEffect(() => {
     return pnapStore.subscribe(() => setStoreTick((t) => t + 1));
   }, []);
@@ -59,7 +76,18 @@ export const OcorrenciasModal: React.FC<OcorrenciasModalProps> = ({
       ? provinceId
       : (currentUser.assignments.assignedProvinceId as ProvinceId) || provinceId;
 
+  useEffect(() => {
+    if (!apiActive || currentUser.assignments.role === 'HEALTH_SPECIALIST') return;
+    fetchDisciplinaryCasesViaApi({ provinceId: operationalProvinceId })
+      .then((res) => pnapStore.upsertDisciplinaryCases(res.cases || []))
+      .catch(() => {});
+  }, [apiActive, operationalProvinceId, currentUser.assignments.role]);
+
   const incidentsFeed = pnapStore.getIncidentsAcrossFurs(currentUser);
+  const disciplinaryCases = pnapStore.getDisciplinaryCases(currentUser, operationalProvinceId);
+  const canConvertToDisciplinary =
+    currentUser.assignments.role !== 'AUDITOR_INSPECTOR' &&
+    currentUser.assignments.role !== 'HEALTH_SPECIALIST';
 
   const handleSelectInmate = async (item: NationalInmateIndexItem) => {
     setSelectedItem(item);
@@ -140,6 +168,53 @@ export const OcorrenciasModal: React.FC<OcorrenciasModalProps> = ({
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Erro ao registar ocorrência.'
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConvertIncident = async (row: (typeof incidentsFeed)[number]) => {
+    const gravidade = mapIncidentSeverityToDisciplinary(row.incident.severity);
+    const localFatos = convertLocalFatos.trim() || 'Unidade Prisional';
+    const descricaoFatos = `${row.incident.type}: ${row.incident.description}`;
+
+    if (!apiActive) {
+      const res = pnapStore.createDisciplinaryCaseOffline(currentUser, {
+        furId: row.inmateId,
+        ocorrenciaId: row.incident.incidentId,
+        gravidade,
+        descricaoFatos,
+        dataFatos: row.incident.date,
+        localFatos
+      });
+      setFeedback({ type: res.success ? 'ok' : 'err', text: res.message });
+      if (res.success) setConvertingIncidentId(null);
+      return;
+    }
+
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await createDisciplinaryCaseViaApi({
+        furId: row.inmateId,
+        ocorrenciaId: row.incident.incidentId,
+        gravidade,
+        descricaoFatos,
+        dataFatos: row.incident.date,
+        localFatos
+      });
+      pnapStore.upsertDisciplinaryCases([res.processo]);
+      pnapStore.upsertLiveInmate(res.inmate);
+      setConvertingIncidentId(null);
+      setFeedback({
+        type: 'ok',
+        text: `Auto Disciplinar ${res.processo.caseNumber} (${DISCIPLINARY_SEVERITY_LABELS[gravidade]}) aberto a partir da ocorrência.`
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao converter ocorrência em auto disciplinar.'
       });
     } finally {
       setBusy(false);
@@ -320,46 +395,118 @@ export const OcorrenciasModal: React.FC<OcorrenciasModalProps> = ({
               </div>
             ) : (
               <div className="space-y-2 max-h-60 overflow-y-auto pr-0.5">
-                {incidentsFeed.slice(0, 40).map((row) => (
-                  <div
-                    key={row.incident.incidentId}
-                    className="bg-[#0b192c] border border-blue-900/50 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <strong className="text-white">{row.inmateName}</strong>
-                        <span className="text-[10px] bg-blue-950 text-blue-300 border border-blue-800 px-1.5 py-0.5 rounded font-mono">
-                          {row.matricula}
-                        </span>
-                        <span
-                          className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
-                            row.incident.severity === 'CRITICA'
-                              ? 'bg-rose-950 text-rose-300 border-rose-700'
-                              : row.incident.severity === 'ALTA'
-                              ? 'bg-amber-950 text-amber-300 border-amber-700'
-                              : 'bg-slate-800 text-slate-300 border-slate-700'
-                          }`}
-                        >
-                          {row.incident.type} · {row.incident.severity}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-300">{row.incident.description}</div>
-                      <div className="text-[10px] text-slate-400">
-                        Providência: {row.incident.actionsTaken} · {row.incident.date} ·{' '}
-                        {row.incident.reportedBy}
-                      </div>
-                    </div>
+                {incidentsFeed.slice(0, 40).map((row) => {
+                  const linkedCase = disciplinaryCases.find(
+                    (c) => c.ocorrenciaId === row.incident.incidentId
+                  );
+                  const isConverting = convertingIncidentId === row.incident.incidentId;
 
-                    <button
-                      type="button"
-                      onClick={() => onOpenInmateDossierTab(row.inmateId, 'disciplinary')}
-                      className="shrink-0 flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-blue-300 px-2.5 py-1.5 rounded-lg text-[10px] font-semibold cursor-pointer"
+                  return (
+                    <div
+                      key={row.incident.incidentId}
+                      className="bg-[#0b192c] border border-blue-900/50 rounded-xl p-3 space-y-2"
                     >
-                      <ExternalLink className="w-3 h-3" />
-                      <span>Ver Disciplinar</span>
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <strong className="text-white">{row.inmateName}</strong>
+                            <span className="text-[10px] bg-blue-950 text-blue-300 border border-blue-800 px-1.5 py-0.5 rounded font-mono">
+                              {row.matricula}
+                            </span>
+                            <span
+                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                                row.incident.severity === 'CRITICA'
+                                  ? 'bg-rose-950 text-rose-300 border-rose-700'
+                                  : row.incident.severity === 'ALTA'
+                                  ? 'bg-amber-950 text-amber-300 border-amber-700'
+                                  : 'bg-slate-800 text-slate-300 border-slate-700'
+                              }`}
+                            >
+                              {row.incident.type} · {row.incident.severity}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-300">{row.incident.description}</div>
+                          <div className="text-[10px] text-slate-400">
+                            Providência: {row.incident.actionsTaken} · {row.incident.date} ·{' '}
+                            {row.incident.reportedBy}
+                          </div>
+                        </div>
+
+                        <div className="shrink-0 flex flex-wrap items-center gap-1.5">
+                          {linkedCase ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDisciplinaryCase?.(linkedCase.id)}
+                              className="flex items-center gap-1 bg-amber-950/80 hover:bg-amber-900/80 text-amber-300 border border-amber-700 px-2.5 py-1.5 rounded-lg text-[10px] font-bold cursor-pointer"
+                            >
+                              <Gavel className="w-3 h-3" />
+                              <span>
+                                {linkedCase.caseNumber} ({DISCIPLINARY_STATE_LABELS[linkedCase.estado]})
+                              </span>
+                            </button>
+                          ) : (
+                            canConvertToDisciplinary && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConvertingIncidentId(
+                                    isConverting ? null : row.incident.incidentId
+                                  );
+                                  setConvertLocalFatos('Unidade Prisional');
+                                }}
+                                className="flex items-center gap-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-700/70 px-2.5 py-1.5 rounded-lg text-[10px] font-bold cursor-pointer"
+                              >
+                                <Gavel className="w-3 h-3" />
+                                <span>Converter em Auto Disciplinar</span>
+                              </button>
+                            )
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => onOpenInmateDossierTab(row.inmateId, 'disciplinary')}
+                            className="flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-blue-300 px-2.5 py-1.5 rounded-lg text-[10px] font-semibold cursor-pointer"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Ver FUR</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {isConverting && (
+                        <div className="bg-[#10233f] border border-amber-700/60 rounded-lg p-2.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                          <span className="text-[10px] font-bold text-amber-300 shrink-0">
+                            Gravidade: {DISCIPLINARY_SEVERITY_LABELS[mapIncidentSeverityToDisciplinary(row.incident.severity)]}
+                          </span>
+                          <input
+                            type="text"
+                            value={convertLocalFatos}
+                            onChange={(e) => setConvertLocalFatos(e.target.value)}
+                            placeholder="Local dos factos *"
+                            className="flex-1 bg-[#0b192c] border border-blue-800 rounded-lg px-2.5 py-1 text-white"
+                          />
+                          <div className="flex gap-1.5 justify-end">
+                            <button
+                              type="button"
+                              onClick={() => setConvertingIncidentId(null)}
+                              className="bg-slate-800 text-slate-300 px-2.5 py-1 rounded-lg text-[10px] cursor-pointer"
+                            >
+                              Cancelar
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy || !convertLocalFatos.trim()}
+                              onClick={() => void handleConvertIncident(row)}
+                              className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-3 py-1 rounded-lg text-[10px] cursor-pointer disabled:opacity-50"
+                            >
+                              Abrir Auto de Notícia
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

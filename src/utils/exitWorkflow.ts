@@ -329,6 +329,287 @@ export function detectOtherActiveProcesses(
   return { targetProcess, remainingActive };
 }
 
+export interface ChainReleaseLockResult {
+  allowedForProcessExtinction: boolean;
+  allowedForFullFreedom: boolean;
+  resultingMode: 'NON_DEFINITIVE' | 'SOLTURA_DEFINITIVA' | 'MANTIDO_OUTRO_PROCESSO';
+  targetProcess?: JudicialProcess;
+  remainingActive: JudicialProcess[];
+  aOrdemBlockingProcesses: JudicialProcess[];
+  blockingReason?: string;
+}
+
+/**
+ * Distingue "processo ativo" de "título de detenção prisional válido" (mandado, guia de execução ou despacho de preventiva).
+ * Processos com TIR/Caução ou sem título privativo de liberdade não mantêm custódia física isoladamente.
+ */
+export function hasValidDetentionTitle(proc: JudicialProcess): {
+  valid: boolean;
+  titleType?: 'MANDADO_DETENCAO' | 'GUIA_EXECUCAO' | 'DESPACHO_PREVENTIVA';
+  reason?: string;
+} {
+  if (!proc.isActive || proc.legalStatus === 'EXTINTO' || proc.processPhaseStatus === 'ABSORVIDO_CUMULO') {
+    return { valid: false, reason: 'Processo extinto ou absorvido em cúmulo.' };
+  }
+  if (proc.medidaCoacao === 'TERMO_IDENTIDADE_RESIDENCIA' || proc.medidaCoacao === 'CAUCAO') {
+    return {
+      valid: false,
+      reason: `Medida de coação (${proc.medidaCoacao}) não privativa de liberdade — sem título de detenção prisional.`
+    };
+  }
+  if (proc.legalStatus === 'CONDENADO' || proc.legalStatus === 'TRANSITO_EM_JULGADO') {
+    const hasExecTitle = Boolean(
+      proc.guiaExecucaoRef?.trim() ||
+        proc.transitoEmJulgado?.guiaExecucaoRef?.trim() ||
+        proc.sentenceAcordaoNumber?.trim() ||
+        proc.detentionTitleRef?.trim() ||
+        proc.transitDate?.trim() ||
+        proc.decisionsHistory?.some((d) =>
+          ['TRANSITO', 'SENTENCA_1A', 'MANDADO', 'REGISTO_INICIAL'].includes(d.kind)
+        )
+    );
+    if (!hasExecTitle) {
+      return {
+        valid: false,
+        reason: 'Processo condenatório ativo sem guia de execução, acórdão ou título de detenção válido.'
+      };
+    }
+    return { valid: true, titleType: 'GUIA_EXECUCAO' };
+  }
+  const hasPreventiveTitle = Boolean(
+    proc.detentionTitleRef?.trim() ||
+      proc.maintenanceDispatchRef?.trim() ||
+      proc.excessJudgeDecisionRef?.trim() ||
+      proc.complexityDispatchRef?.trim() ||
+      proc.initialDetentionDate?.trim() ||
+      proc.decisionsHistory?.some((d) =>
+        ['MANDADO', 'REGISTO_INICIAL', 'DESPACHO_FASE', 'DECISAO_FASE'].includes(d.kind)
+      )
+  );
+  if (!hasPreventiveTitle) {
+    return {
+      valid: false,
+      reason: 'Processo preventivo ativo sem mandado de detenção ou despacho judicial de prisão preventiva.'
+    };
+  }
+  return {
+    valid: true,
+    titleType: proc.medidaCoacao === 'PRISAO_PREVENTIVA' ? 'DESPACHO_PREVENTIVA' : 'MANDADO_DETENCAO'
+  };
+}
+
+/**
+ * Trava de Soltura Cadeia-a-Cadeia:
+ * Valida mandado (não revogação, vigência, autoridade emissora, compatibilidade com recluso/processo alvo),
+ * recurso pendente e existência de outros processos ativos com título de detenção válido (especialmente 'À Ordem').
+ * Impede soltura para liberdade plena enquanto subsistirem títulos de detenção ativos não extintos.
+ */
+export function validateChainReleaseLock(
+  processes: JudicialProcess[],
+  input: {
+    modality: ExitModality;
+    inmateId?: string;
+    extinguishProcessId?: string;
+    checklist?: ExitChecklistData;
+    warrantNumber?: string;
+    warrantIssuerAuthority?: string;
+    warrantValidUntil?: string;
+    warrantTargetProcessId?: string;
+    warrantTargetInmateId?: string;
+    warrantRevoked?: boolean;
+    warrantStatus?: 'VALIDO' | 'REVOGADO';
+    referenceDateIso?: string;
+  }
+): ChainReleaseLockResult {
+  if (!DEFINITIVE_SOLTURA_MODALITIES.includes(input.modality)) {
+    return {
+      allowedForProcessExtinction: true,
+      allowedForFullFreedom: false,
+      resultingMode: 'NON_DEFINITIVE',
+      remainingActive: processes.filter((p) => p.isActive && p.legalStatus !== 'EXTINTO'),
+      aOrdemBlockingProcesses: []
+    };
+  }
+
+  const active = processes.filter((p) => p.isActive && p.legalStatus !== 'EXTINTO');
+  if (input.extinguishProcessId && active.length > 0) {
+    const matched = active.find((p) => p.processId === input.extinguishProcessId);
+    if (!matched) {
+      return {
+        allowedForProcessExtinction: false,
+        allowedForFullFreedom: false,
+        resultingMode: 'MANTIDO_OUTRO_PROCESSO',
+        remainingActive: active,
+        aOrdemBlockingProcesses: active.filter(
+          (p) => p.processRole === 'A_ORDEM' && hasValidDetentionTitle(p).valid
+        ),
+        blockingReason: `Processo alvo (${input.extinguishProcessId}) não se encontra ativo nesta FUR para extinção.`
+      };
+    }
+  }
+
+  const { targetProcess, remainingActive } = detectOtherActiveProcesses(
+    processes,
+    input.extinguishProcessId
+  );
+  const remainingCustodialTitles = remainingActive.filter((p) => hasValidDetentionTitle(p).valid);
+  const aOrdemBlockingProcesses = remainingCustodialTitles.filter(
+    (p) => p.processRole === 'A_ORDEM'
+  );
+  const blockResultMode: ChainReleaseLockResult['resultingMode'] =
+    remainingCustodialTitles.length > 0 ? 'MANTIDO_OUTRO_PROCESSO' : 'SOLTURA_DEFINITIVA';
+
+  // Validar não revogação do mandado
+  if (
+    input.warrantRevoked === true ||
+    input.warrantStatus === 'REVOGADO' ||
+    input.checklist?.warrantRevoked === true ||
+    input.checklist?.warrantStatus === 'REVOGADO'
+  ) {
+    return {
+      allowedForProcessExtinction: false,
+      allowedForFullFreedom: false,
+      resultingMode: blockResultMode,
+      targetProcess,
+      remainingActive: remainingCustodialTitles,
+      aOrdemBlockingProcesses,
+      blockingReason:
+        'Bloqueio Legal: mandado/ordem de soltura REVOGADO não autoriza extinção nem soltura.'
+    };
+  }
+
+  // Validar compatibilidade com recluso alvo
+  const warrantTargetInmate = (
+    input.warrantTargetInmateId ||
+    input.checklist?.warrantTargetInmateId ||
+    ''
+  ).trim();
+  const expectedInmateId = (input.inmateId || targetProcess?.inmateId || '').trim();
+  if (warrantTargetInmate && expectedInmateId && warrantTargetInmate !== expectedInmateId) {
+    return {
+      allowedForProcessExtinction: false,
+      allowedForFullFreedom: false,
+      resultingMode: blockResultMode,
+      targetProcess,
+      remainingActive: remainingCustodialTitles,
+      aOrdemBlockingProcesses,
+      blockingReason: `Bloqueio Legal: mandado emitido para a FUR ${warrantTargetInmate}, incompatível com o recluso ${expectedInmateId}.`
+    };
+  }
+
+  // Validar compatibilidade de mandado x processo alvo
+  const warrantTargetProc = (
+    input.warrantTargetProcessId ||
+    input.checklist?.warrantTargetProcessId ||
+    ''
+  ).trim();
+  if (warrantTargetProc && targetProcess && warrantTargetProc !== targetProcess.processId) {
+    return {
+      allowedForProcessExtinction: false,
+      allowedForFullFreedom: false,
+      resultingMode: blockResultMode,
+      targetProcess,
+      remainingActive: remainingCustodialTitles,
+      aOrdemBlockingProcesses,
+      blockingReason: `Bloqueio de Cadeia: o mandado apresentado refere-se ao processo ${warrantTargetProc}, incompatível com o processo alvo (${targetProcess.processNumber}).`
+    };
+  }
+
+  // Validar vigência do mandado se informada
+  const refIso = (input.referenceDateIso || todayIsoDate()).slice(0, 10);
+  const validUntilRaw = (input.warrantValidUntil || input.checklist?.warrantValidUntil || '').trim();
+  if (validUntilRaw) {
+    const validUntilIso = validUntilRaw.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(validUntilIso) && validUntilIso < refIso) {
+      return {
+        allowedForProcessExtinction: false,
+        allowedForFullFreedom: false,
+        resultingMode: blockResultMode,
+        targetProcess,
+        remainingActive: remainingCustodialTitles,
+        aOrdemBlockingProcesses,
+        blockingReason: `Bloqueio Legal: ordem/mandado de soltura caducado em ${validUntilIso} (referência ${refIso}).`
+      };
+    }
+  }
+
+  // Validar autenticidade do mandado/ordem judicial e entidade emissora
+  const warrantCheck = validateWarrantRequirementForRelease(input.modality, input.checklist);
+  if (!warrantCheck.valid) {
+    return {
+      allowedForProcessExtinction: false,
+      allowedForFullFreedom: false,
+      resultingMode: blockResultMode,
+      targetProcess,
+      remainingActive: remainingCustodialTitles,
+      aOrdemBlockingProcesses,
+      blockingReason: warrantCheck.message
+    };
+  }
+
+  const effectiveAuthority = (
+    input.warrantIssuerAuthority ??
+    input.checklist?.issuingAuthorityOrgan ??
+    ''
+  ).trim();
+  if (
+    input.modality !== 'CUMPRIMENTO_PENA' &&
+    !input.checklist?.excessPreventiveDetentionDeclared &&
+    !effectiveAuthority
+  ) {
+    return {
+      allowedForProcessExtinction: false,
+      allowedForFullFreedom: false,
+      resultingMode: blockResultMode,
+      targetProcess,
+      remainingActive: remainingCustodialTitles,
+      aOrdemBlockingProcesses,
+      blockingReason: 'Bloqueio Legal: especifique a autoridade judiciária emissora da ordem de soltura.'
+    };
+  }
+
+  // Bloquear cumprimento integral / LC sobre processo ainda em recurso sem trânsito
+  if (
+    targetProcess &&
+    (input.modality === 'CUMPRIMENTO_PENA' || input.modality === 'LIBERDADE_CONDICIONAL') &&
+    (targetProcess.legalStatus === 'RECORRENTE' || targetProcess.hasPendingAppeal)
+  ) {
+    return {
+      allowedForProcessExtinction: false,
+      allowedForFullFreedom: false,
+      resultingMode: blockResultMode,
+      targetProcess,
+      remainingActive: remainingCustodialTitles,
+      aOrdemBlockingProcesses,
+      blockingReason: `Processo ${targetProcess.processNumber} encontra-se em recurso pendente sem trânsito em julgado; soltura só via Liberdade Provisória ou Absolvição com mandado.`
+    };
+  }
+
+  if (remainingCustodialTitles.length > 0) {
+    const activeNums = remainingCustodialTitles
+      .map((p) => `${p.processNumber}${p.processRole === 'A_ORDEM' ? ' [À ORDEM]' : ''}`)
+      .join(', ');
+    return {
+      allowedForProcessExtinction: true,
+      allowedForFullFreedom: false,
+      resultingMode: 'MANTIDO_OUTRO_PROCESSO',
+      targetProcess,
+      remainingActive: remainingCustodialTitles,
+      aOrdemBlockingProcesses,
+      blockingReason: `Trava Cadeia-a-Cadeia: o recluso permanece preso à ordem de ${remainingCustodialTitles.length} outro(s) título(s) de detenção ativo(s): ${activeNums}. A liberdade física é bloqueada e a custódia mantém-se ativa.`
+    };
+  }
+
+  return {
+    allowedForProcessExtinction: true,
+    allowedForFullFreedom: true,
+    resultingMode: 'SOLTURA_DEFINITIVA',
+    targetProcess,
+    remainingActive: [],
+    aOrdemBlockingProcesses: []
+  };
+}
+
 /**
  * Trava 3: Alertas automáticos de Excesso de Prisão Preventiva (15 dias e 5 dias antes do vencimento)
  */
@@ -537,15 +818,38 @@ export function scanPreventiveDetentionAlerts(
 }
 
 /**
- * Validação estrita para instrução/execução de Liberdade Condicional (Art. 59.º, 60.º e 63.º CP):
- * - Bloqueia crimes inadmissíveis (Art. 63.º CP)
+ * Validação estrita para instrução/execução de Liberdade Condicional (Art. 59.º, 60.º, 63.º e 64.º CPA):
+ * - Bloqueia crimes inadmissíveis (Art. 63.º CPA)
+ * - Bloqueia se houver revogação ativa de LC (Art. 64.º CPA)
  * - Garante piso efetivo mínimo de 6 meses (já descontada a detração) e fração legal atingida
+ * - Exige consentimento expresso do recluso E decisão judicial concessória (CONCEDIDA)
  */
 export function validateConditionalParoleEligibilityForExit(
   inmate: Inmate,
   processes: JudicialProcess[],
-  referenceDateIso?: string
+  referenceDateIso?: string,
+  targetProcessId?: string
 ): { valid: boolean; reason?: string } {
+  const activeCondemned = processes.filter(
+    (p) =>
+      p.isActive &&
+      p.legalStatus !== 'EXTINTO' &&
+      p.processPhaseStatus !== 'ABSORVIDO_CUMULO' &&
+      (p.legalStatus === 'CONDENADO' || p.legalStatus === 'TRANSITO_EM_JULGADO')
+  );
+
+  if (
+    activeCondemned.some(
+      (p) => p.decisaoJudicialLc?.estado === 'REVOGADA' || p.estadoLc === 'REVOGADA'
+    )
+  ) {
+    return {
+      valid: false,
+      reason:
+        'Bloqueio Art. 64.º CPA: existe revogação de Liberdade Condicional ativa; nova concessão depende de cumprimento do remanescente e nova decisão judicial.'
+    };
+  }
+
   const summary = evaluateInmatePenalDeadlinesSummary(inmate, processes, referenceDateIso);
   if (summary.primaryLiquidation) {
     if (summary.primaryLiquidation.lcRuleApplied === 'VEDADA_ART_63') {
@@ -559,7 +863,7 @@ export function validateConditionalParoleEligibilityForExit(
         valid: false,
         reason:
           summary.lcBlockReason ||
-          'Requisitos legais da Liberdade Condicional (Art. 59.º CP / piso mínimo de 6 meses) ainda não atingidos.'
+          'Requisitos legais da Liberdade Condicional (Art. 59.º CPA / piso mínimo de 6 meses) ainda não atingidos.'
       };
     }
   } else if (inmate.legal.crimeInadmissivelLc) {
@@ -568,6 +872,28 @@ export function validateConditionalParoleEligibilityForExit(
       reason: 'Liberdade Condicional vedada pelo Art. 63.º CP.'
     };
   }
+
+  const targetProc =
+    (targetProcessId ? activeCondemned.find((p) => p.processId === targetProcessId) : undefined) ||
+    activeCondemned[0];
+  if (targetProc) {
+    if (targetProc.consentimentoReclusoLc !== true) {
+      return {
+        valid: false,
+        reason:
+          'Bloqueio Art. 59.º CPA: saída em Liberdade Condicional exige consentimento expresso do recluso registado no processo.'
+      };
+    }
+    if (targetProc.decisaoJudicialLc?.estado !== 'CONCEDIDA') {
+      return {
+        valid: false,
+        reason: `Bloqueio Art. 59.º CPA: saída em Liberdade Condicional exige decisão judicial concessória (CONCEDIDA); estado atual: ${
+          targetProc.decisaoJudicialLc?.estado || 'PENDENTE'
+        }.`
+      };
+    }
+  }
+
   return { valid: true };
 }
 

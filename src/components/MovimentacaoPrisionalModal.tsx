@@ -62,7 +62,9 @@ import {
   evaluateFurTransition,
   getAllowedFurCapabilities,
   resolveCustodyFromInmate,
-  type FurEvent
+  toCanonicalFurStatus,
+  type FurEvent,
+  type FurTransitionEvaluation
 } from '../utils/furStateMachine';
 import {
   BLOCO_FAMILIA_LABELS,
@@ -83,6 +85,7 @@ interface MovimentacaoPrisionalModalProps {
   provinceId: ProvinceId;
   currentUser: PnapUser;
   apiActive?: boolean;
+  initialFocusPanel?: HubFocusPanel;
   onClose: () => void;
   onOpenEntradaSaida: (
     tab: 'admissions' | 'releases' | 'transfers' | 'recapture' | 'passes' | 'new_admission' | 'new_exit',
@@ -107,12 +110,13 @@ export const MovimentacaoPrisionalModal: React.FC<MovimentacaoPrisionalModalProp
   provinceId,
   currentUser,
   apiActive = false,
+  initialFocusPanel = 'ledger',
   onClose,
   onOpenEntradaSaida,
   onOpenTransicao,
   onOpenInmateDossierTab
 }) => {
-  const [focusPanel, setFocusPanel] = useState<HubFocusPanel>('ledger');
+  const [focusPanel, setFocusPanel] = useState<HubFocusPanel>(initialFocusPanel);
   const [, setStoreTick] = useState(0);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -236,7 +240,7 @@ export const MovimentacaoPrisionalModal: React.FC<MovimentacaoPrisionalModalProp
       ? extHydratedInmate
       : pnapStore.getInmates().find((i) => i.inmateId === extSelectedItem?.inmateId);
 
-  const extTransitionEval = useMemo(() => {
+  const extTransitionEval = useMemo<FurTransitionEvaluation | null>(() => {
     const targetInm = extInmate;
     const rawCustody = targetInm
       ? targetInm.isTerminalClosure
@@ -247,7 +251,12 @@ export const MovimentacaoPrisionalModal: React.FC<MovimentacaoPrisionalModalProp
       : null;
     if (!rawCustody) return null;
     if (extType === 'HOSPITALIZACAO_EXTERNA' && rawCustody === 'EM_DILIGENCIA_EXTERNA') {
-      return { allowed: true, event: 'INICIAR_CONDUCAO' as FurEvent };
+      return {
+        allowed: true,
+        fromStatus: toCanonicalFurStatus(rawCustody),
+        toStatus: 'EM_CONDUCAO_EXTERNA',
+        event: 'INICIAR_CONDUCAO'
+      };
     }
     const ev: FurEvent = extType.startsWith('RETORNO_') ? 'RETORNAR_CONDUCAO' : 'INICIAR_CONDUCAO';
     return evaluateFurTransition(rawCustody, ev);

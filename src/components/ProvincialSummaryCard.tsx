@@ -45,8 +45,11 @@ export const ProvincialSummaryCard: React.FC<ProvincialSummaryCardProps> = ({
 
   const stats = pnapStore.getProvinceStats(provinceId);
   const establishments: EstablishmentProfile[] = pnapStore.getEstablishments(provinceId);
-  const preventivePct = Math.round((stats.preventiveCount / Math.max(1, stats.activeInmates)) * 100);
-  const convictedPct = Math.max(0, 100 - preventivePct);
+  const preventivePct =
+    stats.activeInmates > 0
+      ? Math.round((stats.preventiveCount / stats.activeInmates) * 100)
+      : 0;
+  const convictedPct = stats.activeInmates > 0 ? Math.max(0, 100 - preventivePct) : 0;
   const externalConductionOutCount = pnapStore
     .getInmates()
     .filter(
@@ -99,7 +102,7 @@ export const ProvincialSummaryCard: React.FC<ProvincialSummaryCardProps> = ({
             <div className="text-xl font-extrabold text-white leading-tight">
               {establishments.length > 0 ? establishments.length : stats.establishmentsCount}
             </div>
-            <div className="text-[11px] text-slate-400">Cadeias na província</div>
+            <div className="text-[11px] text-slate-400">Estabelecimentos</div>
           </div>
 
           <div>
@@ -138,7 +141,7 @@ export const ProvincialSummaryCard: React.FC<ProvincialSummaryCardProps> = ({
           <div className="flex items-center justify-between text-[11px]">
             <span className="font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
               <Building2 className="w-3.5 h-3.5 text-blue-400" />
-              Cadeias em {province.name}
+              Estabelecimentos em {province.name}
             </span>
             <span className="text-slate-500 tabular-nums">{establishments.length}</span>
           </div>

@@ -89,8 +89,85 @@ import {
   ExternalConductionType,
   ExternalConductionVehicle,
   HospitalGuardShiftEntry,
-  UserRole
+  UserRole,
+  AgendaTimeWindow,
+  OperationalEvent,
+  OperationalEventAck,
+  OperationalEventCategory,
+  OperationalEventSourceModule,
+  AtendimentoClinico,
+  DisciplinaryDocumentRef,
+  DisciplinaryProcessState,
+  DisciplinaryReclusoHearing,
+  DisciplinarySanctionType,
+  DisciplinarySeverity,
+  HealthOperationalCounters,
+  IsolationHealthTask,
+  JudicialCommunicationRecord,
+  JudicialCommunicationStatus,
+  JudicialCommunicationType,
+  JudicialDecisionHistoryEntry,
+  MedidaCoacaoType,
+  PenalControlWorkspaceKpis,
+  Prescricao,
+  PreventiveSuspensionInterval,
+  ProcessoDisciplinar,
+  ProcessRole,
+  SolicitacaoSaidaMedica,
+  TipoAtendimentoClinico,
+  TipoSolicitacaoSaidaMedica,
+  TriagemEntradaSaude,
+  MatriculaEnsinoFormacao,
+  ModalidadeEnsinoFormacao,
+  ParecerReabilitacao,
+  ParecerReabilitacaoEstado,
+  PlanoIndividualReabilitacao,
+  PlanoIndividualVersao,
+  RegistoTrabalhoOficina,
+  RehabilitationCrimeFamilyBucket,
+  RehabilitationWorkspaceKpis,
+  TipoEntidadeTrabalho
 } from '../types/pnap';
+import {
+  buildOperationalAgendaEvents,
+  filterAndMaskEventsForRole,
+  filterEventsByTimeWindow
+} from '../utils/operationalAgendaEngine';
+import {
+  DISCIPLINARY_SANCTION_LABELS,
+  addBusinessDaysIso,
+  addCalendarDaysIso,
+  canStartSanctionExecution,
+  computeDisciplinaryFurProjection,
+  evaluateDefenseReadiness,
+  generateIsolationHealthTasks,
+  validateSanctionByLegalMatrix,
+  verifyDisciplinaryCellAvailability
+} from '../utils/disciplinaryWorkflow';
+import {
+  applyOperationalHealthFlagsToInmate,
+  buildAutoTriagemEntrada72h,
+  canUserScopeHealthRecord,
+  computeHealthOperationalCounters,
+  sanitizeHealthCountersResponse,
+  syncSolicitacaoSaidaWithConductionStatus,
+  validateTriagemEntradaPayload
+} from '../utils/healthWorkflow';
+import {
+  buildBoundedOperationIds,
+  canAuthorizeObservationExtension,
+  canManageRehabActivitiesAndOpinions,
+  canManageRehabPlan,
+  canProposeObservationExtension,
+  canUserScopeRehab,
+  computeEducationPriorityFlags,
+  computeRehabWorkspaceKpis,
+  mapCrimeFamilyCodeToRehabBucket,
+  resolvePlanKindForInmate,
+  resolveTechnicalBlockRecommendation,
+  validateCourtRequest15dInsistence,
+  validateWorkRegistrationPayload
+} from '../utils/rehabilitationWorkflow';
 
 function buildInlineInmateAvatar(fullName: string): string {
   const parts = fullName.trim().split(/\s+/);
@@ -184,7 +261,9 @@ import {
   generateFreedomCertNumber,
   generateInternalInquiryNumber,
   generateReleaseGuideNumber,
+  hasValidDetentionTitle,
   isAutopsyMandatoryForDeath,
+  validateChainReleaseLock,
   validateConditionalParoleEligibilityForExit,
   validateWarrantRequirementForRelease
 } from '../utils/exitWorkflow';
@@ -205,14 +284,18 @@ import {
   validateRecapturePayload
 } from '../utils/returnRecaptureWorkflow';
 import {
+  DEFAULT_LC_OPERATIONAL_PREP_DAYS,
   NEXT_PHASE_BY_MILESTONE,
+  computeRevokedParoleLiquidation,
   computeSentenceLiquidation,
   evaluateInmatePenalDeadlinesSummary,
   mergeCalendarIntervalsAndCountUniqueDays,
   normalizeIsoDateOnly,
   resolveEffectivePhaseStatus,
+  validateAcrescimo4Meses,
   validateCumuloJuridico,
-  validateEspecialComplexidade
+  validateEspecialComplexidade,
+  validatePreventiveSuspensionInterval
 } from '../utils/penalDeadlinesEngine';
 import {
   DEFAULT_DISCIPLINARY_ISOLATION_DAYS,
@@ -282,14 +365,17 @@ function consolidateOfflineProcesses(
       activeProcessesCount: 0
     };
   }
-  const hasCondenado = active.some((p) => p.legalStatus === 'CONDENADO');
-  const hasRecorrente = active.some((p) => p.legalStatus === 'RECORRENTE');
+  const rank: Record<LegalStatus, number> = {
+    TRANSITO_EM_JULGADO: 5,
+    CONDENADO: 4,
+    RECORRENTE: 3,
+    PREVENTIVO: 2,
+    DETIDO: 1,
+    EXTINTO: 0
+  };
+  const sorted = [...active].sort((a, b) => (rank[b.legalStatus] || 0) - (rank[a.legalStatus] || 0));
   return {
-    consolidatedLegalStatus: hasCondenado
-      ? 'CONDENADO'
-      : hasRecorrente
-      ? 'RECORRENTE'
-      : active[0].legalStatus,
+    consolidatedLegalStatus: sorted[0].legalStatus,
     activeProcessesCount: active.length
   };
 }
@@ -342,6 +428,7 @@ function syncOfflineInmateWithPenalDeadlines(inmate: Inmate, procs: JudicialProc
             eligibleParoleDate: liq.dataLc || '',
             ...(liq.dataLicenca14 ? { quarterSentenceDate: liq.dataLicenca14 } : {}),
             ...(liq.twoThirdsDate ? { twoThirdsDate: liq.twoThirdsDate } : {}),
+            ...(liq.dataLc56Individual ? { fiveSixthsDate: liq.dataLc56Individual } : {}),
             crimeInadmissivelLc: Boolean(primaryCond?.crimeInadmissivelLc),
             crimeGraveTwoThirds: Boolean(primaryCond?.crimeGraveTwoThirds)
           }
@@ -439,8 +526,21 @@ class PnapStoreService {
   private auditLogs: AuditLogEvent[] = [...MOCK_AUDIT_LOGS];
   private movements: MovementRecord[] = [];
   private externalConductions: ExternalConductionRecord[] = [];
+  private agendaAcks: Record<string, OperationalEventAck> = {};
+  private disciplinaryCases: ProcessoDisciplinar[] = [];
+  private isolationHealthTasks: IsolationHealthTask[] = [];
   private judicialProcessesByInmate: Record<string, JudicialProcess[]> = {};
   private healthRecordsByInmate: Record<string, HealthRecord[]> = {};
+  private healthTriages: TriagemEntradaSaude[] = [];
+  private healthConsultations: AtendimentoClinico[] = [];
+  private healthPrescriptions: Prescricao[] = [];
+  private healthExitRequests: SolicitacaoSaidaMedica[] = [];
+  private rehabPlans: PlanoIndividualReabilitacao[] = [];
+  private rehabEducations: MatriculaEnsinoFormacao[] = [];
+  private rehabWorks: RegistoTrabalhoOficina[] = [];
+  private rehabOpinions: ParecerReabilitacao[] = [];
+  private judicialCommunications: JudicialCommunicationRecord[] = [];
+  private lcPrepWindowDays: number = DEFAULT_LC_OPERATIONAL_PREP_DAYS;
   private listeners: Array<() => void> = [];
 
   private resolveCustody(inmate: Inmate): CustodyState {
@@ -522,6 +622,71 @@ class PnapStoreService {
     };
     this.judicialProcessesByInmate[inmateId] = [seedProc];
     return this.judicialProcessesByInmate[inmateId];
+  }
+
+  private syncEligibleLcOpinionOffline(
+    user: PnapUser,
+    inmate: Inmate,
+    allProcs: JudicialProcess[]
+  ): void {
+    const custody = this.resolveCustody(inmate);
+    if (custody === 'LIBERTADO' || custody === 'FALECIDO' || inmate.isTerminalClosure) return;
+    const todayIso = new Date().toISOString().split('T')[0];
+    const nowIso = new Date().toISOString();
+    const lcPrepWindowDays = Math.max(
+      1,
+      Math.min(180, Math.floor(Number(this.lcPrepWindowDays) || DEFAULT_LC_OPERATIONAL_PREP_DAYS))
+    );
+    const summary = evaluateInmatePenalDeadlinesSummary(inmate, allProcs, todayIso, lcPrepWindowDays);
+    const liq = summary.primaryLiquidation;
+    if (
+      !liq?.inLcPrepWindow ||
+      !liq.processId ||
+      liq.lcRuleApplied === 'VEDADA_ART_63' ||
+      liq.decisaoJudicialLcEstado === 'CONCEDIDA' ||
+      liq.decisaoJudicialLcEstado === 'REVOGADA'
+    ) {
+      return;
+    }
+    const activeCycleId =
+      inmate.admissionCycles?.find((c) => c.status === 'ATIVO')?.cycleId ||
+      inmate.admission?.admissionId ||
+      `adm-${inmate.inmateId}`;
+    const detId = `par-lc-${liq.processId}-${activeCycleId}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (this.rehabOpinions.some((o) => o.id === detId)) return;
+    const autoOpinion: ParecerReabilitacao = {
+      id: detId,
+      parecerNumber: `PAR-LC-${todayIso.slice(0, 4)}-${detId.slice(-6).toUpperCase()}`,
+      furId: inmate.inmateId,
+      internamentoId: activeCycleId,
+      processId: liq.processId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      estabelecimentoId: inmate.establishmentId,
+      finalidade: 'LIBERDADE_CONDICIONAL',
+      evolucao: `Solicitação automática (Controlo Penal · regra interna ${lcPrepWindowDays}d) para parecer técnico de LC (${liq.marcoLcAplicavel} em ${liq.dataLc}).`,
+      escolaridadeFormacao: inmate.rehabilitation.coursesEnrolled?.join(', ') || 'Em apuramento',
+      participacao: 'A avaliar pela equipa de Reabilitação',
+      assiduidade: 'A preencher pelo técnico',
+      aproveitamento: 'A preencher pelo técnico',
+      trabalho: inmate.rehabilitation.jobAssignment || 'Sem afetação registada',
+      comportamento: inmate.rehabilitation.conductClassification || 'A confirmar com Disciplina',
+      ambienteFamiliar: inmate.profile.emergencyContact?.name
+        ? `${inmate.profile.emergencyContact.name} (${inmate.profile.emergencyContact.relationship})`
+        : 'A confirmar',
+      recomendacoes: 'Emitir parecer técnico informativo para instrução ao TEP (não vinculativo).',
+      anexos: [],
+      tecnicoUid: user.uid,
+      tecnicoNome: 'Controlo Penal (Solicitação Automática)',
+      dataParecer: nowIso,
+      estado: 'PENDENTE',
+      informativoNaoVinculativo: true,
+      version: 1,
+      criadoEm: nowIso,
+      updatedAt: nowIso
+    };
+    this.rehabOpinions.unshift(autoOpinion);
   }
 
   precheckInmateOffline(
@@ -834,6 +999,282 @@ class PnapStoreService {
         version: 2
       });
     }
+
+    // Seed inicial do Módulo Saúde (Triagem 72h pendente para demonstração em unidade ativa)
+    const nowMs = Date.now();
+    const nowIsoSeed = new Date(nowMs).toISOString();
+    const pendingSeedInmates = this.inmates
+      .filter((i) => this.resolveCustody(i) === 'ATIVO_NA_UNIDADE')
+      .slice(0, 3);
+    pendingSeedInmates.forEach((inm, idx) => {
+      const admMatch = this.admissions.find((a) => a.inmateId === inm.inmateId);
+      const admId = admMatch?.admissionId || inm.admission.admissionId;
+      this.healthTriages.push({
+        id: `tri-${admId}`,
+        furId: inm.inmateId,
+        admissionId: admId,
+        matricula: inm.profile.matricula,
+        inmateName: inm.profile.fullName,
+        provinceId: inm.provinceId,
+        estabelecimentoId: inm.establishmentId,
+        status: idx === 0 ? 'PENDENTE' : 'CONCLUIDA',
+        geradaEm: new Date(nowMs - (idx === 0 ? 14 : 96) * 3600000).toISOString(),
+        prazo72hAt: new Date(nowMs + (idx === 0 ? 58 : -24) * 3600000).toISOString(),
+        urgenteEntrada: idx === 0,
+        sinaisVitais:
+          idx === 0
+            ? {}
+            : { pressaoArterial: '120/80', temperaturaC: '36.6', frequenciaCardiaca: '74' },
+        lesoesEntrada: { possuiLesoes: false },
+        doencasCronicas: inm.health.chronicDiseases || [],
+        doencasTransmissiveis: [],
+        alertaContagio: Boolean(inm.healthAlerts?.infectiousRisk),
+        ...(inm.admission?.gestanteMes ? { gestanteMes: inm.admission.gestanteMes } : {}),
+        ...(idx > 0
+          ? {
+              concluidaEm: new Date(nowMs - 48 * 3600000).toISOString(),
+              triageOutcome: 'APTO_COMUM' as const,
+              profissionalUid: 'seed-health',
+              profissionalNome: 'Dr. António Kambinda'
+            }
+          : {}),
+        updatedAt: nowIsoSeed
+      });
+    });
+
+    if (seedLuanda) {
+      const prescIdSeed = 'presc-seed-001';
+      this.healthConsultations.push({
+        id: 'atend-seed-001',
+        furId: seedLuanda.inmateId,
+        matricula: seedLuanda.profile.matricula,
+        inmateName: seedLuanda.profile.fullName,
+        provinceId: seedLuanda.provinceId,
+        estabelecimentoId: seedLuanda.establishmentId,
+        atendimentoAt: nowIsoSeed,
+        tipoAtendimento: 'CONSULTA_ROTINA',
+        queixa: 'Cefaleia tensional intermitente e lombalgia ligeira.',
+        exameObjetivo: 'TA 125/80 mmHg · Apirético · Auscultação cardiopulmonar sem alterações.',
+        diagnostico: 'Cefaleia tensional benigna (R51)',
+        conduta: 'Analgesia oral simples por 5 dias e hidratação reforçada.',
+        alertaContagio: false,
+        regimeInternamento: 'AMBULATORIO',
+        prescricaoIds: [prescIdSeed],
+        profissionalUid: 'seed-health',
+        profissionalNome: 'Dr. António Kambinda',
+        immutable: true,
+        createdAt: nowIsoSeed
+      });
+      this.healthPrescriptions.push({
+        id: prescIdSeed,
+        atendimentoId: 'atend-seed-001',
+        furId: seedLuanda.inmateId,
+        matricula: seedLuanda.profile.matricula,
+        inmateName: seedLuanda.profile.fullName,
+        provinceId: seedLuanda.provinceId,
+        estabelecimentoId: seedLuanda.establishmentId,
+        medicamento: 'Paracetamol',
+        dosagem: '500mg',
+        posologia: '1 comp. 8/8h se dor',
+        duracaoDias: 5,
+        viaAdministracao: 'Oral',
+        farmaciaEstado: 'PRESCRITA',
+        prescritoEm: nowIsoSeed,
+        prescritoPorUid: 'seed-health',
+        prescritoPorNome: 'Dr. António Kambinda',
+        updatedAt: nowIsoSeed
+      });
+    }
+
+    // Seed inicial coerente do Módulo Reabilitação vinculado a FUR + internamentoId
+    const activeSeedInmates = this.inmates.filter(
+      (i) => i.currentStatus === 'ATIVO' && !i.isTerminalClosure
+    );
+    const firstActive = activeSeedInmates[0];
+    const secondActive = activeSeedInmates[1];
+
+    if (firstActive) {
+      const adm1Idx = this.admissions.findIndex((a) => a.inmateId === firstActive.inmateId);
+      const intern1 =
+        (adm1Idx >= 0 ? this.admissions[adm1Idx].admissionId : firstActive.admission?.admissionId) ||
+        `adm-seed-${firstActive.inmateId}`;
+      const plan1Id = 'pir-seed-001';
+      const plan1Num = firstActive.admission?.triageIndividualPlanRef || 'PIR-LUA-2025-001';
+      const plan1Kind = resolvePlanKindForInmate(firstActive);
+      const start1 = new Date(nowMs - 40 * 86_400_000).toISOString();
+
+      this.rehabPlans.push({
+        id: plan1Id,
+        planNumber: plan1Num,
+        furId: firstActive.inmateId,
+        internamentoId: intern1,
+        matricula: firstActive.profile.matricula,
+        inmateName: firstActive.profile.fullName,
+        provinceId: firstActive.provinceId,
+        estabelecimentoId: firstActive.establishmentId,
+        tipo: plan1Kind,
+        estado: 'ATIVO',
+        regimeProposto: 'SEMIABERTO',
+        trabalho: 'Oficina de Carpintaria do EP',
+        formacao: 'Marcenaria Básica',
+        escolaridade: '7.ª Classe (EJA)',
+        atividadesFormativas: 'Educação Cívica e Mediação',
+        temposLivres: 'Biblioteca e Desporto',
+        assinaturaOuDigitalRecluso: true,
+        responsaveisTecnicos: ['Dra. Catarina Domingos'],
+        datasRevisao: [start1.slice(0, 10)],
+        proximaRevisaoAt: new Date(nowMs + 14 * 86_400_000).toISOString().slice(0, 10),
+        versoes: [
+          {
+            versaoNumero: 1,
+            estado: 'ATIVO',
+            regimeProposto: 'SEMIABERTO',
+            trabalho: 'Oficina de Carpintaria do EP',
+            formacao: 'Marcenaria Básica',
+            escolaridade: '7.ª Classe (EJA)',
+            atividadesFormativas: 'Educação Cívica e Mediação',
+            temposLivres: 'Biblioteca e Desporto',
+            assinaturaOuDigitalRecluso: true,
+            responsaveisTecnicos: ['Dra. Catarina Domingos'],
+            datasRevisao: [start1.slice(0, 10)],
+            registadoAt: start1,
+            registadoPorUid: 'seed-rehab',
+            registadoPorNome: 'Dra. Catarina Domingos'
+          }
+        ],
+        version: 1,
+        criadoEm: start1,
+        criadoPorUid: 'seed-rehab',
+        criadoPorNome: 'Dra. Catarina Domingos',
+        updatedAt: start1
+      });
+
+      firstActive.rehabilitation = {
+        ...firstActive.rehabilitation,
+        activePlanId: plan1Id,
+        activePlanKind: plan1Kind,
+        activePlanStatus: 'ATIVO',
+        activePlanVersion: 1,
+        jobAssignment: 'Oficina de Carpintaria do EP',
+        totalPeculioKz: 18500
+      };
+
+      this.rehabEducations.push({
+        id: 'edu-seed-001',
+        furId: firstActive.inmateId,
+        internamentoId: intern1,
+        matricula: firstActive.profile.matricula,
+        inmateName: firstActive.profile.fullName,
+        provinceId: firstActive.provinceId,
+        estabelecimentoId: firstActive.establishmentId,
+        modalidade: 'ESCOLARIDADE',
+        curso: '7.ª Classe · Ensino de Jovens e Adultos',
+        instituicaoFormador: 'MED / Escola Interna do EP',
+        dataInicio: start1.slice(0, 10),
+        frequencia: 'Diária (Manhã)',
+        assiduidadePercent: 92,
+        aproveitamento: 'EM_CURSO',
+        prioridadeAplicada: false,
+        prioridadeMotivos: [],
+        estado: 'ATIVA',
+        proximaAvaliacaoAt: new Date(nowMs + 10 * 86_400_000).toISOString().slice(0, 10),
+        registadoPorUid: 'seed-rehab',
+        registadoPorNome: 'Dra. Catarina Domingos',
+        version: 1,
+        criadoEm: start1,
+        updatedAt: start1
+      });
+
+      this.rehabWorks.push({
+        id: 'wrk-seed-001',
+        furId: firstActive.inmateId,
+        internamentoId: intern1,
+        matricula: firstActive.profile.matricula,
+        inmateName: firstActive.profile.fullName,
+        provinceId: firstActive.provinceId,
+        estabelecimentoId: firstActive.establishmentId,
+        atividade: 'Marcenaria & Reparação de Mobiliário',
+        entidade: 'Oficina Central do EP',
+        tipoEntidade: 'PUBLICA_EP',
+        local: 'Pavilhão de Oficinas',
+        tipoTrabalho: 'OFICINA_EP',
+        aptidaoFisicoMental: 'APTO',
+        horario: '08h00–12h00',
+        assiduidadePercent: 95,
+        producao: '14 carteiras escolares recuperadas',
+        remuneracaoPeculio: 18500,
+        dataInicio: start1.slice(0, 10),
+        proximaAvaliacaoAt: new Date(nowMs + 12 * 86_400_000).toISOString().slice(0, 10),
+        estado: 'ATIVO',
+        registadoPorUid: 'seed-rehab',
+        registadoPorNome: 'Dra. Catarina Domingos',
+        version: 1,
+        criadoEm: start1,
+        updatedAt: start1
+      });
+
+      this.rehabOpinions.push({
+        id: 'par-seed-001',
+        parecerNumber: 'PAR-REAB-2025-001',
+        furId: firstActive.inmateId,
+        internamentoId: intern1,
+        matricula: firstActive.profile.matricula,
+        inmateName: firstActive.profile.fullName,
+        provinceId: firstActive.provinceId,
+        estabelecimentoId: firstActive.establishmentId,
+        finalidade: 'GERAL',
+        evolucao: 'Adaptação positiva às regras internas e assiduidade regular.',
+        escolaridadeFormacao: 'Frequenta 7.ª Classe (92% assiduidade)',
+        participacao: 'Ativa em oficina e biblioteca',
+        assiduidade: '95% trabalho · 92% aulas',
+        aproveitamento: 'Bom aproveitamento prático',
+        trabalho: 'Oficina de Marcenaria (18.500 Kz acumulados)',
+        comportamento: 'Sem infrações disciplinares no ciclo',
+        ambienteFamiliar: 'Visitas regulares da mãe e cônjuge',
+        recomendacoes: 'Manter acompanhamento formativo até revisão semestral do PIR.',
+        anexos: [],
+        tecnicoUid: 'seed-rehab',
+        tecnicoNome: 'Dra. Catarina Domingos',
+        dataParecer: nowIsoSeed,
+        estado: 'FAVORAVEL',
+        informativoNaoVinculativo: true,
+        version: 1,
+        criadoEm: nowIsoSeed,
+        updatedAt: nowIsoSeed
+      });
+    }
+
+    if (secondActive) {
+      const adm2Idx = this.admissions.findIndex((a) => a.inmateId === secondActive.inmateId);
+      const startObs = new Date(nowMs - 24 * 86_400_000).toISOString();
+      const due30 = computeSlaDaysDeadline(startObs, 30);
+      const due15 = computeSlaDaysDeadline(startObs, 15);
+      if (adm2Idx >= 0) {
+        this.admissions[adm2Idx] = {
+          ...this.admissions[adm2Idx],
+          observationConclusionAct: this.admissions[adm2Idx].observationConclusionAct || {
+            status: 'PENDENTE',
+            startedAtReception: startObs,
+            dueAt30Days: due30,
+            effectiveDueAt: due30,
+            signedByDirector: false,
+            signedBySpecialists: false,
+            signedByInmate: false,
+            sentToProvincialDirectorate: false,
+            version: 1
+          },
+          courtRequestTask: this.admissions[adm2Idx].courtRequestTask || {
+            status: 'ENVIADO',
+            oficioNumber: `OF-JUIZ-${secondActive.provinceId.toUpperCase().slice(0, 3)}-2025-019`,
+            sentAt: startObs,
+            dueAt15Days: due15,
+            dueAt30Days: due30,
+            handledByName: 'Controlo Penal',
+            version: 1
+          }
+        };
+      }
+    }
   }
 
   // Subscribe to changes
@@ -957,8 +1398,19 @@ class PnapStoreService {
     this.notify();
   }
 
-  syncLiveProvinceStats(statsMap: Record<string, ProvinceStatistics>) {
-    this.provinceStats = { ...this.provinceStats, ...statsMap };
+  syncLiveProvinceStats(statsMap: Record<string, ProvinceStatistics>, replaceAll = false) {
+    this.provinceStats = replaceAll
+      ? { ...statsMap }
+      : { ...this.provinceStats, ...statsMap };
+    this.notify();
+  }
+
+  restoreDemoStats() {
+    const restored: Record<string, ProvinceStatistics> = {};
+    Object.keys(PROVINCE_STATISTICS).forEach((provKey) => {
+      restored[provKey] = { ...PROVINCE_STATISTICS[provKey] };
+    });
+    this.provinceStats = restored;
     this.notify();
   }
 
@@ -976,17 +1428,24 @@ class PnapStoreService {
   }
 
   getProvinceStats(provinceId: string): ProvinceStatistics {
-    return this.provinceStats[provinceId] || {
-      periodId: '2024-Q4',
-      activeInmates: 0,
-      totalCapacity: 0,
-      occupancyRate: 0,
-      availableSpots: 0,
-      establishmentsCount: 0,
-      preventiveCount: 0,
-      convictedCount: 0,
-      maleCount: 0,
-      femaleCount: 0
+    const stats = this.provinceStats[provinceId];
+    if (!stats) {
+      return {
+        periodId: '2024-Q4',
+        activeInmates: 0,
+        totalCapacity: 0,
+        occupancyRate: 0,
+        availableSpots: 0,
+        establishmentsCount: 0,
+        preventiveCount: 0,
+        convictedCount: 0,
+        maleCount: 0,
+        femaleCount: 0
+      };
+    }
+    return {
+      ...stats,
+      occupancyRate: Math.round(Number(stats.occupancyRate) || 0)
     };
   }
 
@@ -1565,6 +2024,7 @@ class PnapStoreService {
     synced.updatedBy = user.profile.fullName;
     INMATES_LOCAL_DB[targetIdx] = synced;
     this.syncNationalIndexFromInmate(synced);
+    this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
 
     const newTransition: LegalTransitionRecord = {
       transitionId: `trans-${Date.now()}`,
@@ -1807,21 +2267,51 @@ class PnapStoreService {
       };
     }
 
+    const nowIso = new Date().toISOString();
+    const procs = this.getProcessesForInmateOffline(inmate.inmateId);
+
     if (isJudicialRelease && (exitData.exitChecklist !== undefined || !exitData.instructOnly)) {
-      const warrantCheck = validateWarrantRequirementForRelease(exitData.modality, exitData.exitChecklist);
-      if (!warrantCheck.valid) {
+      const chainLock = validateChainReleaseLock(procs, {
+        modality: exitData.modality,
+        extinguishProcessId: exitData.extinguishProcessId,
+        checklist: exitData.exitChecklist,
+        warrantNumber: exitData.documentNumber,
+        warrantIssuerAuthority: exitData.authorityOrDetail,
+        warrantValidUntil: exitData.exitChecklist?.warrantValidUntil,
+        warrantTargetProcessId: exitData.exitChecklist?.warrantTargetProcessId,
+        warrantTargetInmateId: exitData.exitChecklist?.warrantTargetInmateId,
+        warrantRevoked: exitData.exitChecklist?.warrantRevoked,
+        warrantStatus: exitData.exitChecklist?.warrantStatus,
+        inmateId: inmate.inmateId,
+        referenceDateIso: exitData.exitDate
+      });
+      if (!chainLock.allowedForProcessExtinction) {
         return {
           success: false,
-          message: warrantCheck.message || 'Mandado de Soltura assinado e carimbado obrigatório.'
+          message: chainLock.blockingReason || 'Mandado de Soltura inválido ou incompatível com processo alvo.'
+        };
+      }
+      if (
+        chainLock.resultingMode === 'MANTIDO_OUTRO_PROCESSO' &&
+        !exitData.chainNextProcess &&
+        !(exitData.modality === 'LIBERDADE_PROVISORIA' && exitData.keepProcessActiveOnProvisional)
+      ) {
+        return {
+          success: false,
+          message:
+            chainLock.blockingReason ||
+            'Trava Cadeia-a-Cadeia: existe outro processo ativo nesta FUR.'
         };
       }
     }
 
-    const nowIso = new Date().toISOString();
-    const procs = this.getProcessesForInmateOffline(inmate.inmateId);
-
     if (exitData.modality === 'LIBERDADE_CONDICIONAL') {
-      const lcCheck = validateConditionalParoleEligibilityForExit(inmate, procs, exitData.exitDate);
+      const lcCheck = validateConditionalParoleEligibilityForExit(
+        inmate,
+        procs,
+        exitData.exitDate,
+        exitData.extinguishProcessId
+      );
       if (!lcCheck.valid) {
         return {
           success: false,
@@ -2149,7 +2639,9 @@ class PnapStoreService {
       }
 
       if (!isProvisionalKeepActive) {
-        const remainingActive = procsAfter.filter((p) => p.isActive && p.legalStatus !== 'EXTINTO');
+        const remainingActive = procsAfter.filter(
+          (p) => p.isActive && p.legalStatus !== 'EXTINTO' && hasValidDetentionTitle(p).valid
+        );
         if (remainingActive.length > 0 && !exitData.chainNextProcess) {
           return {
             success: false,
@@ -2402,7 +2894,7 @@ class PnapStoreService {
         ...prevStats,
         activeInmates: nextActive,
         availableSpots: Math.max(0, totalCap - nextActive),
-        occupancyRate: totalCap > 0 ? Number(((nextActive / totalCap) * 100).toFixed(1)) : 0,
+        occupancyRate: totalCap > 0 ? Math.round((nextActive / totalCap) * 100) : 0,
         preventiveCount: isPreventive
           ? Math.max(0, prevStats.preventiveCount - 1)
           : prevStats.preventiveCount,
@@ -3452,6 +3944,9 @@ class PnapStoreService {
       );
 
       this.admissions.unshift(admission);
+      this.healthTriages.unshift(
+        buildAutoTriagemEntrada72h({ inmate: duplicate, admission, nowIso })
+      );
       this.syncNationalIndexFromInmate(duplicate);
       this.auditLogs.unshift({
         eventId: reentryAuditId,
@@ -4048,6 +4543,7 @@ class PnapStoreService {
     this.inmates.unshift(inmate);
     INMATES_LOCAL_DB.unshift(inmate);
     this.admissions.unshift(admission);
+    this.healthTriages.unshift(buildAutoTriagemEntrada72h({ inmate, admission, nowIso }));
     this.syncNationalIndexFromInmate(inmate);
     this.auditLogs.unshift({
       eventId: firstAdmAuditId,
@@ -4402,7 +4898,7 @@ class PnapStoreService {
       availableSpots: Math.max(0, targetStatsRecap.totalCapacity - nextActiveRecap),
       occupancyRate:
         targetStatsRecap.totalCapacity > 0
-          ? Number(((nextActiveRecap / targetStatsRecap.totalCapacity) * 100).toFixed(1))
+          ? Math.round((nextActiveRecap / targetStatsRecap.totalCapacity) * 100)
           : 0,
       preventiveCount: isPrevRecap
         ? targetStatsRecap.preventiveCount + 1
@@ -4832,7 +5328,7 @@ class PnapStoreService {
         availableSpots: Math.max(0, targetStats.totalCapacity - nextTargetActive),
         occupancyRate:
           targetStats.totalCapacity > 0
-            ? Number(((nextTargetActive / targetStats.totalCapacity) * 100).toFixed(1))
+            ? Math.round((nextTargetActive / targetStats.totalCapacity) * 100)
             : 0,
         preventiveCount: isPrevRet ? targetStats.preventiveCount + 1 : targetStats.preventiveCount,
         convictedCount: !isPrevRet ? targetStats.convictedCount + 1 : targetStats.convictedCount,
@@ -4849,7 +5345,7 @@ class PnapStoreService {
         availableSpots: Math.max(0, origStats.totalCapacity - nextOrigActive),
         occupancyRate:
           origStats.totalCapacity > 0
-            ? Number(((nextOrigActive / origStats.totalCapacity) * 100).toFixed(1))
+            ? Math.round((nextOrigActive / origStats.totalCapacity) * 100)
             : 0,
         preventiveCount: isPrevRet
           ? Math.max(0, origStats.preventiveCount - 1)
@@ -4872,7 +5368,7 @@ class PnapStoreService {
         availableSpots: Math.max(0, targetStats.totalCapacity - nextTargetActive),
         occupancyRate:
           targetStats.totalCapacity > 0
-            ? Number(((nextTargetActive / targetStats.totalCapacity) * 100).toFixed(1))
+            ? Math.round((nextTargetActive / targetStats.totalCapacity) * 100)
             : 0,
         preventiveCount: isPrevRet ? targetStats.preventiveCount + 1 : targetStats.preventiveCount,
         convictedCount: !isPrevRet ? targetStats.convictedCount + 1 : targetStats.convictedCount,
@@ -5218,7 +5714,7 @@ class PnapStoreService {
         availableSpots: Math.max(0, prevStats.totalCapacity - nextActive),
         occupancyRate:
           prevStats.totalCapacity > 0
-            ? Number(((nextActive / prevStats.totalCapacity) * 100).toFixed(1))
+            ? Math.round((nextActive / prevStats.totalCapacity) * 100)
             : 0,
         preventiveCount: isPreventive
           ? Math.max(0, prevStats.preventiveCount - 1)
@@ -6090,7 +6586,7 @@ class PnapStoreService {
         availableSpots: Math.max(0, prevOrigStats.totalCapacity - nextOrigActive),
         occupancyRate:
           prevOrigStats.totalCapacity > 0
-            ? Number(((nextOrigActive / prevOrigStats.totalCapacity) * 100).toFixed(1))
+            ? Math.round((nextOrigActive / prevOrigStats.totalCapacity) * 100)
             : 0,
         preventiveCount: isPrev
           ? Math.max(0, prevOrigStats.preventiveCount - 1)
@@ -6111,7 +6607,7 @@ class PnapStoreService {
         availableSpots: Math.max(0, prevDestStats.totalCapacity - nextDestActive),
         occupancyRate:
           prevDestStats.totalCapacity > 0
-            ? Number(((nextDestActive / prevDestStats.totalCapacity) * 100).toFixed(1))
+            ? Math.round((nextDestActive / prevDestStats.totalCapacity) * 100)
             : 0,
         preventiveCount: isPrev ? prevDestStats.preventiveCount + 1 : prevDestStats.preventiveCount,
         convictedCount: !isPrev ? prevDestStats.convictedCount + 1 : prevDestStats.convictedCount,
@@ -7693,6 +8189,38 @@ class PnapStoreService {
         initialScreeningStatus: 'AVALIADO_SAUDE',
         lastTriagedAt: nowIso.split('T')[0]
       };
+      if (input.specialCondition === 'GESTANTE_8_MES' && inmate.profile.gender === 'F') {
+        inmate.admission = { ...inmate.admission, gestanteMes: 8 };
+        inmate.healthAlerts.gestanteMes = 8;
+      }
+      const triIdx = this.healthTriages.findIndex(
+        (t) => t.admissionId === adm.admissionId || t.id === `tri-${adm.admissionId}`
+      );
+      const triBase =
+        triIdx >= 0
+          ? this.healthTriages[triIdx]
+          : buildAutoTriagemEntrada72h({ inmate, admission: adm, nowIso });
+      const syncedTri: TriagemEntradaSaude = {
+        ...triBase,
+        status: 'CONCLUIDA',
+        concluidaEm: nowIso,
+        sinaisVitais: {
+          ...(input.bloodPressure?.trim() ? { pressaoArterial: input.bloodPressure.trim() } : {}),
+          ...(input.vitalSigns?.trim() ? { resumo: input.vitalSigns.trim() } : {})
+        },
+        doencasCronicas: input.chronicDiseases || triBase.doencasCronicas || [],
+        alertaContagio: Boolean(inmate.healthAlerts.infectiousRisk),
+        ...(inmate.admission?.gestanteMes ? { gestanteMes: inmate.admission.gestanteMes } : {}),
+        triageOutcome: input.triageOutcome || 'APTO_COMUM',
+        profissionalUid: user.uid,
+        profissionalNome: user.profile.fullName,
+        updatedAt: nowIso
+      };
+      if (triIdx >= 0) {
+        this.healthTriages[triIdx] = syncedTri;
+      } else {
+        this.healthTriages.unshift(syncedTri);
+      }
     } else {
       inmate.rehabilitation = {
         ...inmate.rehabilitation,
@@ -8104,19 +8632,50 @@ class PnapStoreService {
     const perm = canRecordRehabilitationIntake(user, adm);
     if (!perm.allowed) return { success: false, message: `Acesso Negado: ${perm.reason}` };
 
-    const recommendedDefinitiveBlock =
-      input.recommendedDefinitiveBlock || resolveDefinitiveBlockByCrimeFamily(adm.crimeFamily);
-    const observationEndDate = computeSlaDaysDeadline(adm.timestamp, 30).split('T')[0];
+    if ((input as { operationId?: string }).operationId && adm.rehabilitationIntake?.lastOperationId === (input as { operationId?: string }).operationId) {
+      return { success: true, message: 'Operação já processada (idempotente).', admission: adm, inmate };
+    }
+    if ((input as { expectedVersion?: number }).expectedVersion !== undefined && (inmate.version || 1) !== (input as { expectedVersion?: number }).expectedVersion) {
+      return {
+        success: false,
+        message: `Conflito de versão otimista na FUR (esperada v${(input as { expectedVersion?: number }).expectedVersion}, atual v${inmate.version || 1}).`
+      };
+    }
+
+    const rawInput = input as typeof input & {
+      leituraEscrita?: 'DOMINA' | 'ELEMENTAR' | 'ANALFABETO';
+      profissaoAnterior?: string;
+      aptidoes?: string[];
+      contactosFamiliares?: string;
+      necessidadesEscolares?: string;
+      necessidadesLaborais?: string;
+      familiaDelitiva?: RehabilitationCrimeFamilyBucket;
+      operationId?: string;
+    };
+    const bucket = rawInput.familiaDelitiva || mapCrimeFamilyCodeToRehabBucket(adm.crimeFamily);
+    const blockRec = resolveTechnicalBlockRecommendation(bucket);
+    const recommendedDefinitiveBlock = input.recommendedDefinitiveBlock || blockRec.definitiveCode;
+    const observationStartedAt = adm.triageStartedAt || adm.timestamp || nowIso;
+    const observationEndDate = computeSlaDaysDeadline(observationStartedAt, 30).split('T')[0];
 
     const rehabilitationIntake: AdmissionRehabilitationIntake = {
       familyEnvironment: input.familyEnvironment?.trim() || 'Em levantamento social',
       effectiveEducation: input.effectiveEducation?.trim() || inmate.rehabilitation.educationLevel,
+      ...(rawInput.leituraEscrita ? { leituraEscrita: rawInput.leituraEscrita } : {}),
+      ...(rawInput.profissaoAnterior?.trim() ? { profissaoAnterior: rawInput.profissaoAnterior.trim() } : {}),
       workAptitude: input.workAptitude?.trim() || 'A definir em observação',
+      ...(rawInput.aptidoes?.length ? { aptidoes: rawInput.aptidoes.map((a) => a.trim()).filter(Boolean) } : {}),
+      ...(rawInput.contactosFamiliares?.trim() ? { contactosFamiliares: rawInput.contactosFamiliares.trim() } : {}),
+      ...(rawInput.necessidadesEscolares?.trim() ? { necessidadesEscolares: rawInput.necessidadesEscolares.trim() } : {}),
+      ...(rawInput.necessidadesLaborais?.trim() ? { necessidadesLaborais: rawInput.necessidadesLaborais.trim() } : {}),
+      familiaDelitiva: bucket,
+      blocoRecomendado: blockRec.bloco,
       socioEconomicStatus: input.socioEconomicStatus?.trim() || 'Declarado à entrada',
       ...(input.internalConflictsOrCoDefendants?.trim()
         ? { internalConflictsOrCoDefendants: input.internalConflictsOrCoDefendants.trim() }
         : {}),
       observationPavilion30DaysConfirmed: Boolean(input.observationPavilion30DaysConfirmed ?? true),
+      observationStartedAt,
       observationEndDate,
       recommendedDefinitiveBlock,
       ...(input.isPrimaryOffender !== undefined ? { isPrimaryOffender: input.isPrimaryOffender } : {}),
@@ -8127,7 +8686,9 @@ class PnapStoreService {
       mandatorySeparationsApplied: input.mandatorySeparationsApplied || [],
       recordedAt: nowIso,
       recordedByUid: user.uid,
-      recordedByName: user.profile.fullName
+      recordedByName: user.profile.fullName,
+      version: (adm.rehabilitationIntake?.version || 0) + 1,
+      ...(rawInput.operationId ? { lastOperationId: rawInput.operationId } : {})
     };
 
     const updatedAdm: AdmissionRecord = {
@@ -8141,7 +8702,7 @@ class PnapStoreService {
           actorUid: user.uid,
           actorName: user.profile.fullName,
           actorRole: user.assignments.role,
-          detail: `Reabilitação: Receção 30d (até ${observationEndDate}) · Destino ${recommendedDefinitiveBlock}`
+          detail: `Reabilitação: Receção 30d (até ${observationEndDate}) · Recomendação técnica ${blockRec.bloco}`
         }
       ]
     };
@@ -8149,6 +8710,7 @@ class PnapStoreService {
     inmate.rehabilitation = {
       ...inmate.rehabilitation,
       educationLevel: rehabilitationIntake.effectiveEducation,
+      recommendedBlockTechnical: blockRec.bloco,
       cellCompatibilityFlags: Array.from(
         new Set([
           ...(inmate.rehabilitation.cellCompatibilityFlags || []),
@@ -8165,13 +8727,13 @@ class PnapStoreService {
     this.notify();
     return {
       success: true,
-      message: `Entrevista reabilitativa e compartimentação (${recommendedDefinitiveBlock}) gravadas.`,
+      message: `Entrevista primária registada (${blockRec.bloco} como recomendação técnica).`,
       admission: updatedAdm,
       inmate
     };
   }
 
-  // Bloco E2: Ofício ao Juiz da Causa / MP (15 a 30 dias)
+  // Bloco E2: Ofício ao Juiz da Causa / MP (15 a 30 dias · insistência única 15d)
   manageAdmissionCourtOficioOffline(
     user: PnapUser,
     admissionId: string,
@@ -8179,8 +8741,17 @@ class PnapStoreService {
       action: 'SEND_OFICIO' | 'REITERATE_15D' | 'RECORD_RESPONSE';
       oficioNumber?: string;
       courtConfirmationNotes?: string;
+      enviadoDiretorProvincial?: boolean;
+      diretorProvincialRef?: string;
+      enviadoDelegadoMinint?: boolean;
+      delegadoMinintRef?: string;
+      copiaDiretorGeral?: boolean;
+      copiaDiretorGeralRef?: string;
+      observacoes?: string;
+      operationId?: string;
+      expectedVersion?: number;
     }
-  ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate } {
+  ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate; conflict?: boolean } {
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Registo de internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -8189,12 +8760,31 @@ class PnapStoreService {
     const inmate = this.inmates.find((i) => i.inmateId === adm.inmateId);
     if (!inmate) return { success: false, message: 'FUR associada não encontrada.' };
 
+    if (input.operationId && adm.courtRequestTask?.lastOperationId === input.operationId) {
+      return { success: true, message: 'Operação já processada (idempotente).', admission: adm, inmate };
+    }
+    if (input.expectedVersion !== undefined && (inmate.version || 1) !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de versão na FUR (esperada v${input.expectedVersion}, atual v${inmate.version || 1}).`
+      };
+    }
+
     const nowIso = new Date().toISOString();
     const currentTask: AdmissionCourtRequestTask = adm.courtRequestTask || {
       status: 'PENDENTE',
       dueAt15Days: computeSlaDaysDeadline(adm.timestamp, 15),
       dueAt30Days: computeSlaDaysDeadline(adm.timestamp, 30)
     };
+
+    if (input.action === 'REITERATE_15D') {
+      const check15d = validateCourtRequest15dInsistence(currentTask, nowIso);
+      if (!check15d.allowed) {
+        return { success: false, message: check15d.message! };
+      }
+    }
+
     const oficioNum =
       input.oficioNumber?.trim() || currentTask.oficioNumber || generateCourtOficioNumber(adm.provinceId);
 
@@ -8202,10 +8792,27 @@ class PnapStoreService {
       ...currentTask,
       oficioNumber: oficioNum,
       handledByName: user.profile.fullName,
+      version: (currentTask.version || 0) + 1,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {}),
       ...(input.action === 'SEND_OFICIO'
         ? { status: 'ENVIADO', sentAt: currentTask.sentAt || nowIso }
         : input.action === 'REITERATE_15D'
-        ? { status: 'REITERADO_15D', reiterationAt: nowIso }
+        ? {
+            status: 'REITERADO_15D',
+            reiterationAt: nowIso,
+            insistenciaComunicacao: {
+              enviadoDiretorProvincial: Boolean(input.enviadoDiretorProvincial ?? true),
+              ...(input.diretorProvincialRef?.trim() ? { diretorProvincialRef: input.diretorProvincialRef.trim() } : {}),
+              enviadoDelegadoMinint: Boolean(input.enviadoDelegadoMinint ?? true),
+              ...(input.delegadoMinintRef?.trim() ? { delegadoMinintRef: input.delegadoMinintRef.trim() } : {}),
+              copiaDiretorGeral: Boolean(input.copiaDiretorGeral ?? true),
+              ...(input.copiaDiretorGeralRef?.trim() ? { copiaDiretorGeralRef: input.copiaDiretorGeralRef.trim() } : {}),
+              comunicadaEm: nowIso,
+              comunicadaPorUid: user.uid,
+              comunicadaPorNome: user.profile.fullName,
+              ...(input.observacoes?.trim() ? { observacoes: input.observacoes.trim() } : {})
+            }
+          }
         : {
             status: 'RESPONDIDO',
             courtResponseReceivedAt: nowIso,
@@ -8260,8 +8867,10 @@ class PnapStoreService {
       signedByInmate: boolean;
       sentToProvincialDirectorate: boolean;
       provincialDispatchRef?: string;
+      operationId?: string;
+      expectedVersion?: number;
     }
-  ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate } {
+  ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate; conflict?: boolean } {
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Registo de internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -8270,12 +8879,26 @@ class PnapStoreService {
     const inmate = this.inmates.find((i) => i.inmateId === adm.inmateId);
     if (!inmate) return { success: false, message: 'FUR associada não encontrada.' };
 
+    if (input.operationId && adm.observationConclusionAct?.lastOperationId === input.operationId) {
+      return { success: true, message: 'Acta já processada (idempotente).', admission: adm, inmate };
+    }
+    if (input.expectedVersion !== undefined && (inmate.version || 1) !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de versão na FUR (esperada v${input.expectedVersion}, atual v${inmate.version || 1}).`
+      };
+    }
+
     const nowIso = new Date().toISOString();
-    const actNumber = adm.observationConclusionAct?.actNumber || generateObservationActNumber(adm.provinceId);
+    const existingAct = adm.observationConclusionAct;
+    const actNumber = existingAct?.actNumber || generateObservationActNumber(adm.provinceId);
 
     const act: AdmissionObservationAct = {
+      ...(existingAct || {}),
       status: 'CONCLUIDA',
-      dueAt30Days: adm.observationConclusionAct?.dueAt30Days || computeSlaDaysDeadline(adm.timestamp, 30),
+      startedAtReception: existingAct?.startedAtReception || adm.triageStartedAt || adm.timestamp,
+      dueAt30Days: existingAct?.dueAt30Days || computeSlaDaysDeadline(adm.timestamp, 30),
       actNumber,
       interviewDate: nowIso.split('T')[0],
       summaryNotes:
@@ -8287,8 +8910,12 @@ class PnapStoreService {
       ...(input.provincialDispatchRef?.trim()
         ? { provincialDispatchRef: input.provincialDispatchRef.trim() }
         : {}),
+      ...(input.sentToProvincialDirectorate ? { provincialSentAt: nowIso } : {}),
       completedAt: nowIso,
-      completedByName: user.profile.fullName
+      completedByUid: user.uid,
+      completedByName: user.profile.fullName,
+      version: (existingAct?.version || 0) + 1,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {})
     };
 
     const updatedAdm: AdmissionRecord = {
@@ -8343,6 +8970,8 @@ class PnapStoreService {
       trainingActivities: string;
       leisureOccupation: string;
       inmateSignedOrFingerprint: boolean;
+      operationId?: string;
+      expectedVersion?: number;
     }
   ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate } {
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
@@ -8353,83 +8982,29 @@ class PnapStoreService {
     const inmate = this.inmates.find((i) => i.inmateId === adm.inmateId);
     if (!inmate) return { success: false, message: 'FUR associada não encontrada.' };
 
-    const nowIso = new Date().toISOString();
-    const status = inmate.consolidatedLegalStatus || inmate.legal.legalStatus;
-    const isDetained = status === 'PREVENTIVO' || status === 'RECORRENTE';
-    const ageCheck = validateMinimumAdmissionAge16(inmate.profile.dateOfBirth);
-    const mandatorySchoolingRequired = ageCheck.ageYears !== null ? ageCheck.ageYears < 25 : false;
-    const planNumber = adm.individualPlan?.planNumber || generateIndividualPlanNumber(adm.provinceId);
-
-    const plan: AdmissionIndividualPlan = {
-      planType: isDetained ? 'ACOMPANHAMENTO_DETIDO' : 'REABILITACAO_CONDENADO',
-      status: 'ATIVO',
-      planNumber,
-      recommendedRegime: input.recommendedRegime || 'FECHADO',
-      workshopOrWork: input.workshopOrWork?.trim() || 'Oficina geral',
-      mandatorySchoolingRequired,
-      schoolingGradeOrCourse:
-        input.schoolingGradeOrCourse?.trim() ||
-        (mandatorySchoolingRequired ? 'Escolaridade obrigatória (<25 anos)' : 'Alfabetização / Formação'),
-      trainingActivities: input.trainingActivities?.trim() || 'Formação profissional e cívica',
-      leisureOccupation: input.leisureOccupation?.trim() || 'Desporto, leitura e cultura',
-      inmateSignedOrFingerprint: Boolean(input.inmateSignedOrFingerprint),
-      createdAt: nowIso,
-      createdByUid: user.uid,
-      createdByName: user.profile.fullName,
-      createdByRole: user.assignments.role
-    };
-
-    const updatedAdm: AdmissionRecord = {
-      ...adm,
-      individualPlan: plan,
-      stageHistory: [
-        ...(adm.stageHistory || []),
-        {
-          stage: adm.stage || 'HOMOLOGADO',
-          timestamp: nowIso,
-          actorUid: user.uid,
-          actorName: user.profile.fullName,
-          actorRole: user.assignments.role,
-          detail: `Plano Individual ${planNumber} (${plan.planType})`
-        }
-      ]
-    };
-
-    inmate.admission = {
-      ...inmate.admission,
-      triageIndividualPlanRef: planNumber
-    };
-    inmate.rehabilitation = {
-      ...inmate.rehabilitation,
-      jobAssignment: plan.workshopOrWork,
-      coursesEnrolled: Array.from(
-        new Set(
-          [
-            ...(inmate.rehabilitation.coursesEnrolled || []),
-            plan.schoolingGradeOrCourse,
-            plan.trainingActivities
-          ].filter(Boolean)
-        )
-      )
-    };
-    inmate.documents.unshift({
-      documentId: `doc-pir-${Date.now()}`,
-      title: `${plan.planType === 'REABILITACAO_CONDENADO' ? 'Plano Reabilitação' : 'Plano Acompanhamento'} ${planNumber}`,
-      type: 'PLANO_INDIVIDUAL',
-      uploadDate: nowIso.split('T')[0],
-      fileSize: 'Oficial PNAP'
+    const res = this.upsertRehabPlanOffline(user, {
+      furId: inmate.inmateId,
+      internamentoId: adm.admissionId,
+      estado: 'ATIVO',
+      regimeProposto:
+        input.recommendedRegime === 'SEMI_ABERTO' ? 'SEMIABERTO' : input.recommendedRegime || 'FECHADO',
+      trabalho: input.workshopOrWork,
+      formacao: input.trainingActivities,
+      escolaridade: input.schoolingGradeOrCourse,
+      atividadesFormativas: input.trainingActivities,
+      temposLivres: input.leisureOccupation,
+      assinaturaOuDigitalRecluso: input.inmateSignedOrFingerprint,
+      operationId: input.operationId,
+      expectedVersion: input.expectedVersion
     });
-    inmate.version = (inmate.version || 1) + 1;
-    inmate.updatedAt = nowIso;
-    inmate.updatedBy = user.profile.fullName;
-
-    this.admissions[idx] = updatedAdm;
-    this.notify();
+    if (!res.success) {
+      return { success: false, message: res.message };
+    }
     return {
       success: true,
-      message: `Plano Individual (${planNumber}) emitido (${plan.planType}).`,
-      admission: updatedAdm,
-      inmate
+      message: res.message,
+      admission: this.admissions[idx],
+      inmate: res.inmate
     };
   }
 
@@ -8876,15 +9451,35 @@ class PnapStoreService {
       ...(rel.exitChecklist || {}),
       ...(input.exitChecklist || {})
     };
-    const warrantCheck = validateWarrantRequirementForRelease(rel.reason, mergedChecklist);
-    if (!warrantCheck.valid) {
-      return { success: false, message: warrantCheck.message || 'Mandado autenticado obrigatório.' };
-    }
-
     const nowIso = new Date().toISOString();
     const procs = this.getProcessesForInmateOffline(rel.inmateId);
+    const chainLock = validateChainReleaseLock(procs, {
+      modality: rel.reason,
+      extinguishProcessId: rel.extinguishProcessId,
+      checklist: mergedChecklist,
+      warrantNumber: rel.alvaraNumber,
+      warrantIssuerAuthority: rel.judgeName,
+      warrantValidUntil: mergedChecklist.warrantValidUntil,
+      warrantTargetProcessId: mergedChecklist.warrantTargetProcessId,
+      warrantTargetInmateId: mergedChecklist.warrantTargetInmateId,
+      warrantRevoked: mergedChecklist.warrantRevoked,
+      warrantStatus: mergedChecklist.warrantStatus,
+      inmateId: inmate.inmateId,
+      referenceDateIso: rel.releaseDate
+    });
+    if (!chainLock.allowedForProcessExtinction) {
+      return {
+        success: false,
+        message: chainLock.blockingReason || 'Mandado autenticado obrigatório ou bloqueio processual ativo.'
+      };
+    }
     if (rel.reason === 'LIBERDADE_CONDICIONAL') {
-      const lcCheck = validateConditionalParoleEligibilityForExit(inmate, procs, rel.releaseDate);
+      const lcCheck = validateConditionalParoleEligibilityForExit(
+        inmate,
+        procs,
+        rel.releaseDate,
+        rel.extinguishProcessId
+      );
       if (!lcCheck.valid) {
         return {
           success: false,
@@ -8927,7 +9522,9 @@ class PnapStoreService {
         })
       : procs;
 
-    const remainingActive = procsAfter.filter((p) => p.isActive && p.legalStatus !== 'EXTINTO');
+    const remainingActive = procsAfter.filter(
+      (p) => p.isActive && p.legalStatus !== 'EXTINTO' && hasValidDetentionTitle(p).valid
+    );
     if (remainingActive.length > 0 && !input.chainNextProcess) {
       return {
         success: false,
@@ -9004,7 +9601,7 @@ class PnapStoreService {
           availableSpots: Math.max(0, prevStats.totalCapacity - nextActive),
           occupancyRate:
             prevStats.totalCapacity > 0
-              ? Number(((nextActive / prevStats.totalCapacity) * 100).toFixed(1))
+              ? Math.round((nextActive / prevStats.totalCapacity) * 100)
               : 0,
           preventiveCount: isPrev ? Math.max(0, prevStats.preventiveCount - 1) : prevStats.preventiveCount,
           convictedCount: !isPrev ? Math.max(0, prevStats.convictedCount - 1) : prevStats.convictedCount,
@@ -9411,7 +10008,7 @@ class PnapStoreService {
         availableSpots: Math.max(0, prevStats.totalCapacity - nextActive),
         occupancyRate:
           prevStats.totalCapacity > 0
-            ? Number(((nextActive / prevStats.totalCapacity) * 100).toFixed(1))
+            ? Math.round((nextActive / prevStats.totalCapacity) * 100)
             : 0,
         preventiveCount: isPrev ? Math.max(0, prevStats.preventiveCount - 1) : prevStats.preventiveCount,
         convictedCount: !isPrev ? Math.max(0, prevStats.convictedCount - 1) : prevStats.convictedCount,
@@ -9532,14 +10129,27 @@ class PnapStoreService {
       judgeName?: string;
       crimeCategory: string;
       penalCodeArticle?: string;
-      legalStatus?: JudicialProcess['legalStatus'];
+      legalStatus?: Exclude<LegalStatus, 'EXTINTO'>;
+      processRole?: ProcessRole;
+      medidaCoacao?: MedidaCoacaoType;
+      detentionTitleRef?: string;
       processPhaseStatus?: ProcessPhaseStatus;
       initialDetentionDate?: string;
       especialComplexidade?: boolean;
       maxAbstractPenaltyYears?: number;
       complexityDispatchRef?: string;
+      acrescimo4Meses?: boolean;
+      acrescimo4MesesDispatchRef?: string;
+      suspensaoPreventivaIntervals?: PreventiveSuspensionInterval[];
       crimeInadmissivelLc?: boolean;
       crimeGraveTwoThirds?: boolean;
+      jaBeneficiouLcAntes?: boolean;
+      reincidente?: boolean;
+      hasPendingAppeal?: boolean;
+      sentenceAcordaoNumber?: string;
+      sentenceDate?: string;
+      transitDate?: string;
+      guiaExecucaoRef?: string;
       totalSentenceYears?: number;
       totalSentenceMonths?: number;
       totalSentenceDays?: number;
@@ -9547,8 +10157,17 @@ class PnapStoreService {
       detractionIntervals?: DetentionInterval[];
       diasPerdao?: number;
       startDate?: string;
+      operationId?: string;
+      expectedVersion?: number;
     }
-  ): { success: boolean; message: string; inmate?: Inmate; process?: JudicialProcess } {
+  ): {
+    success: boolean;
+    message: string;
+    inmate?: Inmate;
+    process?: JudicialProcess;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
     if (!input.processNumber?.trim() || !input.courtName?.trim() || !input.crimeCategory?.trim()) {
       return { success: false, message: 'N.º do processo, tribunal e tipologia criminal são obrigatórios.' };
     }
@@ -9560,17 +10179,60 @@ class PnapStoreService {
     if (!complexCheck.allowed) {
       return { success: false, message: complexCheck.message || 'Especial Complexidade inválida.' };
     }
+    const acrescimoCheck = validateAcrescimo4Meses({
+      acrescimo4Meses: input.acrescimo4Meses,
+      acrescimo4MesesDispatchRef: input.acrescimo4MesesDispatchRef
+    });
+    if (!acrescimoCheck.allowed) {
+      return { success: false, message: acrescimoCheck.message || 'Acréscimo de 4 meses inválido.' };
+    }
+    if (input.suspensaoPreventivaIntervals?.length) {
+      for (const iv of input.suspensaoPreventivaIntervals) {
+        const sCheck = validatePreventiveSuspensionInterval(iv);
+        if (!sCheck.allowed) {
+          return { success: false, message: sCheck.message || 'Suspensão preventiva inválida.' };
+        }
+      }
+    }
 
-    const idx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    const idx = this.inmates.findIndex((i) => i.inmateId === inmateId);
     if (idx < 0) return { success: false, message: 'FUR não encontrada.' };
-    const inmate = INMATES_LOCAL_DB[idx];
+    const inmate = this.inmates[idx];
     if (!this.canOperateProvince(user, inmate.provinceId)) {
       return { success: false, message: 'Sem jurisdição territorial nesta província.' };
     }
 
+    const existing = this.getProcessesForInmateOffline(inmateId);
+    if (input.operationId) {
+      const replay = existing.find(
+        (p) => p.lastOperationId === input.operationId || p.processedOperationIds?.includes(input.operationId!)
+      );
+      if (replay) {
+        return {
+          success: true,
+          message: `Processo ${replay.processNumber} já registado (idempotente).`,
+          inmate,
+          process: replay,
+          idempotentReplay: true
+        };
+      }
+    }
+    if (input.expectedVersion !== undefined && (inmate.version || 1) !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de concorrência na FUR (esperada v${input.expectedVersion}, atual v${inmate.version || 1}).`
+      };
+    }
+
     const nowIso = new Date().toISOString();
     const today = nowIso.split('T')[0];
-    const resolvedLegalStatus = input.legalStatus || 'PREVENTIVO';
+    const requestedStatus = input.legalStatus || 'PREVENTIVO';
+    const resolvedLegalStatus: Exclude<LegalStatus, 'EXTINTO'> =
+      input.hasPendingAppeal ||
+      (requestedStatus === 'CONDENADO' && !input.transitDate?.trim() && !input.guiaExecucaoRef?.trim())
+        ? 'RECORRENTE'
+        : requestedStatus;
     const startDate = normalizeIsoDateOnly(input.startDate || today);
     const initialDetentionDate = normalizeIsoDateOnly(
       input.initialDetentionDate || startDate || inmate.admission.admissionDate
@@ -9579,7 +10241,7 @@ class PnapStoreService {
       input.processPhaseStatus ||
       (resolvedLegalStatus === 'RECORRENTE'
         ? 'PREVENTIVO_RECURSO'
-        : resolvedLegalStatus === 'PREVENTIVO'
+        : resolvedLegalStatus === 'PREVENTIVO' || resolvedLegalStatus === 'DETIDO'
         ? 'PREVENTIVO_INSTRUCAO'
         : 'CONDENADO_ATIVO');
 
@@ -9597,6 +10259,7 @@ class PnapStoreService {
     let quarterSentenceDate: string | undefined;
     let eligibleParoleDate: string | undefined;
     let twoThirdsDate: string | undefined;
+    let fiveSixthsDate: string | undefined;
     let endOfSentenceDate: string | undefined;
 
     if (
@@ -9612,16 +10275,20 @@ class PnapStoreService {
         detractionIntervals: mergedDet.mergedIntervals,
         diasPerdao,
         crimeInadmissivelLc: Boolean(input.crimeInadmissivelLc),
-        crimeGraveTwoThirds: Boolean(input.crimeGraveTwoThirds)
+        crimeGraveTwoThirds: Boolean(input.crimeGraveTwoThirds),
+        jaBeneficiouLcAntes: Boolean(input.jaBeneficiouLcAntes),
+        reincidente: Boolean(input.reincidente)
       });
       quarterSentenceDate = liq.dataLicenca14 || undefined;
       eligibleParoleDate = liq.dataLc || undefined;
       twoThirdsDate = liq.twoThirdsDate;
+      fiveSixthsDate = liq.dataLc56Individual || undefined;
       endOfSentenceDate = liq.dataTermoPena;
     }
 
+    const newProcessId = `proc-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const newProcess: JudicialProcess = {
-      processId: `proc-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      processId: newProcessId,
       inmateId,
       provinceId: inmate.provinceId,
       establishmentId: inmate.establishmentId,
@@ -9631,7 +10298,12 @@ class PnapStoreService {
       crimeCategory: input.crimeCategory.trim(),
       penalCodeArticle: input.penalCodeArticle?.trim() || 'N/D',
       legalStatus: resolvedLegalStatus,
+      situacaoJuridica: resolvedLegalStatus,
+      ...(input.processRole ? { processRole: input.processRole } : {}),
+      ...(input.medidaCoacao ? { medidaCoacao: input.medidaCoacao } : {}),
+      ...(input.detentionTitleRef?.trim() ? { detentionTitleRef: input.detentionTitleRef.trim() } : {}),
       processPhaseStatus: resolvedPhase,
+      faseProcessual: resolvedPhase,
       initialDetentionDate,
       ...(input.especialComplexidade ? { especialComplexidade: true } : {}),
       ...(input.maxAbstractPenaltyYears !== undefined
@@ -9640,8 +10312,32 @@ class PnapStoreService {
       ...(input.complexityDispatchRef?.trim()
         ? { complexityDispatchRef: input.complexityDispatchRef.trim() }
         : {}),
+      ...(input.acrescimo4Meses ? { acrescimo4Meses: true } : {}),
+      ...(input.acrescimo4MesesDispatchRef?.trim()
+        ? { acrescimo4MesesDispatchRef: input.acrescimo4MesesDispatchRef.trim() }
+        : {}),
+      ...(input.suspensaoPreventivaIntervals?.length
+        ? {
+            suspensaoPreventivaIntervals: input.suspensaoPreventivaIntervals.map((iv) => ({
+              startDate: normalizeIsoDateOnly(iv.startDate),
+              ...(iv.endDate?.trim() ? { endDate: normalizeIsoDateOnly(iv.endDate) } : {}),
+              reason: iv.reason,
+              fundamentoLegal: iv.fundamentoLegal?.trim(),
+              documentRef: iv.documentRef?.trim()
+            }))
+          }
+        : {}),
       ...(input.crimeInadmissivelLc ? { crimeInadmissivelLc: true } : {}),
       ...(input.crimeGraveTwoThirds ? { crimeGraveTwoThirds: true } : {}),
+      ...(input.jaBeneficiouLcAntes ? { jaBeneficiouLcAntes: true } : {}),
+      ...(input.reincidente ? { reincidente: true } : {}),
+      ...(input.hasPendingAppeal ? { hasPendingAppeal: true } : {}),
+      ...(input.sentenceAcordaoNumber?.trim()
+        ? { sentenceAcordaoNumber: input.sentenceAcordaoNumber.trim() }
+        : {}),
+      ...(input.sentenceDate?.trim() ? { sentenceDate: input.sentenceDate.trim() } : {}),
+      ...(input.transitDate?.trim() ? { transitDate: input.transitDate.trim() } : {}),
+      ...(input.guiaExecucaoRef?.trim() ? { guiaExecucaoRef: input.guiaExecucaoRef.trim() } : {}),
       totalSentenceYears: years,
       totalSentenceMonths: months,
       ...(days > 0 ? { totalSentenceDays: days } : {}),
@@ -9654,13 +10350,29 @@ class PnapStoreService {
       ...(quarterSentenceDate ? { quarterSentenceDate } : {}),
       ...(eligibleParoleDate ? { eligibleParoleDate } : {}),
       ...(twoThirdsDate ? { twoThirdsDate } : {}),
+      ...(fiveSixthsDate ? { fiveSixthsDate } : {}),
       ...(endOfSentenceDate ? { endOfSentenceDate } : {}),
+      decisionsHistory: [
+        {
+          id: `dec-${Date.now()}`,
+          kind: 'REGISTO_INICIAL',
+          referenceDoc: input.guiaExecucaoRef?.trim() || input.sentenceAcordaoNumber?.trim() || input.processNumber.trim(),
+          courtOrAuthority: input.courtName.trim(),
+          reason: `Registo processual inicial (${resolvedLegalStatus})`,
+          date: today,
+          recordedAt: nowIso,
+          recordedByUid: user.uid,
+          recordedByName: user.profile.fullName,
+          newState: resolvedLegalStatus
+        }
+      ],
       isActive: true,
+      version: 1,
+      ...(input.operationId ? { lastOperationId: input.operationId, processedOperationIds: [input.operationId] } : {}),
       updatedAt: nowIso,
       updatedBy: user.profile.fullName
     };
 
-    const existing = this.getProcessesForInmateOffline(inmateId);
     const nextProcs = [...existing, newProcess];
     this.judicialProcessesByInmate[inmateId] = nextProcs;
 
@@ -9668,8 +10380,11 @@ class PnapStoreService {
     synced.version = (inmate.version || 1) + 1;
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
-    INMATES_LOCAL_DB[idx] = synced;
+    this.inmates[idx] = synced;
+    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
     this.syncNationalIndexFromInmate(synced);
+    this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
     this.notify();
     return {
       success: true,
@@ -9688,9 +10403,9 @@ class PnapStoreService {
     if (!input.extintionReason?.trim()) {
       return { success: false, message: 'Informe o fundamento/alvará de extinção.' };
     }
-    const idx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    const idx = this.inmates.findIndex((i) => i.inmateId === inmateId);
     if (idx < 0) return { success: false, message: 'FUR não encontrada.' };
-    const inmate = INMATES_LOCAL_DB[idx];
+    const inmate = this.inmates[idx];
     const procs = this.getProcessesForInmateOffline(inmateId);
     const targetProc = procs.find((p) => p.processId === processId);
     if (!targetProc || !targetProc.isActive) {
@@ -9700,6 +10415,7 @@ class PnapStoreService {
     const updatedProc: JudicialProcess = {
       ...targetProc,
       legalStatus: 'EXTINTO',
+      situacaoJuridica: 'EXTINTO',
       isActive: false,
       extintionReason: input.extintionReason.trim(),
       extintionDate: input.extintionDate?.trim() || nowIso.split('T')[0],
@@ -9713,7 +10429,9 @@ class PnapStoreService {
     synced.version = (inmate.version || 1) + 1;
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
-    INMATES_LOCAL_DB[idx] = synced;
+    this.inmates[idx] = synced;
+    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
     this.syncNationalIndexFromInmate(synced);
     this.notify();
     return {
@@ -9730,14 +10448,34 @@ class PnapStoreService {
     processId: string,
     input: {
       targetMilestone?: ProcessMilestoneTarget;
+      legalStatus?: 'DETIDO' | 'PREVENTIVO' | 'RECORRENTE';
+      processRole?: ProcessRole;
+      medidaCoacao?: MedidaCoacaoType;
       maintenanceDispatchRef?: string;
       excessJudgeDecisionRef?: string;
       excessOficioRef?: string;
       especialComplexidade?: boolean;
       maxAbstractPenaltyYears?: number;
       complexityDispatchRef?: string;
+      acrescimo4Meses?: boolean;
+      acrescimo4MesesDispatchRef?: string;
+      addSuspensionInterval?: PreventiveSuspensionInterval;
+      closeSuspensionStartDate?: string;
+      closeSuspensionEndDate?: string;
+      initialDetentionDate?: string;
+      motivoAlteracao?: string;
+      documentoSuporteRef?: string;
+      operationId?: string;
+      expectedVersion?: number;
     }
-  ): { success: boolean; message: string; inmate?: Inmate; process?: JudicialProcess } {
+  ): {
+    success: boolean;
+    message: string;
+    inmate?: Inmate;
+    process?: JudicialProcess;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
     if (input.especialComplexidade !== undefined) {
       const check = validateEspecialComplexidade({
         especialComplexidade: input.especialComplexidade,
@@ -9746,23 +10484,115 @@ class PnapStoreService {
       });
       if (!check.allowed) return { success: false, message: check.message || 'Complexidade inválida.' };
     }
+    if (input.acrescimo4Meses !== undefined) {
+      const acrCheck = validateAcrescimo4Meses({
+        acrescimo4Meses: input.acrescimo4Meses,
+        acrescimo4MesesDispatchRef: input.acrescimo4MesesDispatchRef
+      });
+      if (!acrCheck.allowed) return { success: false, message: acrCheck.message || 'Acréscimo de 4 meses inválido.' };
+    }
     if (input.targetMilestone && !input.maintenanceDispatchRef?.trim()) {
       return {
         success: false,
         message: 'Avanço de marco processual exige referência do despacho judicial de manutenção.'
       };
     }
+    if (input.initialDetentionDate?.trim() && (!input.motivoAlteracao?.trim() || !input.documentoSuporteRef?.trim())) {
+      return {
+        success: false,
+        message: 'Alteração retroativa da data de detenção inicial exige motivo fundamentado e documento de suporte anexo.'
+      };
+    }
+    if (input.addSuspensionInterval) {
+      const suspCheck = validatePreventiveSuspensionInterval(
+        input.addSuspensionInterval,
+        input.documentoSuporteRef,
+        input.motivoAlteracao
+      );
+      if (!suspCheck.allowed) {
+        return { success: false, message: suspCheck.message || 'Suspensão preventiva inválida.' };
+      }
+    }
+    if (input.closeSuspensionStartDate?.trim() || input.closeSuspensionEndDate?.trim()) {
+      if (!input.closeSuspensionStartDate?.trim() || !input.closeSuspensionEndDate?.trim()) {
+        return { success: false, message: 'Encerramento de suspensão preventiva exige data de início e data de fim.' };
+      }
+      const sStart = normalizeIsoDateOnly(input.closeSuspensionStartDate);
+      const sEnd = normalizeIsoDateOnly(input.closeSuspensionEndDate);
+      if (sEnd < sStart) {
+        return { success: false, message: 'Data de encerramento da suspensão preventiva não pode ser anterior ao início.' };
+      }
+      if (!input.motivoAlteracao?.trim() || !input.documentoSuporteRef?.trim()) {
+        return { success: false, message: 'Encerramento de suspensão preventiva exige fundamento legal e documento de suporte.' };
+      }
+    }
+    const hasDirectMutation = Boolean(
+      input.legalStatus || input.medidaCoacao || (input.processRole && !input.targetMilestone)
+    );
+    const hasSupportDoc = Boolean(
+      input.documentoSuporteRef?.trim() ||
+        input.maintenanceDispatchRef?.trim() ||
+        input.complexityDispatchRef?.trim() ||
+        input.acrescimo4MesesDispatchRef?.trim() ||
+        input.excessJudgeDecisionRef?.trim() ||
+        input.excessOficioRef?.trim()
+    );
+    if (hasDirectMutation && (!input.motivoAlteracao?.trim() || !hasSupportDoc)) {
+      return {
+        success: false,
+        message: 'Alteração de estatuto, papel processual ou medida de coação exige fundamento legal e documento de suporte.'
+      };
+    }
 
-    const idx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    const idx = this.inmates.findIndex((i) => i.inmateId === inmateId);
     if (idx < 0) return { success: false, message: 'FUR não encontrada.' };
-    const inmate = INMATES_LOCAL_DB[idx];
+    const inmate = this.inmates[idx];
     const procs = this.getProcessesForInmateOffline(inmateId);
     const targetProc = procs.find((p) => p.processId === processId && p.isActive);
     if (!targetProc) return { success: false, message: 'Processo ativo não encontrado.' };
 
+    if (
+      input.operationId &&
+      (targetProc.lastOperationId === input.operationId ||
+        targetProc.processedOperationIds?.includes(input.operationId))
+    ) {
+      return {
+        success: true,
+        message: 'Operação idempotente já aplicada.',
+        inmate,
+        process: targetProc,
+        idempotentReplay: true
+      };
+    }
+    if (input.expectedVersion !== undefined && (inmate.version || 1) !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de concorrência na FUR (esperada v${input.expectedVersion}, atual v${inmate.version || 1}).`
+      };
+    }
+
     const nowIso = new Date().toISOString();
     const updatedProc: JudicialProcess = { ...targetProc };
     const notes: string[] = [];
+
+    if (input.initialDetentionDate?.trim()) {
+      updatedProc.initialDetentionDate = normalizeIsoDateOnly(input.initialDetentionDate);
+      notes.push(`Data detenção ajustada p/ ${updatedProc.initialDetentionDate} (${input.documentoSuporteRef})`);
+    }
+    if (input.legalStatus) {
+      updatedProc.legalStatus = input.legalStatus;
+      updatedProc.situacaoJuridica = input.legalStatus;
+      notes.push(`Estatuto ${input.legalStatus}`);
+    }
+    if (input.processRole) {
+      updatedProc.processRole = input.processRole;
+      notes.push(`Papel ${input.processRole}`);
+    }
+    if (input.medidaCoacao) {
+      updatedProc.medidaCoacao = input.medidaCoacao;
+      notes.push(`Medida ${input.medidaCoacao}`);
+    }
 
     if (input.especialComplexidade !== undefined) {
       updatedProc.especialComplexidade = Boolean(input.especialComplexidade);
@@ -9773,6 +10603,55 @@ class PnapStoreService {
         updatedProc.complexityDispatchRef = input.complexityDispatchRef.trim();
       }
       notes.push(updatedProc.especialComplexidade ? 'Especial Complexidade ativada' : 'Complexidade removida');
+    }
+
+    if (input.acrescimo4Meses !== undefined) {
+      updatedProc.acrescimo4Meses = Boolean(input.acrescimo4Meses);
+      if (input.acrescimo4MesesDispatchRef?.trim()) {
+        updatedProc.acrescimo4MesesDispatchRef = input.acrescimo4MesesDispatchRef.trim();
+      }
+      notes.push(
+        updatedProc.acrescimo4Meses
+          ? `Acréscimo +4m (${updatedProc.acrescimo4MesesDispatchRef || 'Despacho'})`
+          : 'Acréscimo +4m removido'
+      );
+    }
+
+    if (input.addSuspensionInterval?.startDate) {
+      const existingSusp = [...(updatedProc.suspensaoPreventivaIntervals || [])];
+      const docRef = (input.addSuspensionInterval.documentRef || input.documentoSuporteRef || '').trim();
+      const legalBasis = (input.addSuspensionInterval.fundamentoLegal || input.motivoAlteracao || '').trim();
+      existingSusp.push({
+        startDate: normalizeIsoDateOnly(input.addSuspensionInterval.startDate),
+        ...(input.addSuspensionInterval.endDate?.trim()
+          ? { endDate: normalizeIsoDateOnly(input.addSuspensionInterval.endDate) }
+          : {}),
+        reason: input.addSuspensionInterval.reason,
+        fundamentoLegal: legalBasis,
+        documentRef: docRef
+      });
+      updatedProc.suspensaoPreventivaIntervals = existingSusp;
+      notes.push(`Suspensão ${input.addSuspensionInterval.reason} (${docRef})`);
+    }
+
+    if (input.closeSuspensionStartDate?.trim() && input.closeSuspensionEndDate?.trim()) {
+      const startToClose = normalizeIsoDateOnly(input.closeSuspensionStartDate);
+      const endDate = normalizeIsoDateOnly(input.closeSuspensionEndDate);
+      let closedMatch = false;
+      updatedProc.suspensaoPreventivaIntervals = (updatedProc.suspensaoPreventivaIntervals || []).map((iv) => {
+        if (iv.startDate === startToClose && !iv.endDate) {
+          closedMatch = true;
+          return { ...iv, endDate };
+        }
+        return iv;
+      });
+      if (!closedMatch) {
+        return {
+          success: false,
+          message: `Nenhuma suspensão preventiva em aberto encontrada com início em ${startToClose}.`
+        };
+      }
+      notes.push(`Suspensão encerrada em ${endDate}`);
     }
 
     if (input.excessOficioRef?.trim()) {
@@ -9792,12 +10671,43 @@ class PnapStoreService {
     if (input.targetMilestone) {
       const spec = NEXT_PHASE_BY_MILESTONE[input.targetMilestone];
       updatedProc.processPhaseStatus = spec.nextPhase;
+      updatedProc.faseProcessual = spec.nextPhase;
       updatedProc.legalStatus = spec.nextLegalStatus;
+      updatedProc.situacaoJuridica = spec.nextLegalStatus;
       updatedProc.maintenanceDispatchRef = input.maintenanceDispatchRef!.trim();
       delete updatedProc.excessJudgeDecisionRef;
       notes.push(`${spec.label} · Despacho ${updatedProc.maintenanceDispatchRef}`);
     }
 
+    const histEntry: JudicialDecisionHistoryEntry = {
+      id: `dec-${Date.now()}`,
+      kind: input.acrescimo4Meses ? 'ACRESCIMO_4M' : input.addSuspensionInterval ? 'SUSPENSAO_PP' : 'DESPACHO_FASE',
+      referenceDoc:
+        input.maintenanceDispatchRef?.trim() ||
+        input.acrescimo4MesesDispatchRef?.trim() ||
+        input.complexityDispatchRef?.trim() ||
+        input.documentoSuporteRef?.trim() ||
+        input.excessOficioRef?.trim() ||
+        updatedProc.processNumber,
+      courtOrAuthority: updatedProc.courtName,
+      reason: input.motivoAlteracao?.trim() || notes.join(' · ') || 'Atualização processual',
+      date: nowIso.split('T')[0],
+      recordedAt: nowIso,
+      recordedByUid: user.uid,
+      recordedByName: user.profile.fullName,
+      previousState: targetProc.legalStatus,
+      newState: updatedProc.legalStatus
+    };
+
+    updatedProc.decisionsHistory = [histEntry, ...(targetProc.decisionsHistory || [])];
+    updatedProc.version = (targetProc.version || 1) + 1;
+    if (input.operationId) {
+      updatedProc.lastOperationId = input.operationId;
+      updatedProc.processedOperationIds = [
+        ...(targetProc.processedOperationIds || []).slice(-19),
+        input.operationId
+      ];
+    }
     updatedProc.updatedAt = nowIso;
     updatedProc.updatedBy = user.profile.fullName;
 
@@ -9808,8 +10718,11 @@ class PnapStoreService {
     synced.version = (inmate.version || 1) + 1;
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
-    INMATES_LOCAL_DB[idx] = synced;
+    this.inmates[idx] = synced;
+    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
     this.syncNationalIndexFromInmate(synced);
+    this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
     this.auditLogs.unshift({
       eventId: `evt-phase-${Date.now()}`,
       timestamp: nowIso,
@@ -9842,18 +10755,54 @@ class PnapStoreService {
       detractionInterval?: DetentionInterval;
       crimeInadmissivelLc?: boolean;
       crimeGraveTwoThirds?: boolean;
+      jaBeneficiouLcAntes?: boolean;
+      reincidente?: boolean;
       dispatchRef: string;
+      motivoAlteracao?: string;
+      operationId?: string;
+      expectedVersion?: number;
     }
-  ): { success: boolean; message: string; inmate?: Inmate; process?: JudicialProcess } {
-    if (!input.dispatchRef?.trim()) {
-      return { success: false, message: 'Informe a referência do diploma/despacho.' };
+  ): {
+    success: boolean;
+    message: string;
+    inmate?: Inmate;
+    process?: JudicialProcess;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
+    if (!input.dispatchRef?.trim() || !input.motivoAlteracao?.trim()) {
+      return {
+        success: false,
+        message: 'Bloqueio Retroativo: informe a referência do despacho/diploma e o motivo fundamentado.'
+      };
     }
-    const idx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    const idx = this.inmates.findIndex((i) => i.inmateId === inmateId);
     if (idx < 0) return { success: false, message: 'FUR não encontrada.' };
-    const inmate = INMATES_LOCAL_DB[idx];
+    const inmate = this.inmates[idx];
     const procs = this.getProcessesForInmateOffline(inmateId);
     const targetProc = procs.find((p) => p.processId === processId && p.isActive);
     if (!targetProc) return { success: false, message: 'Processo ativo não encontrado.' };
+
+    if (
+      input.operationId &&
+      (targetProc.lastOperationId === input.operationId ||
+        targetProc.processedOperationIds?.includes(input.operationId))
+    ) {
+      return {
+        success: true,
+        message: 'Ajuste de liquidação já registado (idempotente).',
+        inmate,
+        process: targetProc,
+        idempotentReplay: true
+      };
+    }
+    if (input.expectedVersion !== undefined && (inmate.version || 1) !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de concorrência na FUR (esperada v${input.expectedVersion}, atual v${inmate.version || 1}).`
+      };
+    }
 
     const nowIso = new Date().toISOString();
     const nextPerdao =
@@ -9881,6 +10830,14 @@ class PnapStoreService {
       input.crimeGraveTwoThirds !== undefined
         ? Boolean(input.crimeGraveTwoThirds)
         : Boolean(targetProc.crimeGraveTwoThirds);
+    const nextJaBeneficiou =
+      input.jaBeneficiouLcAntes !== undefined
+        ? Boolean(input.jaBeneficiouLcAntes)
+        : Boolean(targetProc.jaBeneficiouLcAntes);
+    const nextReincidente =
+      input.reincidente !== undefined
+        ? Boolean(input.reincidente)
+        : Boolean(targetProc.reincidente);
 
     const liq = computeSentenceLiquidation({
       startDate: targetProc.startDate || inmate.admission.admissionDate,
@@ -9892,8 +10849,28 @@ class PnapStoreService {
       diasFuga: targetProc.diasFuga,
       diasPerdao: nextPerdao,
       crimeInadmissivelLc: nextInadmissivel,
-      crimeGraveTwoThirds: nextGrave
+      crimeGraveTwoThirds: nextGrave,
+      jaBeneficiouLcAntes: nextJaBeneficiou,
+      reincidente: nextReincidente,
+      consentimentoReclusoLc: targetProc.consentimentoReclusoLc,
+      decisaoJudicialLcEstado: targetProc.decisaoJudicialLc?.estado,
+      paroleExitDate: targetProc.paroleDate,
+      paroleRevokedAt: targetProc.revokedAt
     });
+
+    const histEntry: JudicialDecisionHistoryEntry = {
+      id: `dec-${Date.now()}`,
+      kind: (input.addPerdaoDays || 0) > 0 ? 'INDULTO_PERDAO' : 'AJUSTE_LIQUIDACAO',
+      referenceDoc: input.dispatchRef.trim(),
+      courtOrAuthority: targetProc.courtName,
+      reason:
+        input.motivoAlteracao?.trim() ||
+        `Perdão ${nextPerdao}d · Detração ${nextDetracao}d · Termo ${liq.dataTermoPena}`,
+      date: nowIso.split('T')[0],
+      recordedAt: nowIso,
+      recordedByUid: user.uid,
+      recordedByName: user.profile.fullName
+    };
 
     const updatedProc: JudicialProcess = {
       ...targetProc,
@@ -9902,10 +10879,19 @@ class PnapStoreService {
       ...(merged.mergedIntervals.length > 0 ? { detractionIntervals: merged.mergedIntervals } : {}),
       crimeInadmissivelLc: nextInadmissivel,
       crimeGraveTwoThirds: nextGrave,
+      jaBeneficiouLcAntes: nextJaBeneficiou,
+      reincidente: nextReincidente,
       ...(liq.dataLicenca14 ? { quarterSentenceDate: liq.dataLicenca14 } : {}),
       eligibleParoleDate: liq.dataLc || '',
       ...(liq.twoThirdsDate ? { twoThirdsDate: liq.twoThirdsDate } : {}),
+      ...(liq.dataLc56Individual ? { fiveSixthsDate: liq.dataLc56Individual } : {}),
       endOfSentenceDate: liq.dataTermoPena,
+      decisionsHistory: [histEntry, ...(targetProc.decisionsHistory || [])],
+      version: (targetProc.version || 1) + 1,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {}),
+      ...(input.operationId
+        ? { processedOperationIds: [...(targetProc.processedOperationIds || []).slice(-19), input.operationId] }
+        : {}),
       updatedAt: nowIso,
       updatedBy: user.profile.fullName
     };
@@ -9917,8 +10903,11 @@ class PnapStoreService {
     synced.version = (inmate.version || 1) + 1;
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
-    INMATES_LOCAL_DB[idx] = synced;
+    this.inmates[idx] = synced;
+    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
     this.syncNationalIndexFromInmate(synced);
+    this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
     this.notify();
     return {
       success: true,
@@ -10059,6 +11048,7 @@ class PnapStoreService {
     synced.updatedBy = user.profile.fullName;
     INMATES_LOCAL_DB[idx] = synced;
     this.syncNationalIndexFromInmate(synced);
+    this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
     this.auditLogs.unshift({
       eventId: `evt-cumulo-${Date.now()}`,
       timestamp: nowIso,
@@ -10407,6 +11397,16 @@ class PnapStoreService {
       version: (cond.version || 1) + 1
     };
     this.externalConductions[idx] = updatedCond;
+    if (cond.solicitacaoSaidaMedicaId) {
+      const reqIdx = this.healthExitRequests.findIndex((r) => r.id === cond.solicitacaoSaidaMedicaId);
+      if (reqIdx >= 0) {
+        this.healthExitRequests[reqIdx] = syncSolicitacaoSaidaWithConductionStatus(
+          this.healthExitRequests[reqIdx],
+          'EM_CONDUCAO',
+          nowIso
+        );
+      }
+    }
     this.notify();
     return {
       success: true,
@@ -10470,6 +11470,18 @@ class PnapStoreService {
         currentStatus: 'ATIVO',
         custodyState: 'HOSPITALIZADO_EXTERNO',
         activeExternalConductionId: conducaoId,
+        healthAlerts: {
+          ...(inm.healthAlerts || {
+            hasActiveAlerts: true,
+            infectiousRisk: false,
+            suicideRisk: false,
+            mobilityRestricted: false,
+            allergyFlags: [],
+            dietFlags: []
+          }),
+          hasActiveAlerts: true,
+          hospitalExternoAtivo: true
+        },
         lastMovementAt: nowIso,
         updatedAt: nowIso,
         updatedBy: user.profile.fullName,
@@ -10524,6 +11536,16 @@ class PnapStoreService {
       version: (cond.version || 1) + 1
     };
     this.externalConductions[idx] = updatedCond;
+    if (cond.solicitacaoSaidaMedicaId) {
+      const reqIdx = this.healthExitRequests.findIndex((r) => r.id === cond.solicitacaoSaidaMedicaId);
+      if (reqIdx >= 0) {
+        this.healthExitRequests[reqIdx] = syncSolicitacaoSaidaWithConductionStatus(
+          this.healthExitRequests[reqIdx],
+          'INTERNADO_HOSPITAL',
+          nowIso
+        );
+      }
+    }
     this.notify();
     return {
       success: true,
@@ -10632,6 +11654,14 @@ class PnapStoreService {
         ...inm,
         currentStatus: 'ATIVO',
         custodyState: 'ATIVO_NA_UNIDADE',
+        ...(inm.healthAlerts
+          ? {
+              healthAlerts: {
+                ...inm.healthAlerts,
+                hospitalExternoAtivo: false
+              }
+            }
+          : {}),
         lastMovementAt: nowIso,
         updatedAt: nowIso,
         updatedBy: user.profile.fullName,
@@ -10695,6 +11725,16 @@ class PnapStoreService {
       version: (cond.version || 1) + 1
     };
     this.externalConductions[idx] = updatedCond;
+    if (cond.solicitacaoSaidaMedicaId) {
+      const reqIdx = this.healthExitRequests.findIndex((r) => r.id === cond.solicitacaoSaidaMedicaId);
+      if (reqIdx >= 0) {
+        this.healthExitRequests[reqIdx] = syncSolicitacaoSaidaWithConductionStatus(
+          this.healthExitRequests[reqIdx],
+          'CONCLUIDA',
+          nowIso
+        );
+      }
+    }
     this.notify();
     return {
       success: true,
@@ -10835,7 +11875,7 @@ class PnapStoreService {
           availableSpots: Math.max(0, prevStats.totalCapacity - nextActive),
           occupancyRate:
             prevStats.totalCapacity > 0
-              ? Number(((nextActive / prevStats.totalCapacity) * 100).toFixed(1))
+              ? Math.round((nextActive / prevStats.totalCapacity) * 100)
               : 0
         };
       }
@@ -10974,6 +12014,16 @@ class PnapStoreService {
       version: (cond.version || 1) + 1
     };
     this.externalConductions[idx] = updated;
+    if (cond.solicitacaoSaidaMedicaId) {
+      const reqIdx = this.healthExitRequests.findIndex((r) => r.id === cond.solicitacaoSaidaMedicaId);
+      if (reqIdx >= 0) {
+        this.healthExitRequests[reqIdx] = syncSolicitacaoSaidaWithConductionStatus(
+          this.healthExitRequests[reqIdx],
+          'CANCELADA',
+          nowIso
+        );
+      }
+    }
     this.notify();
     return {
       success: true,
@@ -10981,6 +12031,3360 @@ class PnapStoreService {
       conduction: updated
     };
   }
+
+  getOperationalAgendaEvents(
+    user: PnapUser,
+    options?: {
+      provinceId?: ProvinceId;
+      window?: AgendaTimeWindow;
+      category?: OperationalEventCategory | 'ALL';
+    }
+  ): OperationalEvent[] {
+    const aggregated = buildOperationalAgendaEvents({
+      inmates: this.inmates,
+      conductions: this.externalConductions,
+      releases: this.releases,
+      transfers: this.physicalTransfers,
+      visits: this.getVisitsFromFursOffline(user),
+      processesByInmateId: this.judicialProcessesByInmate,
+      acksByEventId: this.agendaAcks,
+      disciplinaryCases: this.disciplinaryCases,
+      isolationHealthTasks: this.isolationHealthTasks,
+      healthTriages: user.assignments.role === 'HEALTH_SPECIALIST' ? this.healthTriages : [],
+      healthExitRequests: this.healthExitRequests,
+      admissions: user.assignments.role === 'HEALTH_SPECIALIST' ? [] : this.admissions,
+      rehabPlans: user.assignments.role === 'HEALTH_SPECIALIST' ? [] : this.rehabPlans,
+      rehabEducations: user.assignments.role === 'HEALTH_SPECIALIST' ? [] : this.rehabEducations,
+      rehabWorks: user.assignments.role === 'HEALTH_SPECIALIST' ? [] : this.rehabWorks,
+      rehabOpinions: user.assignments.role === 'HEALTH_SPECIALIST' ? [] : this.rehabOpinions
+    });
+
+    let events = filterAndMaskEventsForRole(aggregated, user, options?.provinceId);
+    if (options?.window) {
+      events = filterEventsByTimeWindow(events, options.window);
+    }
+    if (options?.category && options.category !== 'ALL') {
+      events = events.filter((ev) => ev.category === options.category);
+    }
+    return events;
+  }
+
+  acknowledgeAgendaEventOffline(
+    user: PnapUser,
+    input: {
+      eventId: string;
+      sourceModule: OperationalEventSourceModule;
+      sourceRecordId: string;
+      furId?: string;
+      actionNote: string;
+    }
+  ): { success: boolean; message: string; ackBy?: OperationalEventAck } {
+    if (user.assignments.role === 'AUDITOR_INSPECTOR') {
+      return {
+        success: false,
+        message: 'Perfil AUDITOR_INSPECTOR em modo de leitura: confirmação bloqueada.'
+      };
+    }
+    const note = input.actionNote.trim() || 'Ciência e providência confirmadas';
+    const nowIso = new Date().toISOString();
+    const ackBy: OperationalEventAck = {
+      userId: user.uid,
+      at: nowIso,
+      actionNote: note
+    };
+    this.agendaAcks[input.eventId] = ackBy;
+    this.auditLogs.unshift({
+      eventId: `evt-agenda-ack-${Date.now()}`,
+      timestamp: nowIso,
+      userId: user.uid,
+      userName: user.profile.fullName,
+      userRole: user.assignments.role,
+      userScopeProvince: user.assignments.assignedProvinceId,
+      action: 'AGENDA_ALERT_ACK',
+      targetResource: `pnap/agenda/${input.eventId}`,
+      details: `Ciência confirmada [${input.sourceModule}/${input.sourceRecordId}${input.furId ? `/FUR:${input.furId}` : ''}]: ${note}`,
+      ipAddress: '127.0.0.1',
+      jurisdictionStatus: 'AUTHORIZED'
+    });
+    this.notify();
+    return {
+      success: true,
+      message: 'Ciência / providência registada na Agenda.',
+      ackBy
+    };
+  }
+
+  // --- MÓDULO DISCIPLINA (LEI N.º 8/08 ART. 85.º–97.º & DEC. EXEC. N.º 272/16 ART. 135.º–136.º) ---
+  getDisciplinaryCases(user: PnapUser, filterProvinceId?: ProvinceId, filterFurId?: string): ProcessoDisciplinar[] {
+    if (user.assignments.role === 'HEALTH_SPECIALIST') return [];
+    const isGlobal =
+      user.assignments.role === 'CENTRAL_ADMIN' ||
+      (user.assignments.role === 'AUDITOR_INSPECTOR' && user.assignments.assignedProvinceId === 'all');
+    const assignedEst = user.assignments.assignedEstablishmentId;
+    const isUnitScoped =
+      !isGlobal &&
+      user.assignments.role !== 'PROVINCIAL_COMMAND' &&
+      user.assignments.role !== 'AUDITOR_INSPECTOR' &&
+      Boolean(assignedEst);
+
+    return this.disciplinaryCases
+      .filter((c) => {
+        if (filterFurId && c.furId !== filterFurId) return false;
+        if (!isGlobal && c.provinceId !== user.assignments.assignedProvinceId) return false;
+        if (isGlobal && filterProvinceId && c.provinceId !== filterProvinceId) return false;
+        if (isUnitScoped && c.estabelecimentoId !== assignedEst) return false;
+        return true;
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  upsertDisciplinaryCases(cases: ProcessoDisciplinar[]): void {
+    const byId = new Map<string, ProcessoDisciplinar>();
+    this.disciplinaryCases.forEach((c) => byId.set(c.id, c));
+    cases.forEach((c) => byId.set(c.id, c));
+    this.disciplinaryCases = Array.from(byId.values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
+    this.notify();
+  }
+
+  getIsolationHealthTasks(user: PnapUser, furId?: string, processoId?: string): IsolationHealthTask[] {
+    const isGlobal =
+      user.assignments.role === 'CENTRAL_ADMIN' ||
+      (user.assignments.role === 'AUDITOR_INSPECTOR' && user.assignments.assignedProvinceId === 'all');
+    const isClinical = user.assignments.role === 'HEALTH_SPECIALIST';
+    const assignedEst = user.assignments.assignedEstablishmentId;
+    const isUnitScoped =
+      !isGlobal &&
+      user.assignments.role !== 'PROVINCIAL_COMMAND' &&
+      user.assignments.role !== 'AUDITOR_INSPECTOR' &&
+      Boolean(assignedEst);
+
+    return this.isolationHealthTasks
+      .filter((t) => {
+        if (furId && t.furId !== furId) return false;
+        if (processoId && t.processoId !== processoId) return false;
+        if (!isGlobal && t.provinceId !== user.assignments.assignedProvinceId) return false;
+        if (isUnitScoped && t.estabelecimentoId !== assignedEst) return false;
+        return true;
+      })
+      .map((t) => (isClinical ? t : { ...t, observacaoClinica: undefined }))
+      .sort((a, b) => a.dataPrevista.localeCompare(b.dataPrevista));
+  }
+
+  upsertIsolationHealthTasks(tasks: IsolationHealthTask[]): void {
+    const byId = new Map<string, IsolationHealthTask>();
+    this.isolationHealthTasks.forEach((t) => byId.set(t.taskId, t));
+    tasks.forEach((t) => byId.set(t.taskId, t));
+    this.isolationHealthTasks = Array.from(byId.values()).sort((a, b) =>
+      a.dataPrevista.localeCompare(b.dataPrevista)
+    );
+    this.notify();
+  }
+
+  private syncOfflineInmateDisciplinaryProjection(inmateId: string, updatedCases?: ProcessoDisciplinar[]): void {
+    const idx = this.inmates.findIndex((i) => i.inmateId === inmateId);
+    if (idx < 0) return;
+    const inmate = this.inmates[idx];
+    const furCases = (updatedCases || this.disciplinaryCases).filter((c) => c.furId === inmateId);
+    const projected = computeDisciplinaryFurProjection(inmate, furCases);
+    this.inmates[idx] = {
+      ...inmate,
+      disciplinary: projected
+    };
+  }
+
+  createDisciplinaryCaseOffline(
+    user: PnapUser,
+    input: {
+      furId: string;
+      ocorrenciaId?: string;
+      gravidade: DisciplinarySeverity;
+      descricaoFatos: string;
+      dataFatos?: string;
+      localFatos: string;
+      testemunhas?: Array<{ nome: string; vinculo?: 'AGENTE' | 'RECLUSO' | 'TERCEIRO'; declaracao: string }>;
+      meiosApreendidos?: string[];
+      dispensaProcessoFormalAdmoestacao?: boolean;
+      despachoAdmoestacaoSumaria?: string;
+    }
+  ): { success: boolean; message: string; processo?: ProcessoDisciplinar } {
+    if (user.assignments.role === 'AUDITOR_INSPECTOR' || user.assignments.role === 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Perfil sem permissão para abrir auto de infração disciplinar.' };
+    }
+    const inmIdx = this.inmates.findIndex((i) => i.inmateId === input.furId);
+    if (inmIdx < 0) return { success: false, message: 'FUR não encontrada.' };
+    const inmate = this.inmates[inmIdx];
+    if (!input.descricaoFatos?.trim() || !input.localFatos?.trim()) {
+      return { success: false, message: 'Descrição e local dos factos são obrigatórios.' };
+    }
+
+    const isSummaryAdmoestacao = Boolean(input.dispensaProcessoFormalAdmoestacao);
+    if (isSummaryAdmoestacao && input.gravidade !== 'LEVE') {
+      return {
+        success: false,
+        message: 'Dispensa de processo formal (Admoestação) é admissível apenas para infrações LEVES (Art. 85.º n.º 2).'
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const caseId = `disc-${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`;
+    const caseNumber = `PD-${String(inmate.provinceId).slice(0, 3).toUpperCase()}-${nowIso.slice(0, 4)}-${String(Math.floor(1000 + Math.random() * 8999))}`;
+    const initialState: DisciplinaryProcessState = isSummaryAdmoestacao ? 'CONCLUIDO' : 'AUTO_NOTICIA';
+
+    const processo: ProcessoDisciplinar = {
+      id: caseId,
+      caseNumber,
+      furId: inmate.inmateId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      estabelecimentoId: inmate.establishmentId,
+      ...(input.ocorrenciaId?.trim() ? { ocorrenciaId: input.ocorrenciaId.trim() } : {}),
+      gravidade: input.gravidade,
+      descricaoFatos: input.descricaoFatos.trim(),
+      dataFatos: (input.dataFatos || nowIso).slice(0, 16),
+      localFatos: input.localFatos.trim(),
+      testemunhas: (input.testemunhas || [])
+        .filter((w) => w.nome?.trim() && w.declaracao?.trim())
+        .map((w, idx) => ({
+          id: `wit-${Date.now()}-${idx}`,
+          nome: w.nome.trim(),
+          vinculo: w.vinculo || 'AGENTE',
+          declaracao: w.declaracao.trim(),
+          registadoAt: nowIso,
+          registadoPorNome: user.profile.fullName
+        })),
+      meiosApreendidos: (input.meiosApreendidos || []).map((m) => m.trim()).filter(Boolean),
+      autoNoticia: {
+        numeroAuto: `AN-${caseNumber}`,
+        registadoPorUid: user.uid,
+        registadoPorNome: user.profile.fullName,
+        registadoAt: nowIso,
+        ...(input.ocorrenciaId?.trim() ? { origemOcorrenciaId: input.ocorrenciaId.trim() } : {}),
+        ...(isSummaryAdmoestacao ? { dispensaProcessoFormal: true } : {})
+      },
+      responsavelInstrucao: {
+        uid: user.uid,
+        nome: user.profile.fullName,
+        role: user.assignments.role,
+        designadoAt: nowIso
+      },
+      ...(isSummaryAdmoestacao
+        ? {
+            sancaoTipo: 'ADMOESTACAO',
+            sancaoDuracaoDias: 0,
+            sancaoInicio: nowIso,
+            sancaoFimPrevisto: nowIso,
+            sancaoFimEfetivo: nowIso,
+            decisao: {
+              resultado: 'SANCIONADO',
+              despachoDiretor: input.despachoAdmoestacaoSumaria?.trim() || 'Admoestação imediata (Art. 85.º n.º 2 Lei 8/08).',
+              fundamentacao: 'Infração leve sem complexidade probatória (Art. 85.º n.º 2).',
+              decididoPorUid: user.uid,
+              decididoPorNome: user.profile.fullName,
+              decididoAt: nowIso,
+              comunicacaoRecluso: {
+                comunicada: true,
+                comunicadaAt: nowIso,
+                comunicadaPorNome: user.profile.fullName
+              }
+            }
+          }
+        : {}),
+      estado: initialState,
+      documentos: [
+        {
+          docId: `pdoc-${Date.now()}`,
+          titulo: `Auto de Notícia ${caseNumber}`,
+          tipo: 'AUTO_NOTICIA',
+          ref: `AN-${caseNumber}`,
+          criadoAt: nowIso,
+          criadoPorNome: user.profile.fullName
+        }
+      ],
+      historicoEstados: [
+        {
+          estadoNovo: initialState,
+          userId: user.uid,
+          userName: user.profile.fullName,
+          at: nowIso,
+          motivo: isSummaryAdmoestacao
+            ? 'Admoestação imediata sem processo formal (Art. 85.º n.º 2 Lei 8/08)'
+            : `Auto de notícia lavrado (${input.gravidade})${input.ocorrenciaId ? ` · Origem Ocorrência ${input.ocorrenciaId}` : ''}`,
+          docRef: `AN-${caseNumber}`
+        }
+      ],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      version: 1
+    };
+
+    this.disciplinaryCases = [processo, ...this.disciplinaryCases];
+    const nextInm: Inmate = {
+      ...inmate,
+      disciplinary: {
+        ...inmate.disciplinary,
+        infractionsCount: (inmate.disciplinary?.infractionsCount || 0) + 1,
+        lastInfractionDate: processo.dataFatos.slice(0, 10),
+        ...(input.gravidade === 'GRAVE' || input.gravidade === 'MUITO_GRAVE'
+          ? {
+              graveInfractionTrigger: true,
+              graveInfractionTriggerDate: processo.dataFatos.slice(0, 10),
+              graveInfractionTriggerReason: `Auto Disciplinar ${caseNumber} (${input.gravidade}) aberto`
+            }
+          : {}),
+        ...(isSummaryAdmoestacao
+          ? {
+              sanctionHistory: [
+                ...(inmate.disciplinary?.sanctionHistory || []),
+                {
+                  date: nowIso.slice(0, 10),
+                  description: input.descricaoFatos.trim(),
+                  measure: `${caseNumber} · Admoestação (Art. 85.º n.º 2)`,
+                  signedBy: user.profile.fullName
+                }
+              ]
+            }
+          : {})
+      }
+    };
+    this.inmates[inmIdx] = nextInm;
+    this.syncOfflineInmateDisciplinaryProjection(inmate.inmateId);
+    this.notify();
+    return {
+      success: true,
+      message: `Auto ${caseNumber} registado.`,
+      processo
+    };
+  }
+
+  instructDisciplinaryCaseOffline(
+    user: PnapUser,
+    caseId: string,
+    input: {
+      advanceTo?: 'INSTRUCAO_DEFESA' | 'AGUARDANDO_DECISAO';
+      addWitness?: { nome: string; vinculo?: 'AGENTE' | 'RECLUSO' | 'TERCEIRO'; declaracao: string };
+      addMeioApreendido?: string;
+      addDocument?: { titulo: string; tipo: DisciplinaryDocumentRef['tipo']; ref: string };
+      audicaoRecluso?: {
+        modalidade: DisciplinaryReclusoHearing['modalidade'];
+        declaracaoTexto: string;
+        assinadoRecluso: boolean;
+        testemunhaRecusa?: string;
+        docRef?: string;
+      };
+      motivo?: string;
+    }
+  ): { success: boolean; message: string; processo?: ProcessoDisciplinar } {
+    const idx = this.disciplinaryCases.findIndex((c) => c.id === caseId);
+    if (idx < 0) return { success: false, message: 'Processo disciplinar não encontrado.' };
+    const proc = this.disciplinaryCases[idx];
+    if (proc.estado !== 'AUTO_NOTICIA' && proc.estado !== 'INSTRUCAO_DEFESA') {
+      return { success: false, message: `Instrução não permitida no estado ${proc.estado}.` };
+    }
+
+    const nowIso = new Date().toISOString();
+    const nextWitnesses = [...(proc.testemunhas || [])];
+    if (input.addWitness?.nome?.trim() && input.addWitness?.declaracao?.trim()) {
+      nextWitnesses.push({
+        id: `wit-${Date.now()}`,
+        nome: input.addWitness.nome.trim(),
+        vinculo: input.addWitness.vinculo || 'AGENTE',
+        declaracao: input.addWitness.declaracao.trim(),
+        registadoAt: nowIso,
+        registadoPorNome: user.profile.fullName
+      });
+    }
+
+    const nextSeized = [...(proc.meiosApreendidos || [])];
+    if (input.addMeioApreendido?.trim()) {
+      nextSeized.push(input.addMeioApreendido.trim());
+    }
+
+    const nextDocs = [...(proc.documentos || [])];
+    if (input.addDocument?.titulo?.trim() && input.addDocument?.ref?.trim()) {
+      nextDocs.push({
+        docId: `pdoc-${Date.now()}`,
+        titulo: input.addDocument.titulo.trim(),
+        tipo: input.addDocument.tipo || 'PROVA',
+        ref: input.addDocument.ref.trim(),
+        criadoAt: nowIso,
+        criadoPorNome: user.profile.fullName
+      });
+    }
+
+    let nextHearing = proc.audicaoRecluso;
+    if (input.audicaoRecluso) {
+      if (!input.audicaoRecluso.declaracaoTexto?.trim()) {
+        return { success: false, message: 'Texto da declaração/recusa do recluso é obrigatório.' };
+      }
+      if (input.audicaoRecluso.modalidade === 'DECLARACAO_ASSINADA' && !input.audicaoRecluso.assinadoRecluso) {
+        return { success: false, message: 'Declaração assinada exige confirmação de assinatura do recluso.' };
+      }
+      if (input.audicaoRecluso.modalidade === 'AUTO_RECUSA' && !input.audicaoRecluso.testemunhaRecusa?.trim()) {
+        return { success: false, message: 'Auto de recusa exige testemunha identificada.' };
+      }
+      nextHearing = {
+        modalidade: input.audicaoRecluso.modalidade,
+        declaracaoTexto: input.audicaoRecluso.declaracaoTexto.trim(),
+        assinadoRecluso: Boolean(input.audicaoRecluso.assinadoRecluso),
+        ...(input.audicaoRecluso.testemunhaRecusa?.trim() ? { testemunhaRecusa: input.audicaoRecluso.testemunhaRecusa.trim() } : {}),
+        ...(input.audicaoRecluso.docRef?.trim() ? { docRef: input.audicaoRecluso.docRef.trim() } : {}),
+        registadoAt: nowIso,
+        registadoPorUid: user.uid,
+        registadoPorNome: user.profile.fullName
+      };
+    }
+
+    let nextState: DisciplinaryProcessState =
+      proc.estado === 'AUTO_NOTICIA' ? 'INSTRUCAO_DEFESA' : proc.estado;
+    if (input.advanceTo === 'AGUARDANDO_DECISAO') nextState = 'AGUARDANDO_DECISAO';
+    else if (input.advanceTo === 'INSTRUCAO_DEFESA') nextState = 'INSTRUCAO_DEFESA';
+
+    const candidate: ProcessoDisciplinar = {
+      ...proc,
+      testemunhas: nextWitnesses,
+      meiosApreendidos: nextSeized,
+      documentos: nextDocs,
+      ...(nextHearing ? { audicaoRecluso: nextHearing } : {}),
+      estado: nextState,
+      updatedAt: nowIso,
+      version: (proc.version || 1) + 1,
+      historicoEstados:
+        nextState !== proc.estado
+          ? [
+              ...proc.historicoEstados,
+              {
+                estadoAnterior: proc.estado,
+                estadoNovo: nextState,
+                userId: user.uid,
+                userName: user.profile.fullName,
+                at: nowIso,
+                motivo:
+                  input.motivo?.trim() ||
+                  (nextState === 'AGUARDANDO_DECISAO'
+                    ? 'Instrução e defesa concluídas · Submetido a decisão do Diretor'
+                    : 'Instrução e defesa em curso')
+              }
+            ]
+          : proc.historicoEstados
+    };
+
+    if (nextState === 'AGUARDANDO_DECISAO') {
+      const readiness = evaluateDefenseReadiness(candidate);
+      if (!readiness.ready) {
+        return {
+          success: false,
+          message: `Bloqueado (Art. 91.º–92.º Lei 8/08): falta ${readiness.missing.join(' e ')}.`
+        };
+      }
+    }
+
+    this.disciplinaryCases[idx] = candidate;
+    this.notify();
+    return { success: true, message: 'Instrução atualizada.', processo: candidate };
+  }
+
+  decideDisciplinaryCaseOffline(
+    user: PnapUser,
+    caseId: string,
+    input: {
+      resultado: 'ARQUIVADO' | 'SANCIONADO';
+      despachoDiretor: string;
+      fundamentacao: string;
+      sancaoTipo?: DisciplinarySanctionType;
+      sancaoDuracaoDias?: number;
+      comunicadaAoRecluso: boolean;
+      comunicacaoDocRef?: string;
+      recusaAssinaturaComunicacao?: boolean;
+      medidaCautelar?: boolean;
+      medidaCautelarJustificacao?: string;
+    }
+  ): { success: boolean; message: string; processo?: ProcessoDisciplinar } {
+    if (!['CENTRAL_ADMIN', 'PROVINCIAL_COMMAND', 'ESTABLISHMENT_DIRECTOR'].includes(user.assignments.role)) {
+      return { success: false, message: 'Decisão disciplinar reservada ao Diretor ou Comando.' };
+    }
+    const idx = this.disciplinaryCases.findIndex((c) => c.id === caseId);
+    if (idx < 0) return { success: false, message: 'Processo disciplinar não encontrado.' };
+    const proc = this.disciplinaryCases[idx];
+    if (proc.estado !== 'AGUARDANDO_DECISAO' && proc.estado !== 'INSTRUCAO_DEFESA') {
+      return { success: false, message: `Decisão não permitida no estado ${proc.estado}.` };
+    }
+    if (!input.despachoDiretor?.trim() || !input.fundamentacao?.trim()) {
+      return { success: false, message: 'Despacho e fundamentação são obrigatórios.' };
+    }
+    if (!input.comunicadaAoRecluso) {
+      return { success: false, message: 'Obrigatório registar comunicação ao recluso.' };
+    }
+    if (input.resultado === 'SANCIONADO') {
+      const readiness = evaluateDefenseReadiness(proc);
+      if (!readiness.ready) {
+        return { success: false, message: `Falta ${readiness.missing.join(' e ')}.` };
+      }
+      const matrixCheck = validateSanctionByLegalMatrix(proc.gravidade, input.sancaoTipo, input.sancaoDuracaoDias);
+      if (!matrixCheck.valid) return { success: false, message: matrixCheck.message! };
+      if (input.medidaCautelar && !input.medidaCautelarJustificacao?.trim()) {
+        return { success: false, message: 'Medida cautelar exige fundamentação legal.' };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const isArchived = input.resultado === 'ARQUIVADO';
+    const nextState: DisciplinaryProcessState = isArchived ? 'ARQUIVADO' : 'AGUARDANDO_RECURSO';
+    const appealDeadline = isArchived ? undefined : addBusinessDaysIso(nowIso, 7);
+
+    const updatedProc: ProcessoDisciplinar = {
+      ...proc,
+      decisao: {
+        resultado: input.resultado,
+        despachoDiretor: input.despachoDiretor.trim(),
+        fundamentacao: input.fundamentacao.trim(),
+        decididoPorUid: user.uid,
+        decididoPorNome: user.profile.fullName,
+        decididoAt: nowIso,
+        ...(input.medidaCautelar ? { medidaCautelar: true, medidaCautelarJustificacao: input.medidaCautelarJustificacao?.trim() } : {}),
+        comunicacaoRecluso: {
+          comunicada: true,
+          comunicadaAt: nowIso,
+          comunicadaPorNome: user.profile.fullName,
+          recusaAssinatura: Boolean(input.recusaAssinaturaComunicacao),
+          ...(input.comunicacaoDocRef?.trim() ? { docRef: input.comunicacaoDocRef.trim() } : {})
+        }
+      },
+      ...(isArchived
+        ? {}
+        : {
+            sancaoTipo: input.sancaoTipo,
+            sancaoDuracaoDias: input.sancaoTipo === 'ADMOESTACAO' ? 0 : Number(input.sancaoDuracaoDias),
+            recurso: { prazoLimite7DiasUteis: appealDeadline!, interposto: false }
+          }),
+      estado: nextState,
+      historicoEstados: [
+        ...proc.historicoEstados,
+        {
+          estadoAnterior: proc.estado,
+          estadoNovo: nextState,
+          userId: user.uid,
+          userName: user.profile.fullName,
+          at: nowIso,
+          motivo: isArchived
+            ? 'Arquivado pelo Diretor · Comunicado ao recluso'
+            : `Sancionado (${DISCIPLINARY_SANCTION_LABELS[input.sancaoTipo!]}) · Prazo recurso 7d úteis`,
+          ...(input.comunicacaoDocRef?.trim() ? { docRef: input.comunicacaoDocRef.trim() } : {})
+        }
+      ],
+      updatedAt: nowIso,
+      version: (proc.version || 1) + 1
+    };
+
+    this.disciplinaryCases[idx] = updatedProc;
+    this.syncOfflineInmateDisciplinaryProjection(proc.furId);
+    this.notify();
+    return { success: true, message: 'Decisão registada.', processo: updatedProc };
+  }
+
+  appealDisciplinaryCaseOffline(
+    user: PnapUser,
+    caseId: string,
+    input: {
+      action: 'INTERPOR' | 'DECIDIR';
+      fundamentacao?: string;
+      docRef?: string;
+      decisaoRecurso?: 'IMPROCEDENTE' | 'PROVIDO_REVOGADO' | 'PROVIDO_ATENUADO';
+      novaSancaoTipo?: DisciplinarySanctionType;
+      novaDuracaoDias?: number;
+    }
+  ): { success: boolean; message: string; processo?: ProcessoDisciplinar } {
+    const idx = this.disciplinaryCases.findIndex((c) => c.id === caseId);
+    if (idx < 0) return { success: false, message: 'Processo disciplinar não encontrado.' };
+    const proc = this.disciplinaryCases[idx];
+    if (proc.estado !== 'AGUARDANDO_RECURSO') {
+      return { success: false, message: 'Recurso permitido apenas em AGUARDANDO_RECURSO.' };
+    }
+    if (
+      input.action === 'DECIDIR' &&
+      !['CENTRAL_ADMIN', 'PROVINCIAL_COMMAND', 'ESTABLISHMENT_DIRECTOR'].includes(user.assignments.role)
+    ) {
+      return { success: false, message: 'Decisão de recurso reservada ao Diretor ou Comando.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    let nextState: DisciplinaryProcessState = proc.estado;
+    let nextTipo = proc.sancaoTipo;
+    let nextDays = proc.sancaoDuracaoDias;
+    let nextRecurso = { ...(proc.recurso || { prazoLimite7DiasUteis: addBusinessDaysIso(nowIso, 7), interposto: false }) };
+    let motivo = '';
+
+    if (input.action === 'INTERPOR') {
+      if (!input.fundamentacao?.trim()) return { success: false, message: 'Informe as razões do recurso.' };
+      nextRecurso = {
+        ...nextRecurso,
+        interposto: true,
+        interpostoAt: nowIso,
+        fundamentacao: input.fundamentacao.trim(),
+        ...(input.docRef?.trim() ? { docRef: input.docRef.trim() } : {}),
+        decisaoRecurso: 'PENDENTE'
+      };
+      motivo = 'Recurso interposto (Art. 95.º Lei 8/08)';
+    } else {
+      if (!input.decisaoRecurso) return { success: false, message: 'Selecione a deliberação do recurso.' };
+      if (input.decisaoRecurso === 'PROVIDO_ATENUADO') {
+        const mc = validateSanctionByLegalMatrix(
+          proc.gravidade,
+          input.novaSancaoTipo || proc.sancaoTipo,
+          input.novaDuracaoDias ?? proc.sancaoDuracaoDias
+        );
+        if (!mc.valid) return { success: false, message: mc.message! };
+        nextTipo = input.novaSancaoTipo || proc.sancaoTipo;
+        nextDays = nextTipo === 'ADMOESTACAO' ? 0 : Number(input.novaDuracaoDias ?? proc.sancaoDuracaoDias);
+      }
+      nextRecurso = {
+        ...nextRecurso,
+        interposto: true,
+        decisaoRecurso: input.decisaoRecurso,
+        decididoRecursoAt: nowIso,
+        decididoRecursoPor: user.profile.fullName
+      };
+      if (input.decisaoRecurso === 'PROVIDO_REVOGADO') nextState = 'REVOGADO';
+      motivo = `Recurso julgado: ${input.decisaoRecurso}`;
+    }
+
+    const updatedProc: ProcessoDisciplinar = {
+      ...proc,
+      sancaoTipo: nextTipo,
+      sancaoDuracaoDias: nextDays,
+      recurso: nextRecurso,
+      estado: nextState,
+      historicoEstados: [
+        ...proc.historicoEstados,
+        {
+          estadoAnterior: proc.estado,
+          estadoNovo: nextState,
+          userId: user.uid,
+          userName: user.profile.fullName,
+          at: nowIso,
+          motivo,
+          ...(input.docRef?.trim() ? { docRef: input.docRef.trim() } : {})
+        }
+      ],
+      updatedAt: nowIso,
+      version: (proc.version || 1) + 1
+    };
+
+    this.disciplinaryCases[idx] = updatedProc;
+    this.syncOfflineInmateDisciplinaryProjection(proc.furId);
+    this.notify();
+    return { success: true, message: 'Recurso atualizado.', processo: updatedProc };
+  }
+
+  startDisciplinaryExecutionOffline(
+    user: PnapUser,
+    caseId: string,
+    input?: { targetPavilionId?: string; targetBlockId?: string; targetCellId?: string }
+  ): { success: boolean; message: string; processo?: ProcessoDisciplinar; healthTasksCount?: number } {
+    const idx = this.disciplinaryCases.findIndex((c) => c.id === caseId);
+    if (idx < 0) return { success: false, message: 'Processo não encontrado.' };
+    const proc = this.disciplinaryCases[idx];
+    const nowIso = new Date().toISOString();
+    const check = canStartSanctionExecution(proc, nowIso);
+    if (!check.allowed) return { success: false, message: check.reason! };
+
+    const inmIdx = this.inmates.findIndex((i) => i.inmateId === proc.furId);
+    if (inmIdx < 0) return { success: false, message: 'FUR não encontrada.' };
+    const inmate = this.inmates[inmIdx];
+    const isAdmoestacao = proc.sancaoTipo === 'ADMOESTACAO';
+    const isIsolation = proc.sancaoTipo === 'ISOLAMENTO_CELA';
+    const durationDays = isAdmoestacao ? 0 : Math.max(1, Number(proc.sancaoDuracaoDias) || 1);
+    const fimPrevisto = isAdmoestacao ? nowIso : addCalendarDaysIso(nowIso, durationDays);
+    const nextState: DisciplinaryProcessState = isAdmoestacao ? 'CONCLUIDO' : 'SANCAO_EM_EXECUCAO';
+
+    let isolationLink = proc.isolamentoCela;
+    let updatedInmate: Inmate = inmate;
+
+    if (isIsolation) {
+      if (inmate.disciplinary?.disciplinaryIsolation?.active) {
+        return { success: false, message: 'Recluso já possui isolamento disciplinar ativo.' };
+      }
+      if (!input?.targetPavilionId || !input?.targetBlockId || !input?.targetCellId) {
+        return {
+          success: false,
+          message: 'Selecione cela configurada em pavilhão ISOLAMENTO_DISCIPLINAR com vaga.'
+        };
+      }
+      const provEsts = this.establishments[proc.provinceId] || [];
+      const estIdx = provEsts.findIndex((e) => e.establishmentId === proc.estabelecimentoId);
+      const est = estIdx >= 0 ? provEsts[estIdx] : undefined;
+      const unitInmates = this.inmates.filter((i) => i.establishmentId === proc.estabelecimentoId);
+      const avail = verifyDisciplinaryCellAvailability({
+        est,
+        inmate,
+        allInmatesInUnit: unitInmates,
+        pavilionId: input.targetPavilionId,
+        blockId: input.targetBlockId,
+        cellId: input.targetCellId
+      });
+      if (!avail.valid) return { success: false, message: avail.message! };
+
+      const atomic = moveInmateBetweenCellsAtomic({
+        est: est!,
+        inmateId: inmate.inmateId,
+        targetPavilionId: input.targetPavilionId,
+        targetBlockId: input.targetBlockId,
+        targetCellId: input.targetCellId
+      });
+      if (!atomic) return { success: false, message: 'Falha ao alocar cela de isolamento.' };
+      provEsts[estIdx] = atomic.updatedEst;
+
+      const movId = `mov-disc-${Date.now()}`;
+      const allocationHistory = applyAtomicAllocationHistoryCloseAndOpen({
+        existingHistory: inmate.admission?.allocationHistory,
+        inmate,
+        movInternaTipo: 'ISOLAMENTO_CAUTELAR_DISCIPLINAR',
+        pavilionId: atomic.targetPavilion.pavilionId,
+        pavilionName: atomic.targetPavilion.name,
+        blockId: atomic.targetBlock.blockId,
+        blockName: atomic.targetBlock.name,
+        cellId: atomic.targetCell.cellId,
+        cellCode: atomic.targetCell.code,
+        regime: normalizePrisonRegime(inmate.admission?.penalRegime),
+        startedAt: nowIso,
+        reason: `Sanção Disciplinar ${proc.caseNumber} (${durationDays}d)`,
+        documentNumber: proc.caseNumber,
+        authorizedByUid: user.uid,
+        authorizedByName: user.profile.fullName
+      });
+
+      this.movements.unshift(
+        buildUnifiedMovementRecord({
+          movementId: movId,
+          inmateId: inmate.inmateId,
+          inmateName: inmate.profile.fullName,
+          matricula: inmate.profile.matricula,
+          provinceId: inmate.provinceId,
+          establishmentId: inmate.establishmentId,
+          type: 'MUDANCA_CELA_PAVILHAO',
+          operationCategory: 'MOVIMENTACAO_INTERNA',
+          internalMovementType: 'ISOLAMENTO_CAUTELAR_DISCIPLINAR',
+          legalBasis: `Art. 90.º Lei 8/08 · ${proc.caseNumber}`,
+          originProvinceId: inmate.provinceId,
+          originEstablishmentId: inmate.establishmentId,
+          originPavilionId: inmate.pavilionId,
+          originBlockId: inmate.blockId,
+          originCellId: inmate.cellId,
+          documentNumber: proc.caseNumber,
+          authorityOrEscort: user.profile.fullName,
+          destinationLabel: `${atomic.targetPavilion.name} · Cela ${atomic.targetCell.code}`,
+          targetProvinceId: inmate.provinceId,
+          targetEstablishmentId: inmate.establishmentId,
+          targetPavilionId: atomic.targetPavilion.pavilionId,
+          targetBlockId: atomic.targetBlock.blockId,
+          targetCellId: atomic.targetCell.cellId,
+          reserveOriginCell: false,
+          timestamp: nowIso,
+          startedAt: nowIso,
+          completedAt: nowIso,
+          operationStatus: 'CONCLUIDA',
+          registeredByUid: user.uid,
+          registeredByName: user.profile.fullName
+        })
+      );
+
+      isolationLink = {
+        pavilionId: atomic.targetPavilion.pavilionId,
+        pavilionName: atomic.targetPavilion.name,
+        blockId: atomic.targetBlock.blockId,
+        cellId: atomic.targetCell.cellId,
+        cellCode: atomic.targetCell.code,
+        previousPavilionId: inmate.pavilionId,
+        previousBlockId: inmate.blockId,
+        previousCellId: inmate.cellId,
+        movementIdEntrada: movId
+      };
+
+      updatedInmate = {
+        ...inmate,
+        pavilionId: atomic.targetPavilion.pavilionId,
+        blockId: atomic.targetBlock.blockId,
+        cellId: atomic.targetCell.cellId,
+        admission: { ...inmate.admission, allocationHistory },
+        disciplinary: {
+          ...inmate.disciplinary,
+          disciplinaryIsolation: {
+            active: true,
+            caseRef: proc.caseNumber,
+            reason: proc.descricaoFatos,
+            startedAt: nowIso,
+            maxLegalDays: durationDays,
+            maxLegalEndDate: fimPrevisto,
+            pavilionId: atomic.targetPavilion.pavilionId,
+            blockId: atomic.targetBlock.blockId,
+            cellId: atomic.targetCell.cellId,
+            previousPavilionId: inmate.pavilionId,
+            previousBlockId: inmate.blockId,
+            previousCellId: inmate.cellId
+          }
+        }
+      };
+    }
+
+    const updatedProc: ProcessoDisciplinar = {
+      ...proc,
+      sancaoInicio: nowIso,
+      sancaoFimPrevisto: fimPrevisto,
+      ...(isAdmoestacao ? { sancaoFimEfetivo: nowIso } : {}),
+      ...(isolationLink ? { isolamentoCela: isolationLink } : {}),
+      estado: nextState,
+      historicoEstados: [
+        ...proc.historicoEstados,
+        {
+          estadoAnterior: proc.estado,
+          estadoNovo: nextState,
+          userId: user.uid,
+          userName: user.profile.fullName,
+          at: nowIso,
+          motivo: isIsolation
+            ? `Início de isolamento disciplinar (${durationDays}d) · Cela ${isolationLink?.cellCode || ''}`
+            : `Início de execução: ${DISCIPLINARY_SANCTION_LABELS[proc.sancaoTipo!]} (${durationDays}d)`
+        }
+      ],
+      updatedAt: nowIso,
+      version: (proc.version || 1) + 1
+    };
+
+    const tasks = isIsolation ? generateIsolationHealthTasks(updatedProc) : [];
+    if (tasks.length > 0) {
+      this.isolationHealthTasks = [...this.isolationHealthTasks, ...tasks];
+    }
+
+    this.disciplinaryCases[idx] = updatedProc;
+    updatedInmate = {
+      ...updatedInmate,
+      disciplinary: {
+        ...updatedInmate.disciplinary,
+        sanctionHistory: [
+          ...(updatedInmate.disciplinary?.sanctionHistory || []),
+          {
+            date: nowIso.slice(0, 10),
+            description: proc.descricaoFatos,
+            measure: `${proc.caseNumber} · ${DISCIPLINARY_SANCTION_LABELS[proc.sancaoTipo!]}${durationDays > 0 ? ` (${durationDays}d)` : ''}`,
+            signedBy: proc.decisao?.decididoPorNome || user.profile.fullName
+          }
+        ]
+      }
+    };
+    this.inmates[inmIdx] = updatedInmate;
+    this.syncOfflineInmateDisciplinaryProjection(proc.furId);
+    this.notify();
+    return {
+      success: true,
+      message: isIsolation
+        ? `Isolamento iniciado (${durationDays}d) com ${tasks.length} tarefas diárias criadas na Saúde.`
+        : 'Execução da sanção iniciada.',
+      processo: updatedProc,
+      healthTasksCount: tasks.length
+    };
+  }
+
+  completeDisciplinaryExecutionOffline(
+    user: PnapUser,
+    caseId: string,
+    input: {
+      motivoSaida: string;
+      returnPavilionId?: string;
+      returnBlockId?: string;
+      returnCellId?: string;
+    }
+  ): { success: boolean; message: string; processo?: ProcessoDisciplinar } {
+    if (!input.motivoSaida?.trim()) {
+      return { success: false, message: 'Informe o motivo/termo de encerramento manual.' };
+    }
+    const idx = this.disciplinaryCases.findIndex((c) => c.id === caseId);
+    if (idx < 0) return { success: false, message: 'Processo não encontrado.' };
+    const proc = this.disciplinaryCases[idx];
+    if (proc.estado !== 'SANCAO_EM_EXECUCAO') {
+      return { success: false, message: 'Apenas sanções em execução podem ser encerradas manualmente.' };
+    }
+    const inmIdx = this.inmates.findIndex((i) => i.inmateId === proc.furId);
+    if (inmIdx < 0) return { success: false, message: 'FUR não encontrada.' };
+    let inmate = this.inmates[inmIdx];
+    const nowIso = new Date().toISOString();
+    let isolationLink = proc.isolamentoCela;
+
+    if (proc.sancaoTipo === 'ISOLAMENTO_CELA') {
+      const targetPav = input.returnPavilionId || proc.isolamentoCela?.previousPavilionId;
+      const targetBlk = input.returnBlockId || proc.isolamentoCela?.previousBlockId;
+      const targetCel = input.returnCellId || proc.isolamentoCela?.previousCellId;
+      const provEsts = this.establishments[proc.provinceId] || [];
+      const estIdx = provEsts.findIndex((e) => e.establishmentId === proc.estabelecimentoId);
+      const est = estIdx >= 0 ? provEsts[estIdx] : undefined;
+
+      if (est && targetPav && targetBlk && targetCel) {
+        const atomic = moveInmateBetweenCellsAtomic({
+          est,
+          inmateId: inmate.inmateId,
+          targetPavilionId: targetPav,
+          targetBlockId: targetBlk,
+          targetCellId: targetCel
+        });
+        if (atomic) {
+          provEsts[estIdx] = atomic.updatedEst;
+          const movId = `mov-disc-out-${Date.now()}`;
+          const allocationHistory = applyAtomicAllocationHistoryCloseAndOpen({
+            existingHistory: inmate.admission?.allocationHistory,
+            inmate,
+            movInternaTipo: 'MUDANCA_CELA_PAVILHAO',
+            pavilionId: atomic.targetPavilion.pavilionId,
+            pavilionName: atomic.targetPavilion.name,
+            blockId: atomic.targetBlock.blockId,
+            blockName: atomic.targetBlock.name,
+            cellId: atomic.targetCell.cellId,
+            cellCode: atomic.targetCell.code,
+            regime: normalizePrisonRegime(inmate.admission?.penalRegime),
+            startedAt: nowIso,
+            reason: `Saída manual de isolamento disciplinar (${proc.caseNumber})`,
+            documentNumber: proc.caseNumber,
+            authorizedByUid: user.uid,
+            authorizedByName: user.profile.fullName
+          });
+          this.movements.unshift(
+            buildUnifiedMovementRecord({
+              movementId: movId,
+              inmateId: inmate.inmateId,
+              inmateName: inmate.profile.fullName,
+              matricula: inmate.profile.matricula,
+              provinceId: inmate.provinceId,
+              establishmentId: inmate.establishmentId,
+              type: 'MUDANCA_CELA_PAVILHAO',
+              operationCategory: 'MOVIMENTACAO_INTERNA',
+              internalMovementType: 'ISOLAMENTO_CAUTELAR_DISCIPLINAR',
+              legalBasis: `Saída manual de cela disciplinar · ${proc.caseNumber}`,
+              originProvinceId: inmate.provinceId,
+              originEstablishmentId: inmate.establishmentId,
+              originPavilionId: inmate.pavilionId,
+              originBlockId: inmate.blockId,
+              originCellId: inmate.cellId,
+              documentNumber: proc.caseNumber,
+              authorityOrEscort: user.profile.fullName,
+              destinationLabel: `${atomic.targetPavilion.name} · Cela ${atomic.targetCell.code}`,
+              targetProvinceId: inmate.provinceId,
+              targetEstablishmentId: inmate.establishmentId,
+              targetPavilionId: atomic.targetPavilion.pavilionId,
+              targetBlockId: atomic.targetBlock.blockId,
+              targetCellId: atomic.targetCell.cellId,
+              reserveOriginCell: false,
+              timestamp: nowIso,
+              startedAt: nowIso,
+              completedAt: nowIso,
+              operationStatus: 'CONCLUIDA',
+              registeredByUid: user.uid,
+              registeredByName: user.profile.fullName
+            })
+          );
+          if (isolationLink) {
+            isolationLink = {
+              ...isolationLink,
+              movementIdSaida: movId,
+              saidaConfirmadaAt: nowIso,
+              saidaConfirmadaPorNome: user.profile.fullName
+            };
+          }
+          inmate = {
+            ...inmate,
+            pavilionId: atomic.targetPavilion.pavilionId,
+            blockId: atomic.targetBlock.blockId,
+            cellId: atomic.targetCell.cellId,
+            admission: { ...inmate.admission, allocationHistory }
+          };
+        }
+      }
+
+      if (inmate.disciplinary?.disciplinaryIsolation?.active) {
+        inmate = {
+          ...inmate,
+          disciplinary: {
+            ...inmate.disciplinary,
+            disciplinaryIsolation: {
+              ...inmate.disciplinary.disciplinaryIsolation,
+              active: false,
+              endedAt: nowIso,
+              closedByName: user.profile.fullName,
+              closedReason: input.motivoSaida.trim()
+            }
+          }
+        };
+      }
+    }
+
+    const updatedProc: ProcessoDisciplinar = {
+      ...proc,
+      sancaoFimEfetivo: nowIso,
+      ...(isolationLink ? { isolamentoCela: isolationLink } : {}),
+      estado: 'CONCLUIDO',
+      historicoEstados: [
+        ...proc.historicoEstados,
+        {
+          estadoAnterior: proc.estado,
+          estadoNovo: 'CONCLUIDO',
+          userId: user.uid,
+          userName: user.profile.fullName,
+          at: nowIso,
+          motivo: `Sanção encerrada manualmente: ${input.motivoSaida.trim()}`
+        }
+      ],
+      updatedAt: nowIso,
+      version: (proc.version || 1) + 1
+    };
+
+    this.disciplinaryCases[idx] = updatedProc;
+    this.inmates[inmIdx] = inmate;
+    this.syncOfflineInmateDisciplinaryProjection(proc.furId);
+    this.notify();
+    return { success: true, message: 'Execução da sanção concluída.', processo: updatedProc };
+  }
+
+  recordIsolationHealthTaskOffline(
+    user: PnapUser,
+    taskId: string,
+    input: {
+      tipoAssistencia: 'AVALIACAO_MEDICA' | 'MEDICACAO' | 'AMBOS';
+      medicacaoAdministrada?: string;
+      observacaoClinica?: string;
+    }
+  ): { success: boolean; message: string; task?: IsolationHealthTask } {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Apenas HEALTH_SPECIALIST regista assistência médica em isolamento.' };
+    }
+    const idx = this.isolationHealthTasks.findIndex((t) => t.taskId === taskId);
+    if (idx < 0) return { success: false, message: 'Tarefa não encontrada.' };
+    const existing = this.isolationHealthTasks[idx];
+    const nowIso = new Date().toISOString();
+    const updated: IsolationHealthTask = {
+      ...existing,
+      status: 'REALIZADA',
+      profissionalUid: user.uid,
+      profissionalNome: user.profile.fullName,
+      assistenciaAt: nowIso,
+      tipoAssistencia: input.tipoAssistencia,
+      ...(input.medicacaoAdministrada?.trim()
+        ? { medicacaoAdministrada: input.medicacaoAdministrada.trim().slice(0, 500) }
+        : {}),
+      ...(input.observacaoClinica?.trim()
+        ? { observacaoClinica: input.observacaoClinica.trim().slice(0, 1500) }
+        : {})
+    };
+    this.isolationHealthTasks[idx] = updated;
+    this.notify();
+    return { success: true, message: 'Assistência médica registada.', task: updated };
+  }
+
+  // --- ESCOLTA PARA SAÍDAS MÉDICAS & MÓDULO SAÚDE OPERACIONAL ---
+  assignEscortExternalConductionOffline(
+    user: PnapUser,
+    conducaoId: string,
+    input: {
+      chefeEscoltaId: string;
+      chefeEscoltaName: string;
+      agentesEscoltaIds: string[];
+      agentesEscoltaNames?: string[];
+      viaturas: ExternalConductionVehicle[];
+      armamentoEquipamento?: ExternalConductionEquipment;
+      nivelRiscoEscolta?: EscortRiskLevel;
+      dataHoraSaidaPrevista?: string;
+      dataHoraRetornoPrevista?: string;
+    }
+  ): { success: boolean; message: string; conduction?: ExternalConductionRecord } {
+    const idx = this.externalConductions.findIndex((c) => c.conducaoId === conducaoId);
+    if (idx < 0) return { success: false, message: 'Condução externa não encontrada.' };
+    const cond = this.externalConductions[idx];
+    const perm = canAuthorizeExternalConduction(user, cond.provinceId, cond.establishmentId);
+    if (!perm.allowed) return { success: false, message: perm.reason };
+    if (cond.status !== 'RASCUNHO') {
+      return {
+        success: false,
+        message: 'Apenas conduções em RASCUNHO aceitam atribuição de escolta e viatura.'
+      };
+    }
+    if (!input.chefeEscoltaId?.trim() || !input.viaturas || input.viaturas.length === 0) {
+      return { success: false, message: 'Informe o chefe da escolta e pelo menos uma viatura.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated: ExternalConductionRecord = {
+      ...cond,
+      chefeEscoltaId: input.chefeEscoltaId.trim(),
+      chefeEscoltaName: input.chefeEscoltaName?.trim() || input.chefeEscoltaId.trim(),
+      agentesEscoltaIds: input.agentesEscoltaIds || [],
+      agentesEscoltaNames:
+        input.agentesEscoltaNames && input.agentesEscoltaNames.length > 0
+          ? input.agentesEscoltaNames
+          : input.agentesEscoltaIds || [],
+      viaturas: input.viaturas.map((v) => ({
+        matricula: v.matricula.trim().toUpperCase(),
+        tipo: v.tipo.trim()
+      })),
+      ...(input.armamentoEquipamento ? { armamentoEquipamento: input.armamentoEquipamento } : {}),
+      ...(input.nivelRiscoEscolta ? { nivelRiscoEscolta: input.nivelRiscoEscolta } : {}),
+      ...(input.dataHoraSaidaPrevista ? { dataHoraSaidaPrevista: input.dataHoraSaidaPrevista } : {}),
+      ...(input.dataHoraRetornoPrevista ? { dataHoraRetornoPrevista: input.dataHoraRetornoPrevista } : {}),
+      updatedAt: nowIso,
+      version: (cond.version || 1) + 1
+    };
+
+    this.externalConductions[idx] = updated;
+    this.notify();
+    return {
+      success: true,
+      message: `Escolta e viatura atribuídas à condução médica (${updated.destinoEntidade}).`,
+      conduction: updated
+    };
+  }
+
+  getHealthOperationalCountersOffline(
+    user: PnapUser,
+    provinceId?: ProvinceId
+  ): HealthOperationalCounters {
+    const raw = computeHealthOperationalCounters({
+      user,
+      requestedProvinceId: provinceId,
+      inmates: this.inmates,
+      triages: this.healthTriages,
+      admissions: this.admissions,
+      isolationTasks: this.isolationHealthTasks,
+      conductions: this.externalConductions,
+      exitRequests: this.healthExitRequests,
+      atendimentos: this.healthConsultations
+    });
+    return sanitizeHealthCountersResponse(raw);
+  }
+
+  getHealthTriages(user: PnapUser, provinceId?: ProvinceId, furId?: string): TriagemEntradaSaude[] {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
+    const byAdm = new Map<string, TriagemEntradaSaude>();
+    this.healthTriages.forEach((t) => byAdm.set(t.admissionId || t.id, t));
+    this.admissions.forEach((adm) => {
+      if (!byAdm.has(adm.admissionId) && adm.medicalTriage72h?.status === 'PENDENTE') {
+        const inm = this.inmates.find((i) => i.inmateId === adm.inmateId);
+        if (inm) {
+          byAdm.set(adm.admissionId, buildAutoTriagemEntrada72h({ inmate: inm, admission: adm }));
+        }
+      }
+    });
+    return Array.from(byAdm.values())
+      .filter(
+        (t) =>
+          (!furId || t.furId === furId) &&
+          canUserScopeHealthRecord(user, t.provinceId, t.estabelecimentoId, provinceId)
+      )
+      .sort((a, b) => a.prazo72hAt.localeCompare(b.prazo72hAt));
+  }
+
+  getHealthConsultations(user: PnapUser, provinceId?: ProvinceId, furId?: string): AtendimentoClinico[] {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
+    return this.healthConsultations
+      .filter(
+        (a) =>
+          (!furId || a.furId === furId) &&
+          canUserScopeHealthRecord(user, a.provinceId, a.estabelecimentoId, provinceId)
+      )
+      .sort((a, b) => b.atendimentoAt.localeCompare(a.atendimentoAt));
+  }
+
+  getHealthPrescriptions(user: PnapUser, provinceId?: ProvinceId, furId?: string): Prescricao[] {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
+    return this.healthPrescriptions
+      .filter(
+        (p) =>
+          (!furId || p.furId === furId) &&
+          canUserScopeHealthRecord(user, p.provinceId, p.estabelecimentoId, provinceId)
+      )
+      .sort((a, b) => b.prescritoEm.localeCompare(a.prescritoEm));
+  }
+
+  getHealthExitRequests(user: PnapUser, provinceId?: ProvinceId, furId?: string): SolicitacaoSaidaMedica[] {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
+    return this.healthExitRequests
+      .filter(
+        (s) =>
+          (!furId || s.furId === furId) &&
+          canUserScopeHealthRecord(user, s.provinceId, s.estabelecimentoId, provinceId)
+      )
+      .sort((a, b) => b.solicitadoEm.localeCompare(a.solicitadoEm));
+  }
+
+  getPendingHealthDeaths(user: PnapUser, provinceId?: ProvinceId): ReleaseRecord[] {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
+    return this.releases.filter(
+      (r) =>
+        r.reason === 'OBITO' &&
+        r.workflowStage === 'OBITO_ATESTADO_SAUDE_PENDENTE' &&
+        canUserScopeHealthRecord(user, r.provinceId, r.establishmentId, provinceId)
+    );
+  }
+
+  syncLiveHealthWorkspace(data: {
+    triagens72h: TriagemEntradaSaude[];
+    isolationTasks: IsolationHealthTask[];
+    atendimentos: AtendimentoClinico[];
+    prescricoes: Prescricao[];
+    saidasMedicas: SolicitacaoSaidaMedica[];
+  }): void {
+    this.healthTriages = data.triagens72h;
+    this.upsertIsolationHealthTasks(data.isolationTasks);
+    this.healthConsultations = data.atendimentos;
+    this.healthPrescriptions = data.prescricoes;
+    this.healthExitRequests = data.saidasMedicas;
+    this.notify();
+  }
+
+  upsertLiveHealthTriage(triage: TriagemEntradaSaude): void {
+    const idx = this.healthTriages.findIndex((t) => t.id === triage.id);
+    if (idx >= 0) this.healthTriages[idx] = triage;
+    else this.healthTriages.unshift(triage);
+    this.notify();
+  }
+
+  upsertLiveHealthConsultation(atendimento: AtendimentoClinico, prescricoes: Prescricao[]): void {
+    const idx = this.healthConsultations.findIndex((a) => a.id === atendimento.id);
+    if (idx >= 0) this.healthConsultations[idx] = atendimento;
+    else this.healthConsultations.unshift(atendimento);
+
+    prescricoes.forEach((p) => {
+      const pIdx = this.healthPrescriptions.findIndex((x) => x.id === p.id);
+      if (pIdx >= 0) this.healthPrescriptions[pIdx] = p;
+      else this.healthPrescriptions.unshift(p);
+    });
+    this.notify();
+  }
+
+  upsertLiveHealthPrescription(prescricao: Prescricao): void {
+    const idx = this.healthPrescriptions.findIndex((p) => p.id === prescricao.id);
+    if (idx >= 0) this.healthPrescriptions[idx] = prescricao;
+    else this.healthPrescriptions.unshift(prescricao);
+    this.notify();
+  }
+
+  upsertLiveHealthExitRequest(solicitacao: SolicitacaoSaidaMedica, conduction?: ExternalConductionRecord): void {
+    const idx = this.healthExitRequests.findIndex((s) => s.id === solicitacao.id);
+    if (idx >= 0) this.healthExitRequests[idx] = solicitacao;
+    else this.healthExitRequests.unshift(solicitacao);
+    if (conduction) {
+      this.upsertLiveExternalConduction(conduction);
+    }
+    this.notify();
+  }
+
+  completeHealthTriage72hOffline(
+    user: PnapUser,
+    triageId: string,
+    input: {
+      furId?: string;
+      admissionId?: string;
+      sinaisVitais: TriagemEntradaSaude['sinaisVitais'];
+      lesoesEntrada: TriagemEntradaSaude['lesoesEntrada'];
+      doencasCronicas?: string[];
+      doencasTransmissiveis?: string[];
+      grupoSanguineo?: string;
+      alertaContagio?: boolean;
+      gestanteMes?: number;
+      restricaoCela?: string;
+      riscoSuicidio?: boolean;
+      mobilidadeReduzida?: boolean;
+      alergias?: string[];
+      dietas?: string[];
+      triageOutcome?: HealthRecord['triageOutcome'];
+      observacoesClinicas?: string;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    triage?: TriagemEntradaSaude;
+    inmate?: Inmate;
+    healthRecord?: HealthRecord;
+  } {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Sigilo Clínico: Apenas HEALTH_SPECIALIST realiza triagem de entrada.' };
+    }
+    const existingTri = this.healthTriages.find((t) => t.id === triageId);
+    const resolvedAdmId = existingTri?.admissionId || input.admissionId || (triageId.startsWith('tri-') ? triageId.slice(4) : '');
+    const admIdx = resolvedAdmId ? this.admissions.findIndex((a) => a.admissionId === resolvedAdmId) : -1;
+    const adm = admIdx >= 0 ? this.admissions[admIdx] : undefined;
+    const resolvedFurId = existingTri?.furId || adm?.inmateId || input.furId;
+    const inmate = resolvedFurId ? this.inmates.find((i) => i.inmateId === resolvedFurId) : undefined;
+    if (!inmate) return { success: false, message: 'FUR associada à triagem não encontrada.' };
+    if (!canUserScopeHealthRecord(user, inmate.provinceId, inmate.establishmentId)) {
+      return { success: false, message: 'Sem jurisdição sanitária nesta unidade prisional.' };
+    }
+
+    const validation = validateTriagemEntradaPayload({
+      sinaisVitais: input.sinaisVitais,
+      lesoesEntrada: input.lesoesEntrada,
+      gestanteMes: input.gestanteMes,
+      inmateGender: inmate.profile.gender
+    });
+    if (!validation.valid) {
+      return { success: false, message: validation.message || 'Dados de triagem inválidos.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const chronic = (input.doencasCronicas || []).map((s) => s.trim()).filter(Boolean);
+    const transmissible = (input.doencasTransmissiveis || []).map((s) => s.trim()).filter(Boolean);
+    const allergies = (input.alergias || []).map((s) => s.trim()).filter(Boolean);
+    const diets = (input.dietas || []).map((s) => s.trim()).filter(Boolean);
+    const alertaContagio = Boolean(
+      input.alertaContagio || transmissible.length > 0 || input.triageOutcome === 'ISOLAMENTO_SANITARIO'
+    );
+    const resolvedOutcome: HealthRecord['triageOutcome'] =
+      input.triageOutcome || (alertaContagio ? 'ISOLAMENTO_SANITARIO' : 'APTO_COMUM');
+
+    const baseTriage: TriagemEntradaSaude =
+      existingTri ||
+      (adm
+        ? buildAutoTriagemEntrada72h({ inmate, admission: adm, nowIso })
+        : {
+            id: triageId,
+            furId: inmate.inmateId,
+            admissionId: resolvedAdmId || inmate.admission.admissionId,
+            matricula: inmate.profile.matricula,
+            inmateName: inmate.profile.fullName,
+            provinceId: inmate.provinceId,
+            estabelecimentoId: inmate.establishmentId,
+            status: 'PENDENTE',
+            geradaEm: nowIso,
+            prazo72hAt: new Date(Date.now() + 72 * 3600000).toISOString(),
+            sinaisVitais: {},
+            lesoesEntrada: { possuiLesoes: false },
+            doencasCronicas: [],
+            doencasTransmissiveis: [],
+            alertaContagio: false,
+            updatedAt: nowIso
+          });
+
+    const updatedTriage: TriagemEntradaSaude = {
+      ...baseTriage,
+      status: 'CONCLUIDA',
+      concluidaEm: nowIso,
+      sinaisVitais: input.sinaisVitais || {},
+      lesoesEntrada: {
+        possuiLesoes: Boolean(input.lesoesEntrada?.possuiLesoes),
+        ...(input.lesoesEntrada?.descricao?.trim() ? { descricao: input.lesoesEntrada.descricao.trim() } : {}),
+        ...(input.lesoesEntrada?.autoClinicoRef?.trim()
+          ? { autoClinicoRef: input.lesoesEntrada.autoClinicoRef.trim() }
+          : {}),
+        ...(input.lesoesEntrada?.autoFotograficoRef?.trim()
+          ? { autoFotograficoRef: input.lesoesEntrada.autoFotograficoRef.trim() }
+          : {}),
+        ...(input.lesoesEntrada?.fotoUrl?.trim() ? { fotoUrl: input.lesoesEntrada.fotoUrl.trim() } : {})
+      },
+      doencasCronicas: chronic,
+      doencasTransmissiveis: transmissible,
+      ...(input.grupoSanguineo?.trim() ? { grupoSanguineo: input.grupoSanguineo.trim() } : {}),
+      alertaContagio,
+      ...(input.gestanteMes !== undefined ? { gestanteMes: Number(input.gestanteMes) || undefined } : {}),
+      ...(input.restricaoCela?.trim() ? { restricaoCela: input.restricaoCela.trim() } : {}),
+      riscoSuicidio: Boolean(input.riscoSuicidio),
+      mobilidadeReduzida: Boolean(input.mobilidadeReduzida),
+      alergias: allergies,
+      dietas: diets,
+      triageOutcome: resolvedOutcome,
+      ...(input.observacoesClinicas?.trim() ? { observacoesClinicas: input.observacoesClinicas.trim() } : {}),
+      profissionalUid: user.uid,
+      profissionalNome: user.profile.fullName,
+      updatedAt: nowIso
+    };
+
+    const hrId = `hr-${Date.now()}`;
+    const healthRecord: HealthRecord = {
+      recordId: hrId,
+      inmateId: inmate.inmateId,
+      provinceId: inmate.provinceId,
+      establishmentId: inmate.establishmentId,
+      ...(input.grupoSanguineo?.trim() ? { bloodType: input.grupoSanguineo.trim() } : {}),
+      ...(input.sinaisVitais?.pressaoArterial?.trim() ? { bloodPressure: input.sinaisVitais.pressaoArterial.trim() } : {}),
+      clinicalDiagnosis: [...transmissible, ...chronic].join(', ') || 'Triagem de Entrada (Art. 14.º NEP) concluída',
+      chronicDiseases: chronic,
+      prescribedMedication: [],
+      mentalHealthNotes: input.riscoSuicidio ? 'Risco autoagressão sinalizado' : 'Sem alterações agudas',
+      clinicalObservations:
+        input.observacoesClinicas?.trim() ||
+        (updatedTriage.lesoesEntrada.possuiLesoes
+          ? `Lesões à entrada: ${updatedTriage.lesoesEntrada.descricao}`
+          : 'Exame físico de entrada registado'),
+      triageOutcome: resolvedOutcome,
+      recordedByUid: user.uid,
+      recordedByName: user.profile.fullName,
+      recordedAt: nowIso
+    };
+
+    const updatedInmate = applyOperationalHealthFlagsToInmate(
+      {
+        ...inmate,
+        health: {
+          ...inmate.health,
+          ...(input.grupoSanguineo?.trim() ? { bloodType: input.grupoSanguineo.trim() } : {}),
+          allergies,
+          lastMedicalCheckup: nowIso.slice(0, 10)
+        },
+        version: (inmate.version || 1) + 1,
+        updatedAt: nowIso,
+        updatedBy: user.profile.fullName
+      },
+      {
+        alertaContagio,
+        gestanteMes: input.gestanteMes,
+        restricaoCela: input.restricaoCela,
+        riscoSuicidio: Boolean(input.riscoSuicidio),
+        mobilidadeReduzida: Boolean(input.mobilidadeReduzida),
+        allergyFlags: allergies,
+        dietFlags: diets,
+        triageOutcome: resolvedOutcome,
+        screeningCompleted: true
+      },
+      nowIso
+    );
+
+    const triIdx = this.healthTriages.findIndex((t) => t.id === updatedTriage.id);
+    if (triIdx >= 0) this.healthTriages[triIdx] = updatedTriage;
+    else this.healthTriages.unshift(updatedTriage);
+
+    this.healthRecordsByInmate[inmate.inmateId] = [
+      healthRecord,
+      ...(this.healthRecordsByInmate[inmate.inmateId] || [])
+    ];
+    this.persistOfflineInmateUpdate(updatedInmate);
+
+    if (admIdx >= 0 && adm) {
+      const hasRestriction =
+        alertaContagio ||
+        resolvedOutcome !== 'APTO_COMUM' ||
+        (input.gestanteMes !== undefined && input.gestanteMes >= 8) ||
+        Boolean(input.restricaoCela?.trim());
+      this.admissions[admIdx] = {
+        ...adm,
+        stage: adm.stage === 'HOMOLOGADO' ? 'HOMOLOGADO' : 'EXAME_MEDICO_CONCLUIDO',
+        medicalTriage72h: {
+          ...(adm.medicalTriage72h || { dueAt: updatedTriage.prazo72hAt }),
+          status: hasRestriction ? 'RESTRICAO_CLINICA' : 'CONCLUIDO',
+          completedAt: nowIso,
+          ...(hasRestriction ? { isolationRequested: true } : {}),
+          recordedByRole: 'HEALTH_SPECIALIST',
+          recordedByName: user.profile.fullName
+        }
+      };
+    }
+
+    this.notify();
+    return {
+      success: true,
+      message: `Triagem 72h concluída para ${inmate.profile.fullName} (${resolvedOutcome}).`,
+      triage: updatedTriage,
+      inmate: updatedInmate,
+      healthRecord
+    };
+  }
+
+  createHealthConsultationOffline(
+    user: PnapUser,
+    input: {
+      furId: string;
+      tipoAtendimento: TipoAtendimentoClinico;
+      queixa: string;
+      exameObjetivo: string;
+      diagnostico: string;
+      conduta?: string;
+      alertaContagio?: boolean;
+      gestanteMes?: number;
+      restricaoCela?: string;
+      regimeInternamento?: 'AMBULATORIO' | 'ENFERMARIA' | 'HOSPITAL_EXTERNO';
+      prescricoes?: Array<{
+        medicamento: string;
+        dosagem: string;
+        posologia: string;
+        duracaoDias: number;
+        viaAdministracao?: string;
+      }>;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    atendimento?: AtendimentoClinico;
+    prescricoes?: Prescricao[];
+    healthRecord?: HealthRecord;
+    inmate?: Inmate;
+  } {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Sigilo Clínico: Apenas HEALTH_SPECIALIST regista atendimentos clínicos.' };
+    }
+    if (!input.furId?.trim() || !input.queixa?.trim() || !input.exameObjetivo?.trim() || !input.diagnostico?.trim()) {
+      return { success: false, message: 'Art. 120.º NEP: FUR, queixa, exame objetivo e diagnóstico são obrigatórios.' };
+    }
+    const inmate = this.inmates.find((i) => i.inmateId === input.furId.trim());
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    if (!canUserScopeHealthRecord(user, inmate.provinceId, inmate.establishmentId)) {
+      return { success: false, message: 'Sem jurisdição sanitária nesta unidade prisional.' };
+    }
+    if (this.resolveCustody(inmate) === 'FALECIDO') {
+      return { success: false, message: 'Não é possível registar atendimento em FUR FALECIDO.' };
+    }
+    if (input.gestanteMes !== undefined && input.gestanteMes > 0 && inmate.profile.gender === 'M') {
+      return { success: false, message: 'Sinalizador gestante aplicável apenas ao sexo feminino.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const atendId = `atend-${Date.now()}`;
+    const hrId = `hr-${Date.now()}`;
+    const regime = input.regimeInternamento || (input.tipoAtendimento === 'ENFERMARIA' ? 'ENFERMARIA' : 'AMBULATORIO');
+    const alertaContagio = Boolean(input.alertaContagio);
+
+    const createdPrescs: Prescricao[] = (input.prescricoes || [])
+      .filter((p) => p.medicamento?.trim() && p.dosagem?.trim() && p.posologia?.trim())
+      .slice(0, 15)
+      .map((p, idx) => ({
+        id: `presc-${Date.now()}-${idx}`,
+        atendimentoId: atendId,
+        furId: inmate.inmateId,
+        matricula: inmate.profile.matricula,
+        inmateName: inmate.profile.fullName,
+        provinceId: inmate.provinceId,
+        estabelecimentoId: inmate.establishmentId,
+        medicamento: p.medicamento.trim(),
+        dosagem: p.dosagem.trim(),
+        posologia: p.posologia.trim(),
+        duracaoDias: Math.max(1, Math.min(180, Number(p.duracaoDias) || 5)),
+        ...(p.viaAdministracao?.trim() ? { viaAdministracao: p.viaAdministracao.trim() } : {}),
+        farmaciaEstado: 'PRESCRITA',
+        prescritoEm: nowIso,
+        prescritoPorUid: user.uid,
+        prescritoPorNome: user.profile.fullName,
+        updatedAt: nowIso
+      }));
+
+    const atendimento: AtendimentoClinico = {
+      id: atendId,
+      furId: inmate.inmateId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      estabelecimentoId: inmate.establishmentId,
+      atendimentoAt: nowIso,
+      tipoAtendimento: input.tipoAtendimento || 'CONSULTA_ROTINA',
+      queixa: input.queixa.trim(),
+      exameObjetivo: input.exameObjetivo.trim(),
+      diagnostico: input.diagnostico.trim(),
+      ...(input.conduta?.trim() ? { conduta: input.conduta.trim() } : {}),
+      alertaContagio,
+      ...(input.gestanteMes !== undefined ? { gestanteMes: Number(input.gestanteMes) || undefined } : {}),
+      ...(input.restricaoCela?.trim() ? { restricaoCela: input.restricaoCela.trim() } : {}),
+      regimeInternamento: regime,
+      prescricaoIds: createdPrescs.map((p) => p.id),
+      healthRecordId: hrId,
+      profissionalUid: user.uid,
+      profissionalNome: user.profile.fullName,
+      immutable: true,
+      createdAt: nowIso
+    };
+
+    const outcome: HealthRecord['triageOutcome'] = alertaContagio
+      ? 'ISOLAMENTO_SANITARIO'
+      : regime === 'HOSPITAL_EXTERNO'
+      ? 'HOSPITAL_EXTERNO'
+      : regime === 'ENFERMARIA'
+      ? 'ENFERMARIA'
+      : 'APTO_COMUM';
+
+    const healthRecord: HealthRecord = {
+      recordId: hrId,
+      inmateId: inmate.inmateId,
+      provinceId: inmate.provinceId,
+      establishmentId: inmate.establishmentId,
+      clinicalDiagnosis: input.diagnostico.trim(),
+      chronicDiseases: [],
+      prescribedMedication: createdPrescs.map((p) => `${p.medicamento} ${p.dosagem} (${p.posologia})`),
+      mentalHealthNotes: input.tipoAtendimento,
+      clinicalObservations: `Queixa: ${input.queixa.trim()} | Exame: ${input.exameObjetivo.trim()}${input.conduta?.trim() ? ` | Conduta: ${input.conduta.trim()}` : ''}`,
+      triageOutcome: outcome,
+      recordedByUid: user.uid,
+      recordedByName: user.profile.fullName,
+      recordedAt: nowIso
+    };
+
+    const updatedInmate = applyOperationalHealthFlagsToInmate(
+      {
+        ...inmate,
+        health: { ...inmate.health, lastMedicalCheckup: nowIso.slice(0, 10) },
+        version: (inmate.version || 1) + 1,
+        updatedAt: nowIso,
+        updatedBy: user.profile.fullName
+      },
+      {
+        ...(input.alertaContagio !== undefined ? { alertaContagio } : {}),
+        ...(input.gestanteMes !== undefined ? { gestanteMes: input.gestanteMes } : {}),
+        ...(input.restricaoCela !== undefined ? { restricaoCela: input.restricaoCela } : {}),
+        triageOutcome: outcome,
+        hospitalExternoAtivo: regime === 'HOSPITAL_EXTERNO' ? true : undefined
+      },
+      nowIso
+    );
+
+    this.healthConsultations.unshift(atendimento);
+    createdPrescs.forEach((p) => this.healthPrescriptions.unshift(p));
+    this.healthRecordsByInmate[inmate.inmateId] = [
+      healthRecord,
+      ...(this.healthRecordsByInmate[inmate.inmateId] || [])
+    ];
+    this.persistOfflineInmateUpdate(updatedInmate);
+    this.notify();
+
+    return {
+      success: true,
+      message: `Atendimento clínico imutável registado (${createdPrescs.length} prescrição(ões)).`,
+      atendimento,
+      prescricoes: createdPrescs,
+      healthRecord,
+      inmate: updatedInmate
+    };
+  }
+
+  dispensePrescriptionOffline(
+    user: PnapUser,
+    prescricaoId: string,
+    input: {
+      farmaciaEstado: 'DISPENSADA_PARCIAL' | 'DISPENSADA_TOTAL' | 'SUSPENSA';
+      loteFarmacia?: string;
+      quantidadeDispensada?: string;
+    }
+  ): { success: boolean; message: string; prescricao?: Prescricao } {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Apenas HEALTH_SPECIALIST opera a farmácia do EP.' };
+    }
+    const idx = this.healthPrescriptions.findIndex((p) => p.id === prescricaoId);
+    if (idx < 0) return { success: false, message: 'Prescrição não encontrada.' };
+    const existing = this.healthPrescriptions[idx];
+    const nowIso = new Date().toISOString();
+    const updated: Prescricao = {
+      ...existing,
+      farmaciaEstado: input.farmaciaEstado,
+      ...(input.loteFarmacia?.trim() ? { loteFarmacia: input.loteFarmacia.trim() } : {}),
+      ...(input.quantidadeDispensada?.trim()
+        ? { quantidadeDispensada: input.quantidadeDispensada.trim() }
+        : {}),
+      dispensadaEm: nowIso,
+      dispensadaPorUid: user.uid,
+      dispensadaPorNome: user.profile.fullName,
+      updatedAt: nowIso
+    };
+    this.healthPrescriptions[idx] = updated;
+    this.notify();
+    return {
+      success: true,
+      message: `Prescrição atualizada (${updated.farmaciaEstado}).`,
+      prescricao: updated
+    };
+  }
+
+  createMedicalExitRequestOffline(
+    user: PnapUser,
+    input: {
+      furId: string;
+      tipoSolicitacao: TipoSolicitacaoSaidaMedica;
+      urgencia: boolean;
+      especialidade?: string;
+      unidadeHospitalarDestino: string;
+      justificativaClinica: string;
+      guiaMedicaRef?: string;
+      dataHoraSugerida?: string;
+      retornoPrevisto?: string;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    solicitacao?: SolicitacaoSaidaMedica;
+    conduction?: ExternalConductionRecord;
+  } {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Apenas HEALTH_SPECIALIST solicita saída médica externa.' };
+    }
+    if (!input.furId?.trim() || !input.unidadeHospitalarDestino?.trim() || !input.justificativaClinica?.trim()) {
+      return {
+        success: false,
+        message: 'FUR, unidade hospitalar de destino e justificativa clínica são obrigatórios.'
+      };
+    }
+    const inmate = this.inmates.find((i) => i.inmateId === input.furId.trim());
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    if (!canUserScopeHealthRecord(user, inmate.provinceId, inmate.establishmentId)) {
+      return { success: false, message: 'Sem jurisdição sanitária nesta unidade prisional.' };
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const urgencia = Boolean(input.urgencia);
+    const depIso =
+      input.dataHoraSugerida?.trim() ||
+      new Date(nowMs + (urgencia ? 1 : 26) * 3600000).toISOString().slice(0, 16);
+    const retIso =
+      input.retornoPrevisto?.trim() ||
+      new Date(
+        Date.parse(depIso) + (input.tipoSolicitacao === 'INTERNAMENTO_HOSPITALAR' ? 48 : 5) * 3600000
+      )
+        .toISOString()
+        .slice(0, 16);
+    const guiaRef =
+      input.guiaMedicaRef?.trim() ||
+      (!urgencia ? `GM-SAUDE-${nowIso.slice(0, 4)}-${String(nowMs).slice(-5)}` : undefined);
+
+    const validation = validateExternalConductionSubmission({
+      inmates: [inmate],
+      existingConductions: this.externalConductions,
+      input: {
+        tipo: 'SAUDE_EXTERNA',
+        urgencia,
+        medicalPostAttestedBy: user.profile.fullName,
+        destinoEntidade: input.unidadeHospitalarDestino.trim(),
+        documentoRequisitorioRef: guiaRef,
+        dataHoraSaidaPrevista: depIso,
+        dataHoraRetornoPrevista: retIso,
+        nivelRiscoEscolta: urgencia ? 'ALTO_DESP' : 'MEDIO',
+        chefeEscoltaId: 'AGUARDA_ESCALA_SEGURANCA',
+        agentesEscoltaIds: [],
+        viaturas: [{ matricula: 'A DESIGNAR', tipo: 'Ambulância / Viatura PNAP' }]
+      },
+      nowIso
+    });
+    if (!validation.valid) {
+      return { success: false, message: validation.blockedReasons.join(' ') };
+    }
+
+    const reqId = `medexit-${nowMs}`;
+    const conducaoId = `cond-${nowMs}`;
+
+    const solicitacao: SolicitacaoSaidaMedica = {
+      id: reqId,
+      furId: inmate.inmateId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      estabelecimentoId: inmate.establishmentId,
+      tipoSolicitacao: input.tipoSolicitacao || 'CONSULTA_ESPECIALIZADA',
+      urgencia,
+      ...(input.especialidade?.trim() ? { especialidade: input.especialidade.trim() } : {}),
+      unidadeHospitalarDestino: input.unidadeHospitalarDestino.trim(),
+      justificativaClinica: input.justificativaClinica.trim(),
+      ...(guiaRef ? { guiaMedicaRef: guiaRef } : {}),
+      dataHoraSugerida: depIso,
+      retornoPrevisto: retIso,
+      estado: 'PENDENTE_ESCOLTA',
+      conducaoId,
+      solicitadoEm: nowIso,
+      solicitadoPorUid: user.uid,
+      solicitadoPorNome: user.profile.fullName,
+      updatedAt: nowIso
+    };
+
+    const furSnapshot = buildConductionFurSnapshot(inmate);
+    const conduction: ExternalConductionRecord = {
+      conducaoId,
+      furId: inmate.inmateId,
+      furIds: [inmate.inmateId],
+      fursSummary: [furSnapshot],
+      internamentoId: furSnapshot.internamentoId,
+      internamentoIds: { [inmate.inmateId]: furSnapshot.internamentoId },
+      provinceId: inmate.provinceId,
+      establishmentId: inmate.establishmentId,
+      tipo: 'SAUDE_EXTERNA',
+      urgencia,
+      solicitacaoSaidaMedicaId: reqId,
+      medicalPostAttestedBy: user.profile.fullName,
+      medicalPostAttestedAt: nowIso,
+      destinoEntidade: input.unidadeHospitalarDestino.trim(),
+      ...(guiaRef ? { documentoRequisitorioRef: guiaRef } : {}),
+      dataHoraSaidaPrevista: depIso,
+      dataHoraRetornoPrevista: retIso,
+      nivelRiscoEscolta: urgencia ? 'ALTO_DESP' : 'MEDIO',
+      despAcionada: false,
+      chefeEscoltaId: 'AGUARDA_ESCALA_SEGURANCA',
+      chefeEscoltaName: 'Ordem Interna · A designar',
+      agentesEscoltaIds: [],
+      agentesEscoltaNames: ['A designar pela Ordem Interna / Segurança'],
+      viaturas: [{ matricula: 'A DESIGNAR', tipo: 'Ambulância / Viatura PNAP' }],
+      armamentoEquipamento: {
+        armas: 'Regulamentar de Serviço',
+        algemas: 1,
+        radios: 'Canal Operacional PNAP'
+      },
+      ...(validation.alerts.length > 0 ? { escortAlerts: validation.alerts } : {}),
+      status: 'RASCUNHO',
+      createdAt: nowIso,
+      createdByUid: user.uid,
+      createdByName: user.profile.fullName,
+      updatedAt: nowIso,
+      version: 1
+    };
+
+    this.healthExitRequests.unshift(solicitacao);
+    this.externalConductions.unshift(conduction);
+    this.notify();
+
+    return {
+      success: true,
+      message: `Pedido médico encaminhado para Movimentação -> Conduções Externas (${conducaoId}).`,
+      solicitacao,
+      conduction
+    };
+  }
+
+  registerHealthDeathCertificateOffline(
+    user: PnapUser,
+    input: {
+      furId: string;
+      apparentCause: DeathApparentCause;
+      deathDateTime: string;
+      deathLocationType: 'ESTABELECIMENTO_PRISIONAL' | 'HOSPITAL_EXTERNO';
+      deathLocationDetail: string;
+      attestingDoctorName: string;
+      attestingDoctorOrderNumber: string;
+      healthUnitName: string;
+      deathCertificateNumber: string;
+      prolongedHospitalNaturalDeathConfirmed?: boolean;
+      autopsyDispatchedRef?: string;
+      notes?: string;
+    }
+  ): { success: boolean; message: string; record?: ReleaseRecord } {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Apenas HEALTH_SPECIALIST emite certidão médica de óbito.' };
+    }
+    const pendingRel = this.releases.find(
+      (r) =>
+        r.inmateId === input.furId &&
+        r.reason === 'OBITO' &&
+        r.workflowStage === 'OBITO_ATESTADO_SAUDE_PENDENTE'
+    );
+    if (pendingRel) {
+      return this.attestDeathMedicalOffline(user, pendingRel.releaseId, input);
+    }
+    return this.registerInmateExit(user, {
+      inmateId: input.furId,
+      modality: 'OBITO',
+      workflowMode: 'NEP_SPLIT',
+      documentNumber: input.deathCertificateNumber,
+      authorityOrDetail: input.attestingDoctorName || user.profile.fullName,
+      exitDate: (input.deathDateTime || new Date().toISOString()).slice(0, 10),
+      notes: input.notes || 'Certidão médica de óbito emitida pelo Posto Médico do EP',
+      deathData: {
+        apparentCause: input.apparentCause,
+        deathDateTime: input.deathDateTime,
+        deathLocationType: input.deathLocationType,
+        deathLocationDetail: input.deathLocationDetail,
+        attestingDoctorName: input.attestingDoctorName || user.profile.fullName,
+        attestingDoctorOrderNumber: input.attestingDoctorOrderNumber,
+        healthUnitName: input.healthUnitName || 'Posto Médico do EP',
+        deathCertificateNumber: input.deathCertificateNumber,
+        prolongedHospitalNaturalDeathConfirmed: input.prolongedHospitalNaturalDeathConfirmed,
+        autopsyDispatchedRef: input.autopsyDispatchedRef
+      }
+    });
+  }
+
+  // --- MÓDULO REABILITAÇÃO INTEGRADO NA FUR (LEI N.º 8/08 ART. 59.º–73.º & DEC. EXEC. 272/16 ART. 16.º–21.º) ---
+
+  syncLiveRehabWorkspace(data: {
+    plans: PlanoIndividualReabilitacao[];
+    educations: MatriculaEnsinoFormacao[];
+    works: RegistoTrabalhoOficina[];
+    opinions: ParecerReabilitacao[];
+  }) {
+    this.rehabPlans = data.plans;
+    this.rehabEducations = data.educations;
+    this.rehabWorks = data.works;
+    this.rehabOpinions = data.opinions;
+    this.notify();
+  }
+
+  getRehabRecordsForFur(furId: string, internamentoId?: string): {
+    plans: PlanoIndividualReabilitacao[];
+    educations: MatriculaEnsinoFormacao[];
+    works: RegistoTrabalhoOficina[];
+    opinions: ParecerReabilitacao[];
+  } {
+    const matchCycle = (item: { furId: string; internamentoId: string }) =>
+      item.furId === furId && (!internamentoId || item.internamentoId === internamentoId);
+    return {
+      plans: this.rehabPlans.filter(matchCycle),
+      educations: this.rehabEducations.filter(matchCycle),
+      works: this.rehabWorks.filter(matchCycle),
+      opinions: this.rehabOpinions
+        .filter(matchCycle)
+        .sort((a, b) => b.dataParecer.localeCompare(a.dataParecer))
+    };
+  }
+
+  getRehabilitationWorkspaceOffline(
+    user: PnapUser,
+    requestedProvinceId?: ProvinceId
+  ): {
+    plans: PlanoIndividualReabilitacao[];
+    educations: MatriculaEnsinoFormacao[];
+    works: RegistoTrabalhoOficina[];
+    opinions: ParecerReabilitacao[];
+    kpis: RehabilitationWorkspaceKpis;
+  } {
+    if (user.assignments.role === 'HEALTH_SPECIALIST') {
+      return {
+        plans: [],
+        educations: [],
+        works: [],
+        opinions: [],
+        kpis: { emObservacao: 0, semPlanoIndividual: 0, emEnsinoFormacao: 0, emTrabalhoOficinas: 0 }
+      };
+    }
+
+    const plans = this.rehabPlans.filter((p) =>
+      canUserScopeRehab(user, p.provinceId, p.estabelecimentoId, requestedProvinceId)
+    );
+    const educations = this.rehabEducations.filter((e) =>
+      canUserScopeRehab(user, e.provinceId, e.estabelecimentoId, requestedProvinceId)
+    );
+    const works = this.rehabWorks.filter((w) =>
+      canUserScopeRehab(user, w.provinceId, w.estabelecimentoId, requestedProvinceId)
+    );
+    const opinions = this.rehabOpinions.filter((o) =>
+      canUserScopeRehab(user, o.provinceId, o.estabelecimentoId, requestedProvinceId)
+    );
+    const inmates = this.inmates.filter((i) =>
+      canUserScopeRehab(user, i.provinceId, i.establishmentId, requestedProvinceId)
+    );
+    const admissions = this.admissions.filter((a) =>
+      canUserScopeRehab(user, a.provinceId, a.establishmentId, requestedProvinceId)
+    );
+
+    return {
+      plans,
+      educations,
+      works,
+      opinions,
+      kpis: computeRehabWorkspaceKpis({ inmates, admissions, plans, educations, works })
+    };
+  }
+
+  proposeObservationExtensionOffline(
+    user: PnapUser,
+    admissionId: string,
+    input: {
+      diasAdicionais: number;
+      motivo: string;
+      propostaDocRef?: string;
+      operationId?: string;
+      expectedVersion?: number;
+    }
+  ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate; conflict?: boolean } {
+    const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
+    if (idx < 0) return { success: false, message: 'Internamento não encontrado.' };
+    const adm = this.admissions[idx];
+    const perm = canProposeObservationExtension(user, adm.provinceId, adm.establishmentId);
+    if (!perm.allowed) return { success: false, message: perm.reason };
+    const inmate = this.inmates.find((i) => i.inmateId === adm.inmateId);
+    if (!inmate) return { success: false, message: 'FUR associada não encontrada.' };
+
+    if (input.operationId && adm.observationConclusionAct?.lastOperationId === input.operationId) {
+      return { success: true, message: 'Proposta já processada (idempotente).', admission: adm, inmate };
+    }
+    if (input.expectedVersion !== undefined && (inmate.version || 1) !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de versão na FUR (esperada v${input.expectedVersion}, atual v${inmate.version || 1}).`
+      };
+    }
+    if (adm.observationConclusionAct?.status === 'CONCLUIDA') {
+      return { success: false, message: 'Observação já concluída.' };
+    }
+    const dias = Math.max(1, Math.min(30, Math.floor(Number(input.diasAdicionais) || 0)));
+    if (!input.motivo?.trim()) {
+      return { success: false, message: 'Fundamente a proposta de prorrogação.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const existingAct = adm.observationConclusionAct;
+    const baseDue = existingAct?.effectiveDueAt || existingAct?.dueAt30Days || computeSlaDaysDeadline(adm.timestamp, 30);
+    const novoPrazoAt = computeSlaDaysDeadline(baseDue, dias);
+
+    const updatedAdm: AdmissionRecord = {
+      ...adm,
+      observationConclusionAct: {
+        ...(existingAct || { status: 'PENDENTE', dueAt30Days: computeSlaDaysDeadline(adm.timestamp, 30) }),
+        startedAtReception: existingAct?.startedAtReception || adm.triageStartedAt || adm.timestamp,
+        prorrogacao: {
+          estado: 'PENDENTE_AUTORIZACAO_SP',
+          diasAdicionais: dias,
+          motivo: input.motivo.trim(),
+          novoPrazoAt,
+          propostoEm: nowIso,
+          propostoPorUid: user.uid,
+          propostoPorNome: user.profile.fullName,
+          ...(input.propostaDocRef?.trim() ? { propostaDocRef: input.propostaDocRef.trim() } : {})
+        },
+        version: (existingAct?.version || 0) + 1,
+        ...(input.operationId ? { lastOperationId: input.operationId } : {})
+      }
+    };
+    inmate.version = (inmate.version || 1) + 1;
+    inmate.updatedAt = nowIso;
+    inmate.updatedBy = user.profile.fullName;
+    this.admissions[idx] = updatedAdm;
+    this.notify();
+    return {
+      success: true,
+      message: `Prorrogação de ${dias} dia(s) proposta ao Diretor Local SP.`,
+      admission: updatedAdm,
+      inmate
+    };
+  }
+
+  authorizeObservationExtensionOffline(
+    user: PnapUser,
+    admissionId: string,
+    input: {
+      aprovar: boolean;
+      despachoSpRef?: string;
+      decisaoNotas?: string;
+      operationId?: string;
+      expectedVersion?: number;
+    }
+  ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate; conflict?: boolean } {
+    const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
+    if (idx < 0) return { success: false, message: 'Internamento não encontrado.' };
+    const adm = this.admissions[idx];
+    const perm = canAuthorizeObservationExtension(user, adm.provinceId);
+    if (!perm.allowed) return { success: false, message: perm.reason };
+    const inmate = this.inmates.find((i) => i.inmateId === adm.inmateId);
+    if (!inmate) return { success: false, message: 'FUR associada não encontrada.' };
+
+    if (input.operationId && adm.observationConclusionAct?.lastOperationId === input.operationId) {
+      return { success: true, message: 'Decisão já processada (idempotente).', admission: adm, inmate };
+    }
+    if (input.expectedVersion !== undefined && (inmate.version || 1) !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de versão na FUR (esperada v${input.expectedVersion}, atual v${inmate.version || 1}).`
+      };
+    }
+
+    const ext = adm.observationConclusionAct?.prorrogacao;
+    if (!ext || ext.estado !== 'PENDENTE_AUTORIZACAO_SP') {
+      return { success: false, message: 'Não existe proposta pendente de prorrogação para autorizar.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const approved = Boolean(input.aprovar);
+    const updatedAdm: AdmissionRecord = {
+      ...adm,
+      observationConclusionAct: {
+        ...adm.observationConclusionAct!,
+        status: approved ? 'PRORROGADA' : 'PENDENTE',
+        effectiveDueAt: approved ? ext.novoPrazoAt : adm.observationConclusionAct!.dueAt30Days,
+        prorrogacao: {
+          ...ext,
+          estado: approved ? 'AUTORIZADA' : 'REJEITADA',
+          autorizadoEm: nowIso,
+          autorizadoPorUid: user.uid,
+          autorizadoPorNome: user.profile.fullName,
+          ...(input.despachoSpRef?.trim() ? { despachoSpRef: input.despachoSpRef.trim() } : {}),
+          ...(input.decisaoNotas?.trim() ? { decisaoNotas: input.decisaoNotas.trim() } : {})
+        },
+        version: (adm.observationConclusionAct?.version || 0) + 1,
+        ...(input.operationId ? { lastOperationId: input.operationId } : {})
+      }
+    };
+    inmate.version = (inmate.version || 1) + 1;
+    inmate.updatedAt = nowIso;
+    inmate.updatedBy = user.profile.fullName;
+    this.admissions[idx] = updatedAdm;
+    this.notify();
+    return {
+      success: true,
+      message: approved
+        ? `Prorrogação (${ext.diasAdicionais}d) homologada pelo Diretor Local SP.`
+        : 'Prorrogação rejeitada pelo Diretor Local SP.',
+      admission: updatedAdm,
+      inmate
+    };
+  }
+
+  upsertRehabPlanOffline(
+    user: PnapUser,
+    input: {
+      planId?: string;
+      furId: string;
+      internamentoId?: string;
+      estado?: 'RASCUNHO' | 'ATIVO' | 'REVISAO' | 'CONCLUIDO';
+      regimeProposto: PrisonRegime;
+      trabalho: string;
+      formacao: string;
+      escolaridade: string;
+      atividadesFormativas: string;
+      temposLivres: string;
+      necessidadesEspeciais?: string;
+      medidasFlexibilidade?: string;
+      assinaturaOuDigitalRecluso: boolean;
+      responsaveisTecnicos?: string[];
+      proximaRevisaoAt?: string;
+      motivoAlteracao?: string;
+      operationId?: string;
+      expectedVersion?: number;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    plan?: PlanoIndividualReabilitacao;
+    inmate?: Inmate;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
+    const inmate = this.inmates.find((i) => i.inmateId === input.furId);
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    const perm = canManageRehabPlan(user, inmate.provinceId, inmate.establishmentId);
+    if (!perm.allowed) return { success: false, message: perm.reason };
+
+    const internamentoId = input.internamentoId?.trim() || inmate.admission?.admissionId || `adm-${inmate.inmateId}`;
+    const existingIdx = input.planId
+      ? this.rehabPlans.findIndex((p) => p.id === input.planId)
+      : this.rehabPlans.findIndex((p) => p.furId === inmate.inmateId && p.internamentoId === internamentoId);
+    const existing = existingIdx >= 0 ? this.rehabPlans[existingIdx] : undefined;
+
+    if (
+      input.operationId &&
+      existing &&
+      (existing.lastOperationId === input.operationId || existing.processedOperationIds?.includes(input.operationId))
+    ) {
+      return {
+        success: true,
+        message: 'Plano já registado (operação idempotente).',
+        plan: existing,
+        inmate,
+        idempotentReplay: true
+      };
+    }
+    if (existing && input.expectedVersion !== undefined && existing.version !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de concorrência no Plano Individual (esperada v${input.expectedVersion}, atual v${existing.version}).`
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const admIdx = this.admissions.findIndex((a) => a.admissionId === internamentoId);
+    const adm = admIdx >= 0 ? this.admissions[admIdx] : undefined;
+    const tipo = existing?.tipo || resolvePlanKindForInmate(inmate);
+    const estado = input.estado || (existing ? 'REVISAO' : 'ATIVO');
+    const planId = existing?.id || `pir-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const planNumber = existing?.planNumber || adm?.individualPlan?.planNumber || generateIndividualPlanNumber(inmate.provinceId);
+    const nextPlanVersion = (existing?.version || 0) + 1;
+    const responsaveis = Array.from(
+      new Set([...(input.responsaveisTecnicos || []), user.profile.fullName].map((s) => s.trim()).filter(Boolean))
+    );
+    const datasRevisao = Array.from(new Set([...(existing?.datasRevisao || []), nowIso.split('T')[0]]));
+
+    const versaoEntry: PlanoIndividualVersao = {
+      versaoNumero: nextPlanVersion,
+      estado,
+      regimeProposto: input.regimeProposto || existing?.regimeProposto || 'FECHADO',
+      trabalho: input.trabalho?.trim() || existing?.trabalho || 'Oficina geral do EP',
+      formacao: input.formacao?.trim() || existing?.formacao || 'Formação cívica e laboral',
+      escolaridade: input.escolaridade?.trim() || existing?.escolaridade || inmate.rehabilitation.educationLevel || 'Ensino Geral',
+      atividadesFormativas: input.atividadesFormativas?.trim() || existing?.atividadesFormativas || 'Desporto, leitura e formação',
+      temposLivres: input.temposLivres?.trim() || existing?.temposLivres || 'Leitura e atividade cultural',
+      ...(input.necessidadesEspeciais?.trim() ? { necessidadesEspeciais: input.necessidadesEspeciais.trim() } : {}),
+      ...(input.medidasFlexibilidade?.trim() ? { medidasFlexibilidade: input.medidasFlexibilidade.trim() } : {}),
+      assinaturaOuDigitalRecluso: Boolean(input.assinaturaOuDigitalRecluso),
+      responsaveisTecnicos: responsaveis,
+      datasRevisao,
+      ...(input.motivoAlteracao?.trim() ? { motivoAlteracao: input.motivoAlteracao.trim() } : {}),
+      registadoAt: nowIso,
+      registadoPorUid: user.uid,
+      registadoPorNome: user.profile.fullName
+    };
+
+    const plan: PlanoIndividualReabilitacao = {
+      id: planId,
+      planNumber,
+      furId: inmate.inmateId,
+      internamentoId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      estabelecimentoId: inmate.establishmentId,
+      tipo,
+      estado,
+      regimeProposto: versaoEntry.regimeProposto,
+      trabalho: versaoEntry.trabalho,
+      formacao: versaoEntry.formacao,
+      escolaridade: versaoEntry.escolaridade,
+      atividadesFormativas: versaoEntry.atividadesFormativas,
+      temposLivres: versaoEntry.temposLivres,
+      ...(versaoEntry.necessidadesEspeciais ? { necessidadesEspeciais: versaoEntry.necessidadesEspeciais } : {}),
+      ...(versaoEntry.medidasFlexibilidade ? { medidasFlexibilidade: versaoEntry.medidasFlexibilidade } : {}),
+      assinaturaOuDigitalRecluso: versaoEntry.assinaturaOuDigitalRecluso,
+      responsaveisTecnicos: responsaveis,
+      datasRevisao,
+      ...(input.proximaRevisaoAt?.trim() ? { proximaRevisaoAt: input.proximaRevisaoAt.trim() } : existing?.proximaRevisaoAt ? { proximaRevisaoAt: existing.proximaRevisaoAt } : {}),
+      versoes: [...(existing?.versoes || []), versaoEntry],
+      version: nextPlanVersion,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {}),
+      processedOperationIds: buildBoundedOperationIds(existing?.processedOperationIds, input.operationId),
+      criadoEm: existing?.criadoEm || nowIso,
+      criadoPorUid: existing?.criadoPorUid || user.uid,
+      criadoPorNome: existing?.criadoPorNome || user.profile.fullName,
+      updatedAt: nowIso
+    };
+
+    if (existingIdx >= 0) {
+      this.rehabPlans[existingIdx] = plan;
+    } else {
+      this.rehabPlans.unshift(plan);
+    }
+
+    if (admIdx >= 0 && adm) {
+      this.admissions[admIdx] = {
+        ...adm,
+        individualPlan: {
+          planType: tipo === 'PIA' ? 'ACOMPANHAMENTO_DETIDO' : 'REABILITACAO_CONDENADO',
+          planKind: tipo,
+          status: estado,
+          planNumber,
+          recommendedRegime: plan.regimeProposto,
+          workshopOrWork: plan.trabalho,
+          mandatorySchoolingRequired: adm.individualPlan?.mandatorySchoolingRequired ?? false,
+          schoolingGradeOrCourse: plan.escolaridade,
+          trainingActivities: plan.formacao,
+          leisureOccupation: plan.temposLivres,
+          ...(plan.necessidadesEspeciais ? { necessidadesEspeciais: plan.necessidadesEspeciais } : {}),
+          ...(plan.medidasFlexibilidade ? { medidasFlexibilidade: plan.medidasFlexibilidade } : {}),
+          inmateSignedOrFingerprint: plan.assinaturaOuDigitalRecluso,
+          createdAt: adm.individualPlan?.createdAt || nowIso,
+          createdByUid: adm.individualPlan?.createdByUid || user.uid,
+          createdByName: adm.individualPlan?.createdByName || user.profile.fullName,
+          createdByRole: adm.individualPlan?.createdByRole || user.assignments.role,
+          updatedAt: nowIso,
+          version: nextPlanVersion,
+          ...(input.operationId ? { lastOperationId: input.operationId } : {})
+        }
+      };
+    }
+
+    inmate.admission = { ...inmate.admission, triageIndividualPlanRef: planNumber };
+    inmate.rehabilitation = {
+      ...inmate.rehabilitation,
+      activePlanId: planId,
+      activePlanKind: tipo,
+      activePlanStatus: estado,
+      activePlanVersion: nextPlanVersion,
+      jobAssignment: plan.trabalho,
+      coursesEnrolled: Array.from(
+        new Set([...(inmate.rehabilitation.coursesEnrolled || []), plan.escolaridade, plan.formacao].filter(Boolean))
+      )
+    };
+    inmate.version = (inmate.version || 1) + 1;
+    inmate.updatedAt = nowIso;
+    inmate.updatedBy = user.profile.fullName;
+
+    this.notify();
+    return {
+      success: true,
+      message: `${tipo} ${planNumber} v${nextPlanVersion} (${estado}) gravado.`,
+      plan,
+      inmate
+    };
+  }
+
+  upsertRehabEducationOffline(
+    user: PnapUser,
+    input: {
+      educationId?: string;
+      furId: string;
+      internamentoId?: string;
+      modalidade: ModalidadeEnsinoFormacao;
+      curso: string;
+      instituicaoFormador: string;
+      dataInicio: string;
+      dataFimPrevista?: string;
+      dataFimEfetiva?: string;
+      frequencia: string;
+      assiduidadePercent: number;
+      avaliacao?: string;
+      aproveitamento?: 'APROVADO' | 'EM_CURSO' | 'REPROVADO' | 'DESISTENCIA';
+      certificacao?: string;
+      estado?: 'ATIVA' | 'CONCLUIDA' | 'INTERROMPIDA';
+      proximaAvaliacaoAt?: string;
+      leituraEscrita?: 'DOMINA' | 'ELEMENTAR' | 'ANALFABETO';
+      operationId?: string;
+      expectedVersion?: number;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    education?: MatriculaEnsinoFormacao;
+    inmate?: Inmate;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
+    if (!input.furId?.trim() || !input.curso?.trim() || !input.instituicaoFormador?.trim()) {
+      return { success: false, message: 'FUR, curso e instituição/formador são obrigatórios.' };
+    }
+    const inmate = this.inmates.find((i) => i.inmateId === input.furId);
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    const perm = canManageRehabActivitiesAndOpinions(user, inmate.provinceId, inmate.establishmentId);
+    if (!perm.allowed) return { success: false, message: perm.reason };
+
+    const existingIdx = input.educationId
+      ? this.rehabEducations.findIndex((e) => e.id === input.educationId)
+      : -1;
+    const existing = existingIdx >= 0 ? this.rehabEducations[existingIdx] : undefined;
+
+    if (
+      input.operationId &&
+      existing &&
+      (existing.lastOperationId === input.operationId || existing.processedOperationIds?.includes(input.operationId))
+    ) {
+      return { success: true, message: 'Matrícula já registada (idempotente).', education: existing, inmate, idempotentReplay: true };
+    }
+    if (existing && input.expectedVersion !== undefined && existing.version !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de concorrência em Ensino/Formação (esperada v${input.expectedVersion}, atual v${existing.version}).`
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = existing?.id || `edu-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const internamentoId = existing?.internamentoId || input.internamentoId?.trim() || inmate.admission?.admissionId || `adm-${inmate.inmateId}`;
+    const priority = computeEducationPriorityFlags({
+      inmate,
+      leituraEscrita: input.leituraEscrita,
+      modalidade: input.modalidade || existing?.modalidade || 'ESCOLARIDADE',
+      nowIso
+    });
+    const nextVersion = (existing?.version || 0) + 1;
+
+    const education: MatriculaEnsinoFormacao = {
+      id,
+      furId: inmate.inmateId,
+      internamentoId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      estabelecimentoId: inmate.establishmentId,
+      modalidade: input.modalidade || existing?.modalidade || 'ESCOLARIDADE',
+      curso: input.curso.trim(),
+      instituicaoFormador: input.instituicaoFormador.trim(),
+      dataInicio: input.dataInicio?.trim() || existing?.dataInicio || nowIso.split('T')[0],
+      ...(input.dataFimPrevista?.trim() ? { dataFimPrevista: input.dataFimPrevista.trim() } : {}),
+      ...(input.dataFimEfetiva?.trim() ? { dataFimEfetiva: input.dataFimEfetiva.trim() } : {}),
+      frequencia: input.frequencia?.trim() || existing?.frequencia || 'Regular (2.ª–6.ª)',
+      assiduidadePercent: Math.max(0, Math.min(100, Number(input.assiduidadePercent ?? existing?.assiduidadePercent ?? 100))),
+      ...(input.avaliacao?.trim() ? { avaliacao: input.avaliacao.trim() } : {}),
+      aproveitamento: input.aproveitamento || existing?.aproveitamento || 'EM_CURSO',
+      ...(input.certificacao?.trim() ? { certificacao: input.certificacao.trim() } : {}),
+      prioridadeAplicada: existing ? existing.prioridadeAplicada || priority.prioridadeAplicada : priority.prioridadeAplicada,
+      prioridadeMotivos: priority.prioridadeMotivos.length > 0 ? priority.prioridadeMotivos : existing?.prioridadeMotivos || [],
+      estado: input.estado || existing?.estado || 'ATIVA',
+      ...(input.proximaAvaliacaoAt?.trim() ? { proximaAvaliacaoAt: input.proximaAvaliacaoAt.trim() } : {}),
+      registadoPorUid: user.uid,
+      registadoPorNome: user.profile.fullName,
+      version: nextVersion,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {}),
+      processedOperationIds: buildBoundedOperationIds(existing?.processedOperationIds, input.operationId),
+      criadoEm: existing?.criadoEm || nowIso,
+      updatedAt: nowIso
+    };
+
+    if (existingIdx >= 0) {
+      this.rehabEducations[existingIdx] = education;
+    } else {
+      this.rehabEducations.unshift(education);
+    }
+
+    inmate.rehabilitation = {
+      ...inmate.rehabilitation,
+      coursesEnrolled: Array.from(new Set([...(inmate.rehabilitation.coursesEnrolled || []), education.curso].filter(Boolean)))
+    };
+    inmate.version = (inmate.version || 1) + 1;
+    inmate.updatedAt = nowIso;
+    inmate.updatedBy = user.profile.fullName;
+
+    this.notify();
+    return {
+      success: true,
+      message: `Matrícula "${education.curso}" gravada${education.prioridadeAplicada ? ' (Prioridade legal assinalada)' : ''}.`,
+      education,
+      inmate
+    };
+  }
+
+  upsertRehabWorkOffline(
+    user: PnapUser,
+    input: {
+      workId?: string;
+      furId: string;
+      internamentoId?: string;
+      atividade: string;
+      entidade: string;
+      tipoEntidade: TipoEntidadeTrabalho;
+      local: string;
+      tipoTrabalho: 'OFICINA_EP' | 'SERVICOS_INTERNOS' | 'AGROPECUARIA' | 'EXTERNO_PROTOCOLADO';
+      aptidaoFisicoMental: 'APTO' | 'APTO_COM_ADAPTACAO' | 'INAPTO_TEMPORARIO';
+      consentimentoExpresso?: boolean;
+      consentimentoDocRef?: string;
+      horario: string;
+      assiduidadePercent: number;
+      producao?: string;
+      remuneracaoPeculio: number;
+      acidentes?: string;
+      avaliacao?: string;
+      dataInicio: string;
+      dataFim?: string;
+      proximaAvaliacaoAt?: string;
+      estado?: 'ATIVO' | 'CONCLUIDO' | 'SUSPENSO';
+      operationId?: string;
+      expectedVersion?: number;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    work?: RegistoTrabalhoOficina;
+    inmate?: Inmate;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
+    const inmate = this.inmates.find((i) => i.inmateId === input.furId);
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    const perm = canManageRehabActivitiesAndOpinions(user, inmate.provinceId, inmate.establishmentId);
+    if (!perm.allowed) return { success: false, message: perm.reason };
+    const check = validateWorkRegistrationPayload(input);
+    if (!check.valid) return { success: false, message: check.message! };
+
+    const existingIdx = input.workId ? this.rehabWorks.findIndex((w) => w.id === input.workId) : -1;
+    const existing = existingIdx >= 0 ? this.rehabWorks[existingIdx] : undefined;
+
+    if (
+      input.operationId &&
+      existing &&
+      (existing.lastOperationId === input.operationId || existing.processedOperationIds?.includes(input.operationId))
+    ) {
+      return { success: true, message: 'Registo laboral já processado (idempotente).', work: existing, inmate, idempotentReplay: true };
+    }
+    if (existing && input.expectedVersion !== undefined && existing.version !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de concorrência em Trabalho/Oficina (esperada v${input.expectedVersion}, atual v${existing.version}).`
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = existing?.id || `wrk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const internamentoId = existing?.internamentoId || input.internamentoId?.trim() || inmate.admission?.admissionId || `adm-${inmate.inmateId}`;
+    const nextVersion = (existing?.version || 0) + 1;
+
+    const work: RegistoTrabalhoOficina = {
+      id,
+      furId: inmate.inmateId,
+      internamentoId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      estabelecimentoId: inmate.establishmentId,
+      atividade: input.atividade.trim(),
+      entidade: input.entidade.trim(),
+      tipoEntidade: input.tipoEntidade,
+      local: input.local.trim(),
+      tipoTrabalho: input.tipoTrabalho || existing?.tipoTrabalho || 'OFICINA_EP',
+      aptidaoFisicoMental: input.aptidaoFisicoMental || existing?.aptidaoFisicoMental || 'APTO',
+      ...(input.tipoEntidade === 'PRIVADA'
+        ? { consentimentoExpresso: true, ...(input.consentimentoDocRef?.trim() ? { consentimentoDocRef: input.consentimentoDocRef.trim() } : {}) }
+        : input.consentimentoExpresso !== undefined
+        ? { consentimentoExpresso: Boolean(input.consentimentoExpresso) }
+        : {}),
+      horario: input.horario?.trim() || existing?.horario || '08h00–12h00',
+      assiduidadePercent: Math.max(0, Math.min(100, Number(input.assiduidadePercent ?? existing?.assiduidadePercent ?? 100))),
+      ...(input.producao?.trim() ? { producao: input.producao.trim() } : {}),
+      remuneracaoPeculio: Math.max(0, Number(input.remuneracaoPeculio ?? existing?.remuneracaoPeculio ?? 0)),
+      ...(input.acidentes?.trim() ? { acidentes: input.acidentes.trim() } : {}),
+      ...(input.avaliacao?.trim() ? { avaliacao: input.avaliacao.trim() } : {}),
+      dataInicio: input.dataInicio?.trim() || existing?.dataInicio || nowIso.split('T')[0],
+      ...(input.dataFim?.trim() ? { dataFim: input.dataFim.trim() } : {}),
+      ...(input.proximaAvaliacaoAt?.trim() ? { proximaAvaliacaoAt: input.proximaAvaliacaoAt.trim() } : {}),
+      estado: input.estado || existing?.estado || 'ATIVO',
+      registadoPorUid: user.uid,
+      registadoPorNome: user.profile.fullName,
+      version: nextVersion,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {}),
+      processedOperationIds: buildBoundedOperationIds(existing?.processedOperationIds, input.operationId),
+      criadoEm: existing?.criadoEm || nowIso,
+      updatedAt: nowIso
+    };
+
+    if (existingIdx >= 0) {
+      this.rehabWorks[existingIdx] = work;
+    } else {
+      this.rehabWorks.unshift(work);
+    }
+
+    const totalPeculioKz = this.rehabWorks
+      .filter((w) => w.furId === inmate.inmateId)
+      .reduce((acc, w) => acc + Number(w.remuneracaoPeculio || 0), 0);
+
+    inmate.rehabilitation = {
+      ...inmate.rehabilitation,
+      jobAssignment: work.estado === 'ATIVO' ? `${work.atividade} (${work.entidade})` : inmate.rehabilitation.jobAssignment,
+      totalPeculioKz
+    };
+    inmate.version = (inmate.version || 1) + 1;
+    inmate.updatedAt = nowIso;
+    inmate.updatedBy = user.profile.fullName;
+
+    this.notify();
+    return {
+      success: true,
+      message: `Registo laboral "${work.atividade}" gravado.`,
+      work,
+      inmate
+    };
+  }
+
+  upsertRehabOpinionOffline(
+    user: PnapUser,
+    input: {
+      opinionId?: string;
+      furId: string;
+      internamentoId?: string;
+      finalidade?: 'GERAL' | 'REGIME' | 'LICENCA_SAIDA' | 'LIBERDADE_CONDICIONAL';
+      evolucao: string;
+      escolaridadeFormacao: string;
+      participacao: string;
+      assiduidade: string;
+      aproveitamento: string;
+      trabalho: string;
+      comportamento: string;
+      ambienteFamiliar: string;
+      recomendacoes: string;
+      anexos?: string[];
+      estado?: ParecerReabilitacaoEstado;
+      operationId?: string;
+      expectedVersion?: number;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    opinion?: ParecerReabilitacao;
+    inmate?: Inmate;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
+    if (!input.furId?.trim() || !input.evolucao?.trim() || !input.recomendacoes?.trim()) {
+      return { success: false, message: 'FUR, evolução técnica e recomendações são obrigatórias.' };
+    }
+    const inmate = this.inmates.find((i) => i.inmateId === input.furId);
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    const perm = canManageRehabActivitiesAndOpinions(user, inmate.provinceId, inmate.establishmentId);
+    if (!perm.allowed) return { success: false, message: perm.reason };
+
+    const existingIdx = input.opinionId ? this.rehabOpinions.findIndex((o) => o.id === input.opinionId) : -1;
+    const existing = existingIdx >= 0 ? this.rehabOpinions[existingIdx] : undefined;
+
+    if (
+      input.operationId &&
+      existing &&
+      (existing.lastOperationId === input.operationId || existing.processedOperationIds?.includes(input.operationId))
+    ) {
+      return { success: true, message: 'Parecer já registado (idempotente).', opinion: existing, inmate, idempotentReplay: true };
+    }
+    if (existing && input.expectedVersion !== undefined && existing.version !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de concorrência no Parecer (esperada v${input.expectedVersion}, atual v${existing.version}).`
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = existing?.id || `par-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const parecerNumber = existing?.parecerNumber || `PAR-REAB-${nowIso.slice(0, 4)}-${String(Date.now()).slice(-5)}`;
+    const internamentoId = existing?.internamentoId || input.internamentoId?.trim() || inmate.admission?.admissionId || `adm-${inmate.inmateId}`;
+    const nextVersion = (existing?.version || 0) + 1;
+
+    const opinion: ParecerReabilitacao = {
+      id,
+      parecerNumber,
+      furId: inmate.inmateId,
+      internamentoId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      estabelecimentoId: inmate.establishmentId,
+      finalidade: input.finalidade || existing?.finalidade || 'GERAL',
+      evolucao: input.evolucao.trim(),
+      escolaridadeFormacao: input.escolaridadeFormacao?.trim() || 'Sem registo letivo ativo',
+      participacao: input.participacao?.trim() || 'Regular',
+      assiduidade: input.assiduidade?.trim() || 'Registar em acompanhamento',
+      aproveitamento: input.aproveitamento?.trim() || 'Em avaliação',
+      trabalho: input.trabalho?.trim() || inmate.rehabilitation.jobAssignment || 'Sem afetação laboral',
+      comportamento: input.comportamento?.trim() || inmate.rehabilitation.conductClassification || 'Regular',
+      ambienteFamiliar: input.ambienteFamiliar?.trim() || 'Contacto familiar regular',
+      recomendacoes: input.recomendacoes.trim(),
+      anexos: (input.anexos || existing?.anexos || []).map((a) => a.trim()).filter(Boolean),
+      tecnicoUid: user.uid,
+      tecnicoNome: user.profile.fullName,
+      dataParecer: nowIso,
+      estado: input.estado || existing?.estado || 'FAVORAVEL',
+      informativoNaoVinculativo: true,
+      version: nextVersion,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {}),
+      processedOperationIds: buildBoundedOperationIds(existing?.processedOperationIds, input.operationId),
+      criadoEm: existing?.criadoEm || nowIso,
+      updatedAt: nowIso
+    };
+
+    if (existingIdx >= 0) {
+      this.rehabOpinions[existingIdx] = opinion;
+    } else {
+      this.rehabOpinions.unshift(opinion);
+    }
+
+    // Parecer é estritamente informativo/histórico: não altera regime jurídico nem concede licenças
+    inmate.rehabilitation = {
+      ...inmate.rehabilitation,
+      lastOpinionId: id,
+      lastOpinionState: opinion.estado,
+      lastOpinionDate: opinion.dataParecer
+    };
+    inmate.version = (inmate.version || 1) + 1;
+    inmate.updatedAt = nowIso;
+    inmate.updatedBy = user.profile.fullName;
+
+    this.notify();
+    return {
+      success: true,
+      message: `Parecer técnico informativo ${parecerNumber} emitido.`,
+      opinion,
+      inmate
+    };
+  }
+
+  // --- MÓDULO CONTROLO PENAL (Lei 39/20 & Lei 38/20) ---
+
+  private canManagePenalControlClient(
+    user: PnapUser,
+    provinceId: ProvinceId,
+    establishmentId: string
+  ): boolean {
+    const allowed: UserRole[] = [
+      'CENTRAL_ADMIN',
+      'PROVINCIAL_COMMAND',
+      'ESTABLISHMENT_DIRECTOR',
+      'OPERATIONAL_OFFICER',
+      'PENAL_CONTROL'
+    ];
+    if (!allowed.includes(user.assignments.role)) return false;
+    if (!this.canOperateProvince(user, provinceId)) return false;
+    if (user.assignments.role === 'CENTRAL_ADMIN' || user.assignments.role === 'PROVINCIAL_COMMAND') {
+      return true;
+    }
+    if (!user.assignments.assignedEstablishmentId) return true;
+    return user.assignments.assignedEstablishmentId === establishmentId;
+  }
+
+  setLcPrepWindowDays(days: number): number {
+    this.lcPrepWindowDays = Math.max(1, Math.min(180, Math.floor(Number(days) || DEFAULT_LC_OPERATIONAL_PREP_DAYS)));
+    this.notify();
+    return this.lcPrepWindowDays;
+  }
+
+  getLcPrepWindowDays(): number {
+    return this.lcPrepWindowDays;
+  }
+
+  hydratePenalControlWorkspaceFromApi(data: {
+    inmates: Inmate[];
+    processesByInmate: Record<string, JudicialProcess[]>;
+    communications: JudicialCommunicationRecord[];
+    rehabOpinions: ParecerReabilitacao[];
+    lcPrepWindowDays: number;
+  }): void {
+    for (const inm of data.inmates) {
+      const idx = this.inmates.findIndex((x) => x.inmateId === inm.inmateId);
+      if (idx >= 0) {
+        this.inmates[idx] = inm;
+      } else {
+        this.inmates.push(inm);
+      }
+    }
+    for (const [inmateId, procs] of Object.entries(data.processesByInmate)) {
+      this.judicialProcessesByInmate[inmateId] = procs;
+    }
+    this.judicialCommunications = [...data.communications];
+    const opinMap = new Map(this.rehabOpinions.map((o) => [o.id, o]));
+    for (const op of data.rehabOpinions) {
+      opinMap.set(op.id, op);
+    }
+    this.rehabOpinions = Array.from(opinMap.values());
+    this.lcPrepWindowDays = data.lcPrepWindowDays || DEFAULT_LC_OPERATIONAL_PREP_DAYS;
+    this.notify();
+  }
+
+  getPenalControlWorkspaceOffline(
+    user: PnapUser,
+    requestedProvinceId?: ProvinceId,
+    lcPrepWindowDaysInput?: number
+  ): {
+    forbidden?: boolean;
+    inmates: Inmate[];
+    processesByInmate: Record<string, JudicialProcess[]>;
+    communications: JudicialCommunicationRecord[];
+    rehabOpinions: ParecerReabilitacao[];
+    kpis: PenalControlWorkspaceKpis;
+    lcPrepWindowDays: number;
+  } {
+    const role = user.assignments.role;
+    if (role === 'HEALTH_SPECIALIST') {
+      return {
+        forbidden: true,
+        inmates: [],
+        processesByInmate: {},
+        communications: [],
+        rehabOpinions: [],
+        kpis: {
+          preventivosAtivos: 0,
+          preventivosEmAlerta: 0,
+          prazosCriticosExcesso: 0,
+          elegiveisLc: 0,
+          aguardandoGuiaTransito: 0
+        },
+        lcPrepWindowDays: this.lcPrepWindowDays
+      };
+    }
+
+    const lcPrepWindowDays = Math.max(
+      1,
+      Math.min(180, Math.floor(Number(lcPrepWindowDaysInput) || this.lcPrepWindowDays || DEFAULT_LC_OPERATIONAL_PREP_DAYS))
+    );
+    const isGlobal =
+      role === 'CENTRAL_ADMIN' ||
+      (role === 'AUDITOR_INSPECTOR' && user.assignments.assignedProvinceId === 'all');
+
+    const matchesScope = (provinceId: ProvinceId, establishmentId: string): boolean => {
+      if (!this.canOperateProvince(user, provinceId)) return false;
+      if (isGlobal && requestedProvinceId && provinceId !== requestedProvinceId) return false;
+      if (!isGlobal && role !== 'PROVINCIAL_COMMAND' && role !== 'AUDITOR_INSPECTOR') {
+        if (user.assignments.assignedEstablishmentId && user.assignments.assignedEstablishmentId !== establishmentId) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const scopedInmates = this.inmates.filter((i) => matchesScope(i.provinceId, i.establishmentId));
+    const processesByInmate: Record<string, JudicialProcess[]> = {};
+    for (const inm of scopedInmates) {
+      processesByInmate[inm.inmateId] = this.getProcessesForInmateOffline(inm.inmateId);
+    }
+    const communications = this.judicialCommunications
+      .filter((c) => matchesScope(c.provinceId, c.establishmentId))
+      .sort((a, b) => (b.issuedAt || '').localeCompare(a.issuedAt || ''));
+
+    const todayIso = new Date().toISOString().split('T')[0];
+
+    let preventivosAtivos = 0;
+    let preventivosEmAlerta = 0;
+    let prazosCriticosExcesso = 0;
+    let elegiveisLc = 0;
+    let aguardandoGuiaTransito = 0;
+
+    for (const inm of scopedInmates) {
+      const custody = this.resolveCustody(inm);
+      if (custody === 'LIBERTADO' || custody === 'FALECIDO' || inm.isTerminalClosure) {
+        continue;
+      }
+      const procs = processesByInmate[inm.inmateId] || [];
+      const summary = evaluateInmatePenalDeadlinesSummary(inm, procs, todayIso, lcPrepWindowDays);
+
+      if (summary.preventiveEvaluations.length > 0) {
+        preventivosAtivos += 1;
+        if (summary.preventiveEvaluations.some((p) => p.canGenerateExcessOficio)) {
+          preventivosEmAlerta += 1;
+        }
+        if (summary.preventiveEvaluations.some((p) => p.alertLevel === 'EXCESSO_PRAZO')) {
+          prazosCriticosExcesso += 1;
+        }
+      }
+
+      if (summary.canInstructLc || summary.primaryLiquidation?.inLcPrepWindow) {
+        elegiveisLc += 1;
+      }
+
+      if (summary.awaitingTransitOrGuide) {
+        aguardandoGuiaTransito += 1;
+      }
+    }
+
+    const rehabOpinions = this.rehabOpinions.filter((o) => matchesScope(o.provinceId, o.estabelecimentoId));
+
+    return {
+      inmates: scopedInmates,
+      processesByInmate,
+      communications,
+      rehabOpinions,
+      kpis: {
+        preventivosAtivos,
+        preventivosEmAlerta,
+        prazosCriticosExcesso,
+        elegiveisLc,
+        aguardandoGuiaTransito
+      },
+      lcPrepWindowDays
+    };
+  }
+
+  recordJudicialDecisionOffline(
+    user: PnapUser,
+    inmateId: string,
+    processId: string,
+    input: {
+      decisionType:
+        | 'SENTENCA_1A'
+        | 'RECURSO'
+        | 'TRANSITO'
+        | 'INDULTO_PERDAO'
+        | 'MANDADO'
+        | 'LC_CONSENTIMENTO'
+        | 'LC_DECISAO'
+        | 'REVOGACAO_LC';
+      referenceDoc: string;
+      courtOrAuthority?: string;
+      decisionDate?: string;
+      reason: string;
+      hasPendingAppeal?: boolean;
+      totalSentenceYears?: number;
+      totalSentenceMonths?: number;
+      totalSentenceDays?: number;
+      guiaExecucaoRef?: string;
+      addPerdaoDays?: number;
+      consentimentoReclusoLc?: boolean;
+      lcDecisionEstado?: 'PENDENTE' | 'CONCEDIDA' | 'NEGADA' | 'REVOGADA';
+      paroleExitDate?: string;
+      revokedAt?: string;
+      operationId?: string;
+      expectedVersion?: number;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    inmate?: Inmate;
+    process?: JudicialProcess;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
+    if (!input.referenceDoc?.trim() || !input.reason?.trim()) {
+      return { success: false, message: 'Documento de referência e fundamentação são obrigatórios.' };
+    }
+    const idx = this.inmates.findIndex((i) => i.inmateId === inmateId);
+    if (idx < 0) return { success: false, message: 'FUR não encontrada.' };
+    const inmate = this.inmates[idx];
+    if (!this.canManagePenalControlClient(user, inmate.provinceId, inmate.establishmentId)) {
+      return { success: false, message: 'Sem competência territorial de Controlo Penal.' };
+    }
+
+    const procs = this.getProcessesForInmateOffline(inmateId);
+    const targetProc = procs.find((p) => p.processId === processId);
+    if (!targetProc) return { success: false, message: 'Processo judicial não encontrado.' };
+
+    if (
+      input.operationId &&
+      (targetProc.lastOperationId === input.operationId ||
+        targetProc.processedOperationIds?.includes(input.operationId))
+    ) {
+      return {
+        success: true,
+        message: 'Decisão judicial já registada (idempotente).',
+        inmate,
+        process: targetProc,
+        idempotentReplay: true
+      };
+    }
+    if (input.expectedVersion !== undefined && (inmate.version || 1) !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de concorrência na FUR (esperada v${input.expectedVersion}, atual v${inmate.version || 1}).`
+      };
+    }
+    const isAlreadyTransited =
+      targetProc.legalStatus === 'TRANSITO_EM_JULGADO' ||
+      targetProc.transitoEmJulgado?.transitado === true;
+    if (
+      isAlreadyTransited &&
+      (input.decisionType === 'SENTENCA_1A' || input.decisionType === 'RECURSO')
+    ) {
+      return {
+        success: false,
+        message:
+          'Bloqueio Legal: processo já possui sentença transitada em julgado; não é permitido sobrescrever sentença de 1.ª instância ou reabrir recurso ordinário.'
+      };
+    }
+    if (
+      input.decisionType === 'TRANSITO' &&
+      targetProc.legalStatus === 'TRANSITO_EM_JULGADO' &&
+      targetProc.transitoEmJulgado?.transitado === true
+    ) {
+      return {
+        success: false,
+        message: 'Trânsito em julgado já se encontra certificado neste processo.'
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const todayIso = nowIso.split('T')[0];
+    const eventDate = normalizeIsoDateOnly(input.decisionDate || todayIso);
+    const prevState = targetProc.legalStatus;
+    const updatedProc: JudicialProcess = { ...targetProc };
+    let message = '';
+
+    if (input.decisionType === 'SENTENCA_1A') {
+      const yrs = Math.max(0, Math.floor(Number(input.totalSentenceYears ?? targetProc.totalSentenceYears) || 0));
+      const mos = Math.max(0, Math.floor(Number(input.totalSentenceMonths ?? targetProc.totalSentenceMonths) || 0));
+      const dys = Math.max(0, Math.floor(Number(input.totalSentenceDays ?? targetProc.totalSentenceDays) || 0));
+      const pendingAppeal = Boolean(input.hasPendingAppeal ?? true);
+      updatedProc.sentenceAcordaoNumber = input.referenceDoc.trim();
+      updatedProc.sentenceDate = eventDate;
+      updatedProc.totalSentenceYears = yrs;
+      updatedProc.totalSentenceMonths = mos;
+      if (dys > 0) updatedProc.totalSentenceDays = dys;
+      updatedProc.hasPendingAppeal = pendingAppeal;
+      if (pendingAppeal) {
+        updatedProc.legalStatus = 'RECORRENTE';
+        updatedProc.situacaoJuridica = 'RECORRENTE';
+        updatedProc.processPhaseStatus = 'PREVENTIVO_RECURSO';
+        updatedProc.faseProcessual = 'PREVENTIVO_RECURSO';
+        updatedProc.transitoEmJulgado = {
+          ...(updatedProc.transitoEmJulgado || {}),
+          transitado: false,
+          hasPendingAppeal: true,
+          appealRef: input.referenceDoc.trim(),
+          appealFiledAt: eventDate
+        };
+        message = `Sentença de 1.ª Instância registada COM recurso pendente: estatuto mantido em RECORRENTE.`;
+      } else {
+        updatedProc.legalStatus = 'CONDENADO';
+        updatedProc.situacaoJuridica = 'CONDENADO';
+        updatedProc.processPhaseStatus = 'CONDENADO_ATIVO';
+        updatedProc.faseProcessual = 'CONDENADO_ATIVO';
+        updatedProc.transitDate = eventDate;
+        if (input.guiaExecucaoRef?.trim()) updatedProc.guiaExecucaoRef = input.guiaExecucaoRef.trim();
+        updatedProc.transitoEmJulgado = {
+          transitado: true,
+          transitDate: eventDate,
+          hasPendingAppeal: false,
+          ...(input.guiaExecucaoRef?.trim() ? { guiaExecucaoRef: input.guiaExecucaoRef.trim() } : {})
+        };
+        message = `Sentença condenatória registada sem recurso (${yrs}a ${mos}m).`;
+      }
+    } else if (input.decisionType === 'RECURSO') {
+      updatedProc.hasPendingAppeal = true;
+      updatedProc.legalStatus = 'RECORRENTE';
+      updatedProc.situacaoJuridica = 'RECORRENTE';
+      updatedProc.processPhaseStatus = 'PREVENTIVO_RECURSO';
+      updatedProc.faseProcessual = 'PREVENTIVO_RECURSO';
+      updatedProc.transitoEmJulgado = {
+        ...(updatedProc.transitoEmJulgado || {}),
+        transitado: false,
+        hasPendingAppeal: true,
+        appealRef: input.referenceDoc.trim(),
+        appealFiledAt: eventDate
+      };
+      message = `Recurso pendente registado (${input.referenceDoc.trim()}): processo em RECORRENTE.`;
+    } else if (input.decisionType === 'TRANSITO') {
+      updatedProc.hasPendingAppeal = false;
+      updatedProc.transitDate = eventDate;
+      updatedProc.legalStatus = 'TRANSITO_EM_JULGADO';
+      updatedProc.situacaoJuridica = 'TRANSITO_EM_JULGADO';
+      updatedProc.processPhaseStatus = 'CONDENADO_ATIVO';
+      updatedProc.faseProcessual = 'CONDENADO_ATIVO';
+      updatedProc.medidaCoacao = 'EXECUCAO_PENA';
+      if (input.guiaExecucaoRef?.trim()) updatedProc.guiaExecucaoRef = input.guiaExecucaoRef.trim();
+      updatedProc.transitoEmJulgado = {
+        ...(updatedProc.transitoEmJulgado || {}),
+        transitado: true,
+        transitDate: eventDate,
+        hasPendingAppeal: false,
+        guiaExecucaoRef: input.guiaExecucaoRef?.trim() || input.referenceDoc.trim()
+      };
+      message = `Trânsito em julgado certificado (${eventDate}).`;
+    } else if (input.decisionType === 'INDULTO_PERDAO') {
+      const addPardon = Math.max(0, Math.floor(Number(input.addPerdaoDays) || 0));
+      updatedProc.diasPerdao = Math.max(0, Math.floor(Number(updatedProc.diasPerdao) || 0)) + addPardon;
+      message = `Perdão / Indulto registado (+${addPardon}d · Ref. ${input.referenceDoc.trim()}).`;
+    } else if (input.decisionType === 'MANDADO') {
+      updatedProc.excessJudgeDecisionRef = input.referenceDoc.trim();
+      message = `Mandado / Ordem judicial averbada (${input.referenceDoc.trim()}).`;
+    } else if (input.decisionType === 'LC_CONSENTIMENTO') {
+      const consented = Boolean(input.consentimentoReclusoLc);
+      updatedProc.consentimentoReclusoLc = consented;
+      updatedProc.consentimentoReclusoRef = input.referenceDoc.trim();
+      updatedProc.consentimentoReclusoAt = eventDate;
+      updatedProc.liberdadeCondicional = {
+        ...(updatedProc.liberdadeCondicional || { estadoInstrucao: 'EM_INSTRUCAO_REABILITACAO' }),
+        consentimentoRecluso: consented,
+        consentimentoRef: input.referenceDoc.trim(),
+        estadoInstrucao: consented ? 'EM_INSTRUCAO_REABILITACAO' : 'PENDENTE_INSTRUCAO'
+      };
+      message = consented
+        ? `Consentimento do recluso para LC registado (${input.referenceDoc.trim()}).`
+        : `Recusa de consentimento para LC registada (${input.referenceDoc.trim()}).`;
+    } else if (input.decisionType === 'LC_DECISAO') {
+      const lcEstado = input.lcDecisionEstado || 'PENDENTE';
+      if (lcEstado === 'CONCEDIDA' && !updatedProc.consentimentoReclusoLc && !input.consentimentoReclusoLc) {
+        return {
+          success: false,
+          message: 'Bloqueio Art. 59.º CPA: concessão judicial de Liberdade Condicional exige consentimento prévio do recluso.'
+        };
+      }
+      if (updatedProc.crimeInadmissivelLc && lcEstado === 'CONCEDIDA') {
+        return {
+          success: false,
+          message: 'Bloqueio Art. 63.º CPA: Liberdade Condicional vedada para este crime.'
+        };
+      }
+      updatedProc.decisaoJudicialLc = {
+        estado: lcEstado,
+        tribunal: input.courtOrAuthority?.trim() || updatedProc.courtName,
+        despachoRef: input.referenceDoc.trim(),
+        dataDecisao: eventDate,
+        observacoes: input.reason.trim()
+      };
+      updatedProc.estadoLc =
+        lcEstado === 'CONCEDIDA'
+          ? 'CONCEDIDA'
+          : lcEstado === 'NEGADA'
+          ? 'NEGADA'
+          : lcEstado === 'REVOGADA'
+          ? 'REVOGADA'
+          : 'ENVIADO_TEP';
+      updatedProc.liberdadeCondicional = {
+        ...(updatedProc.liberdadeCondicional || { estadoInstrucao: updatedProc.estadoLc }),
+        estadoInstrucao: updatedProc.estadoLc,
+        decisaoJudicialEstado: lcEstado,
+        decisaoJudicialRef: input.referenceDoc.trim()
+      };
+      message = `Decisão Judicial sobre LC averbada: ${lcEstado} (${input.referenceDoc.trim()}).`;
+    } else if (input.decisionType === 'REVOGACAO_LC') {
+      const pExit = normalizeIsoDateOnly(input.paroleExitDate || updatedProc.paroleDate || updatedProc.startDate);
+      const pRev = normalizeIsoDateOnly(input.revokedAt || eventDate);
+      const revCalc = computeRevokedParoleLiquidation(
+        {
+          processId: updatedProc.processId,
+          processNumber: updatedProc.processNumber,
+          startDate: updatedProc.startDate || inmate.admission.admissionDate,
+          penaAnos: updatedProc.totalSentenceYears,
+          penaMeses: updatedProc.totalSentenceMonths,
+          penaDias: updatedProc.totalSentenceDays,
+          diasDetracao: updatedProc.diasDetracao,
+          detractionIntervals: updatedProc.detractionIntervals,
+          diasFuga: updatedProc.diasFuga,
+          diasPerdao: updatedProc.diasPerdao,
+          crimeInadmissivelLc: updatedProc.crimeInadmissivelLc,
+          crimeGraveTwoThirds: updatedProc.crimeGraveTwoThirds,
+          jaBeneficiouLcAntes: true,
+          reincidente: updatedProc.reincidente
+        },
+        pExit,
+        pRev
+      );
+      updatedProc.isActive = true;
+      updatedProc.suspendedForParole = false;
+      updatedProc.legalStatus = updatedProc.transitDate ? 'TRANSITO_EM_JULGADO' : 'CONDENADO';
+      updatedProc.situacaoJuridica = updatedProc.legalStatus;
+      updatedProc.processPhaseStatus = 'CONDENADO_ATIVO';
+      updatedProc.faseProcessual = 'CONDENADO_ATIVO';
+      updatedProc.jaBeneficiouLcAntes = true;
+      updatedProc.paroleDate = pExit;
+      updatedProc.revokedAt = pRev;
+      updatedProc.revocationOrderNumber = input.referenceDoc.trim();
+      updatedProc.revokedParoleRemainingDays = revCalc.remainingDays;
+      updatedProc.endOfSentenceDate = revCalc.newDataTermoPena;
+      updatedProc.estadoLc = 'REVOGADA';
+      updatedProc.decisaoJudicialLc = {
+        estado: 'REVOGADA',
+        tribunal: input.courtOrAuthority?.trim() || updatedProc.courtName,
+        despachoRef: input.referenceDoc.trim(),
+        dataDecisao: pRev,
+        observacoes: input.reason.trim()
+      };
+      message = `LC Revogada (${input.referenceDoc.trim()}): ${revCalc.daysOutOnParoleNotCounted}d fora não descontados · Remanescente ${revCalc.remainingDays}d · Termo ${revCalc.newDataTermoPena}.`;
+    }
+
+    if (
+      (updatedProc.legalStatus === 'CONDENADO' || updatedProc.legalStatus === 'TRANSITO_EM_JULGADO') &&
+      (updatedProc.totalSentenceYears > 0 || updatedProc.totalSentenceMonths > 0 || (updatedProc.totalSentenceDays || 0) > 0)
+    ) {
+      const liq = computeSentenceLiquidation({
+        processId: updatedProc.processId,
+        processNumber: updatedProc.processNumber,
+        startDate: updatedProc.startDate || inmate.admission.admissionDate,
+        penaAnos: updatedProc.totalSentenceYears,
+        penaMeses: updatedProc.totalSentenceMonths,
+        penaDias: updatedProc.totalSentenceDays,
+        diasDetracao: updatedProc.diasDetracao,
+        detractionIntervals: updatedProc.detractionIntervals,
+        diasFuga: updatedProc.diasFuga,
+        diasPerdao: updatedProc.diasPerdao,
+        crimeInadmissivelLc: updatedProc.crimeInadmissivelLc,
+        crimeGraveTwoThirds: updatedProc.crimeGraveTwoThirds,
+        jaBeneficiouLcAntes: updatedProc.jaBeneficiouLcAntes,
+        reincidente: updatedProc.reincidente,
+        consentimentoReclusoLc: updatedProc.consentimentoReclusoLc,
+        decisaoJudicialLcEstado: updatedProc.decisaoJudicialLc?.estado,
+        paroleExitDate: updatedProc.paroleDate,
+        paroleRevokedAt: updatedProc.revokedAt
+      });
+      updatedProc.quarterSentenceDate = liq.dataLicenca14 || undefined;
+      updatedProc.eligibleParoleDate = liq.dataLc || '';
+      updatedProc.twoThirdsDate = liq.twoThirdsDate;
+      updatedProc.fiveSixthsDate = liq.dataLc56Individual || undefined;
+      updatedProc.endOfSentenceDate = liq.dataTermoPena;
+    }
+
+    const histKind: JudicialDecisionHistoryEntry['kind'] =
+      input.decisionType === 'LC_CONSENTIMENTO' || input.decisionType === 'LC_DECISAO'
+        ? 'LC_DECISAO'
+        : input.decisionType;
+    updatedProc.decisionsHistory = [
+      {
+        id: `dec-${Date.now()}`,
+        kind: histKind,
+        referenceDoc: input.referenceDoc.trim(),
+        courtOrAuthority: input.courtOrAuthority?.trim() || updatedProc.courtName,
+        reason: input.reason.trim(),
+        date: eventDate,
+        recordedAt: nowIso,
+        recordedByUid: user.uid,
+        recordedByName: user.profile.fullName,
+        previousState: prevState,
+        newState: updatedProc.legalStatus
+      },
+      ...(targetProc.decisionsHistory || [])
+    ];
+    updatedProc.version = (targetProc.version || 1) + 1;
+    if (input.operationId) {
+      updatedProc.lastOperationId = input.operationId;
+      updatedProc.processedOperationIds = [
+        ...(targetProc.processedOperationIds || []).slice(-19),
+        input.operationId
+      ];
+    }
+    updatedProc.updatedAt = nowIso;
+    updatedProc.updatedBy = user.profile.fullName;
+
+    const nextProcs = procs.map((p) => (p.processId === processId ? updatedProc : p));
+    this.judicialProcessesByInmate[inmateId] = nextProcs;
+
+    const synced = syncOfflineInmateWithPenalDeadlines(inmate, nextProcs);
+    synced.version = (inmate.version || 1) + 1;
+    synced.updatedAt = nowIso;
+    synced.updatedBy = user.profile.fullName;
+    this.inmates[idx] = synced;
+    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
+    this.syncNationalIndexFromInmate(synced);
+    this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
+    this.notify();
+    return {
+      success: true,
+      message,
+      inmate: synced,
+      process: updatedProc
+    };
+  }
+
+  registerJudicialCommunicationOffline(
+    user: PnapUser,
+    inmateId: string,
+    processId: string,
+    input: {
+      documentType: JudicialCommunicationType;
+      recipientEntity: string;
+      issuingEntity?: string;
+      protocolNumber?: string;
+      summary: string;
+      legalBasis?: string;
+      sentAt?: string;
+      receiptProofRef?: string;
+      status?: JudicialCommunicationStatus;
+      operationId?: string;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    communication?: JudicialCommunicationRecord;
+    idempotentReplay?: boolean;
+  } {
+    if (!input.recipientEntity?.trim() || !input.summary?.trim()) {
+      return { success: false, message: 'Entidade destinatária e síntese são obrigatórias.' };
+    }
+    const inmate = this.inmates.find((i) => i.inmateId === inmateId);
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    if (!this.canManagePenalControlClient(user, inmate.provinceId, inmate.establishmentId)) {
+      return { success: false, message: 'Sem competência territorial de Controlo Penal.' };
+    }
+    const procs = this.getProcessesForInmateOffline(inmateId);
+    const proc = procs.find((p) => p.processId === processId);
+    if (!proc) return { success: false, message: 'Processo judicial não encontrado.' };
+
+    if (input.operationId) {
+      const existing = this.judicialCommunications.find(
+        (c) => c.lastOperationId === input.operationId || c.processedOperationIds?.includes(input.operationId!)
+      );
+      if (existing) {
+        return {
+          success: true,
+          message: `Protocolo ${existing.protocolNumber} já emitido (idempotente).`,
+          communication: existing,
+          idempotentReplay: true
+        };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const protocolNumber =
+      input.protocolNumber?.trim() ||
+      `OFC-${inmate.provinceId.slice(0, 3).toUpperCase()}-${nowIso.slice(0, 4)}-${String(Date.now()).slice(-5)}`;
+    const status: JudicialCommunicationStatus =
+      input.status ||
+      (input.receiptProofRef?.trim() ? 'RECEBIDO_TRIBUNAL' : input.sentAt?.trim() ? 'PROTOCOLADO' : 'EMITIDO');
+
+    const comm: JudicialCommunicationRecord = {
+      id: `jcom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      protocolNumber,
+      furId: inmate.inmateId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      processId: proc.processId,
+      processNumber: proc.processNumber,
+      provinceId: inmate.provinceId,
+      establishmentId: inmate.establishmentId,
+      documentType: input.documentType,
+      recipientEntity: input.recipientEntity.trim(),
+      issuingEntity: input.issuingEntity?.trim() || `EP ${inmate.establishmentId}`,
+      issuedAt: nowIso,
+      ...(input.sentAt?.trim() ? { sentAt: input.sentAt.trim() } : status !== 'EMITIDO' ? { sentAt: nowIso } : {}),
+      ...(input.receiptProofRef?.trim()
+        ? { receiptProofRef: input.receiptProofRef.trim(), receiptConfirmedAt: nowIso }
+        : {}),
+      status,
+      summary: input.summary.trim(),
+      ...(input.legalBasis?.trim() ? { legalBasis: input.legalBasis.trim() } : {}),
+      responsibleUid: user.uid,
+      responsibleName: user.profile.fullName,
+      version: 1,
+      ...(input.operationId ? { lastOperationId: input.operationId, processedOperationIds: [input.operationId] } : {}),
+      updatedAt: nowIso
+    };
+
+    this.judicialCommunications.unshift(comm);
+    if (input.documentType === 'OFICIO_EXCESSO_PP' || input.documentType === 'OFICIO_REEXAME_PRAZO') {
+      this.judicialProcessesByInmate[inmateId] = procs.map((p) =>
+        p.processId === proc.processId
+          ? {
+              ...p,
+              excessOficioHistory: [
+                { issuedAt: nowIso, reference: protocolNumber, issuedBy: user.profile.fullName },
+                ...(p.excessOficioHistory || [])
+              ],
+              updatedAt: nowIso
+            }
+          : p
+      );
+    }
+    this.notify();
+    return {
+      success: true,
+      message: `Comunicação judicial ${protocolNumber} registada.`,
+      communication: comm
+    };
+  }
+
+  updateJudicialCommunicationStatusOffline(
+    user: PnapUser,
+    commId: string,
+    input: {
+      status: JudicialCommunicationStatus;
+      sentAt?: string;
+      receiptConfirmedAt?: string;
+      receiptProofRef?: string;
+      expectedVersion?: number;
+      operationId?: string;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    communication?: JudicialCommunicationRecord;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
+    const idx = this.judicialCommunications.findIndex((c) => c.id === commId);
+    if (idx < 0) return { success: false, message: 'Comunicação judicial não encontrada.' };
+    const existing = this.judicialCommunications[idx];
+    if (!this.canManagePenalControlClient(user, existing.provinceId, existing.establishmentId)) {
+      return { success: false, message: 'Sem competência territorial para atualizar comunicação judicial.' };
+    }
+    if (
+      input.operationId &&
+      (existing.lastOperationId === input.operationId ||
+        existing.processedOperationIds?.includes(input.operationId))
+    ) {
+      return { success: true, message: 'Atualização já registada (idempotente).', communication: existing, idempotentReplay: true };
+    }
+    if (input.expectedVersion !== undefined && existing.version !== input.expectedVersion) {
+      return {
+        success: false,
+        conflict: true,
+        message: `Conflito de versão na comunicação (esperada v${input.expectedVersion}, atual v${existing.version}).`
+      };
+    }
+    if (input.status === 'RECEBIDO_TRIBUNAL' && !input.receiptProofRef?.trim() && !existing.receiptProofRef) {
+      return { success: false, message: 'Informe a referência de protocolo/comprovativo do Tribunal ou PGR.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated: JudicialCommunicationRecord = {
+      ...existing,
+      status: input.status,
+      ...(input.sentAt?.trim()
+        ? { sentAt: input.sentAt.trim() }
+        : input.status !== 'EMITIDO' && !existing.sentAt
+        ? { sentAt: nowIso }
+        : {}),
+      ...(input.receiptConfirmedAt?.trim()
+        ? { receiptConfirmedAt: input.receiptConfirmedAt.trim() }
+        : input.status === 'RECEBIDO_TRIBUNAL' && !existing.receiptConfirmedAt
+        ? { receiptConfirmedAt: nowIso }
+        : {}),
+      ...(input.receiptProofRef?.trim() ? { receiptProofRef: input.receiptProofRef.trim() } : {}),
+      version: (existing.version || 1) + 1,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {}),
+      processedOperationIds: buildBoundedOperationIds(existing.processedOperationIds, input.operationId),
+      updatedAt: nowIso
+    };
+    this.judicialCommunications[idx] = updated;
+    this.notify();
+    return {
+      success: true,
+      message: `Protocolo ${updated.protocolNumber} atualizado para ${updated.status}.`,
+      communication: updated
+    };
+  }
 }
 
 export const pnapStore = new PnapStoreService();
+

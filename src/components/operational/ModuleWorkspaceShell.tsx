@@ -1,8 +1,18 @@
 import React from 'react';
 import { Search, Lock } from 'lucide-react';
 import { ModalBackButton } from '../shared/ModalBackButton';
-import { ExternalConductionsPanel } from '../conductions/ExternalConductionsPanel';
-import type { PnapUser, ProvinceId } from '../../types/pnap';
+import { OperationalAgendaPanel } from '../agenda/OperationalAgendaPanel';
+import { DisciplinaryWorkspacePanel } from '../discipline/DisciplinaryWorkspacePanel';
+import { HealthWorkspacePanel } from '../health/HealthWorkspacePanel';
+import {
+  RehabilitationWorkspacePanel,
+  type RehabWorkspaceTab
+} from '../rehabilitation/RehabilitationWorkspacePanel';
+import {
+  PenalControlWorkspacePanel,
+  type PenalControlTab
+} from '../penal/PenalControlWorkspacePanel';
+import type { OperationalEvent, PnapUser, ProvinceId } from '../../types/pnap';
 import {
   SECONDARY_GROUP_LABELS,
   SECONDARY_OPERATIONAL_MODULES,
@@ -14,8 +24,20 @@ interface ModuleWorkspaceShellProps {
   currentUser: PnapUser;
   provinceId?: ProvinceId;
   apiActive?: boolean;
+  initialDisciplinaryCaseId?: string;
+  initialRehabContext?: {
+    tab?: RehabWorkspaceTab;
+    recordId?: string;
+    furId?: string;
+  };
+  initialPenalContext?: {
+    tab?: PenalControlTab;
+    recordId?: string;
+    furId?: string;
+  };
   onBackHome: () => void;
   onOpenConsultar: () => void;
+  onNavigateAgendaSource?: (event: OperationalEvent) => void;
   onOpenInmateDossierTab?: (
     inmateId: string,
     tab: 'profile' | 'legal' | 'health' | 'rehabilitation' | 'disciplinary'
@@ -27,8 +49,12 @@ export const ModuleWorkspaceShell: React.FC<ModuleWorkspaceShellProps> = ({
   currentUser,
   provinceId,
   apiActive = false,
+  initialDisciplinaryCaseId,
+  initialRehabContext,
+  initialPenalContext,
   onBackHome,
   onOpenConsultar,
+  onNavigateAgendaSource,
   onOpenInmateDossierTab
 }) => {
   const meta = SECONDARY_OPERATIONAL_MODULES.find((m) => m.id === moduleId);
@@ -36,6 +62,8 @@ export const ModuleWorkspaceShell: React.FC<ModuleWorkspaceShellProps> = ({
 
   const isHealthBlocked =
     meta.id === 'saude' && currentUser.assignments.role !== 'HEALTH_SPECIALIST';
+  const isPenalClinicalBlocked =
+    meta.id === 'controlo_penal' && currentUser.assignments.role === 'HEALTH_SPECIALIST';
 
   const operationalProvinceId: ProvinceId =
     currentUser.assignments.role === 'CENTRAL_ADMIN'
@@ -71,12 +99,57 @@ export const ModuleWorkspaceShell: React.FC<ModuleWorkspaceShellProps> = ({
             <span>Sigilo clínico ativo: acesso restrito ao perfil HEALTH_SPECIALIST.</span>
           </div>
         )}
+        {isPenalClinicalBlocked && (
+          <div className="bg-rose-950/60 border border-rose-500/40 rounded-xl px-3.5 py-2.5 flex items-center gap-2.5 text-xs text-rose-200">
+            <Lock className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>Segregação clínica: perfil HEALTH_SPECIALIST sem acesso ao Controlo Penal.</span>
+          </div>
+        )}
 
         {moduleId === 'agenda' ? (
-          <ExternalConductionsPanel
+          <OperationalAgendaPanel
             provinceId={operationalProvinceId}
             currentUser={currentUser}
             apiActive={apiActive}
+            onNavigateToSource={(ev) => onNavigateAgendaSource?.(ev)}
+          />
+        ) : moduleId === 'disciplina' ? (
+          <DisciplinaryWorkspacePanel
+            provinceId={operationalProvinceId}
+            currentUser={currentUser}
+            apiActive={apiActive}
+            initialCaseId={initialDisciplinaryCaseId}
+            onOpenConsultar={onOpenConsultar}
+            onOpenInmateDossierTab={onOpenInmateDossierTab}
+          />
+        ) : moduleId === 'saude' ? (
+          <HealthWorkspacePanel
+            provinceId={operationalProvinceId}
+            currentUser={currentUser}
+            apiActive={apiActive}
+            onOpenConsultar={onOpenConsultar}
+            onOpenInmateDossierTab={onOpenInmateDossierTab}
+          />
+        ) : moduleId === 'reabilitacao' ? (
+          <RehabilitationWorkspacePanel
+            provinceId={operationalProvinceId}
+            currentUser={currentUser}
+            apiActive={apiActive}
+            initialTab={initialRehabContext?.tab}
+            initialRecordId={initialRehabContext?.recordId}
+            initialFurId={initialRehabContext?.furId}
+            onOpenConsultar={onOpenConsultar}
+            onOpenInmateDossierTab={onOpenInmateDossierTab}
+          />
+        ) : moduleId === 'controlo_penal' ? (
+          <PenalControlWorkspacePanel
+            provinceId={operationalProvinceId}
+            currentUser={currentUser}
+            apiActive={apiActive}
+            initialTab={initialPenalContext?.tab}
+            initialRecordId={initialPenalContext?.recordId}
+            initialFurId={initialPenalContext?.furId}
+            onOpenConsultar={onOpenConsultar}
             onOpenInmateDossierTab={onOpenInmateDossierTab}
           />
         ) : (

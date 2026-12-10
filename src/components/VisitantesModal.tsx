@@ -587,7 +587,11 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
                       <AlertTriangle className="w-4 h-4 shrink-0" />
                       <span>
                         <strong>Sanção Disciplinar Ativa:</strong> Visitas suspensas na FUR até{' '}
-                        <strong className="font-mono">{selectedInmate.disciplinary.visitsBlockedUntil}</strong>.
+                        <strong className="font-mono">{selectedInmate.disciplinary.visitsBlockedUntil}</strong>
+                        {selectedInmate.disciplinary.activeSanction
+                          ? ` (${selectedInmate.disciplinary.activeSanction})`
+                          : ''}
+                        .
                       </span>
                     </div>
                   )}

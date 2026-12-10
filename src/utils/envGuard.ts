@@ -6,21 +6,7 @@
  */
 
 export function isDevLabEnvironment(): boolean {
-  const isViteDev = Boolean(import.meta.env?.DEV);
-  if (isViteDev) return true;
-
-  if (typeof window !== 'undefined' && window.location?.hostname) {
-    const host = window.location.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host.startsWith('ais-dev-')
-    ) {
-      return true;
-    }
-  }
-
-  return false;
+  return import.meta.env?.DEV === true;
 }
 
 export function assertDevSandboxOnly(operationName: string): void {

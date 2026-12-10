@@ -10,6 +10,7 @@ import {
   resolveIndexCustodyState,
   type SearchCategory
 } from '../utils/inmateSearch';
+import { getFurStatusMetadata } from '../utils/furStateMachine';
 import { ModalBackButton } from './shared/ModalBackButton';
 import {
   Search,
@@ -62,6 +63,7 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
   const [searchTerm, setSearchTerm] = useState(initialSearchTerm);
   const [selectedFilterCategory, setSelectedFilterCategory] = useState<SearchCategory>('all');
   const [liveResults, setLiveResults] = useState<NationalInmateIndexItem[] | null>(null);
+  const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [storeTick, setStoreTick] = useState(0);
 
@@ -73,10 +75,12 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
     if (!apiActive) {
       setLiveResults(null);
       setSearchError(null);
+      setSearching(false);
       return;
     }
     let mounted = true;
     const timer = setTimeout(() => {
+      setSearching(true);
       setSearchError(null);
       fetchNationalIndexViaApi({
         q: searchTerm,
@@ -88,10 +92,14 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
         })
         .catch((err) => {
           if (mounted) {
+            setLiveResults(null);
             setSearchError(
               err instanceof Error ? err.message : 'Erro ao consultar o índice nacional no servidor.'
             );
           }
+        })
+        .finally(() => {
+          if (mounted) setSearching(false);
         });
     }, 200);
     return () => {
@@ -100,12 +108,14 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
     };
   }, [apiActive, searchTerm, selectedFilterCategory]);
 
-  // Motor de busca federado multi-critério (combina FURs em memória + Índice Nacional)
+  // Motor de busca federado multi-critério (combina FURs em memória + Índice Nacional em modo demo)
   const localFiltered = useMemo(() => {
     const mergedById = new Map<string, NationalInmateIndexItem>();
-    NATIONAL_INMATE_INDEX.forEach((item) => {
-      mergedById.set(item.inmateId, item);
-    });
+    if (!apiActive) {
+      NATIONAL_INMATE_INDEX.forEach((item) => {
+        mergedById.set(item.inmateId, item);
+      });
+    }
     pnapStore.getInmates().forEach((inm) => {
       const estList = pnapStore.getEstablishments(inm.provinceId);
       const estName =
@@ -121,9 +131,9 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
       custodyScope: 'ALL',
       limit: 60
     }).results;
-  }, [storeTick, searchTerm, selectedFilterCategory]);
+  }, [apiActive, storeTick, searchTerm, selectedFilterCategory]);
 
-  const filteredInmates = liveResults !== null ? liveResults : localFiltered;
+  const filteredInmates = apiActive && liveResults !== null ? liveResults : localFiltered;
 
   // Checar se o utilizador tem jurisdição direta ou é consulta transversal
   const isDirectJurisdiction = (inmate: NationalInmateIndexItem) => {
@@ -133,87 +143,90 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
   };
 
   return (
-    <div className="bg-[#0b192c] text-white rounded-3xl p-4 md:p-6 shadow-2xl border border-blue-900/50 max-w-4xl mx-auto w-full">
-      {/* Cabeçalho de Consulta Nacional */}
-      <div className="flex items-center justify-between pb-4 border-b border-blue-900/60 mb-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <div className="bg-blue-600 text-white p-2 rounded-xl">
-              <Search className="w-5 h-5" />
+    <div className="bg-[#0b192c] text-white rounded-3xl shadow-2xl border border-blue-900/50 max-w-4xl mx-auto w-full h-[92dvh] max-h-[92dvh] flex flex-col overflow-hidden">
+      {/* Cabeçalho Sticky Fixo no Topo */}
+      <div className="sticky top-0 z-20 bg-[#0b192c] border-b border-blue-900/60 px-4 pt-4 pb-3 md:px-6 md:pt-5 md:pb-3 shrink-0 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {onClose && <ModalBackButton onClick={onClose} label="Voltar" />}
+            <div className="bg-blue-600 text-white p-2 rounded-xl shrink-0 hidden sm:flex">
+              <Search className="w-4 h-4" />
             </div>
-            <div>
-              <h2 className="text-lg md:text-xl font-bold tracking-tight text-white">
-                Índice Nacional de Reclusos (PNAP)
+            <div className="min-w-0">
+              <h2 className="text-base md:text-lg font-bold tracking-tight text-white truncate">
+                Arquivo Nacional FUR
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="text-[11px] text-slate-400 truncate">
                 Consulta transversal federada · 21 Províncias (RDPA 2024)
               </p>
             </div>
           </div>
+
+          <div className="text-[11px] text-slate-300 bg-[#10233f] border border-blue-900/60 px-2.5 py-1 rounded-xl shrink-0 tabular-nums">
+            {searching ? 'A consultar...' : `${filteredInmates.length} registo(s)`}
+          </div>
         </div>
 
-        {onClose && <ModalBackButton onClick={onClose} label="Voltar" />}
-      </div>
-
-      {/* Caixa de Pesquisa Principal */}
-      <div className="relative mb-3">
-        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
-          <Search className="w-4 h-4 text-blue-400" />
+        {/* Caixa de Filtro Rápido */}
+        <div className="relative">
+          <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
+            <Search className="w-4 h-4 text-blue-400" />
+          </div>
+          <input
+            type="text"
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            placeholder="Filtro rápido: Nome, Matrícula, BI, Processo, Visitante, Parente, Telefone, Bairro, Cela..."
+            className="w-full bg-[#10233f] border border-blue-800/60 rounded-2xl pl-10 pr-16 py-2.5 text-sm text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+          {searchTerm && (
+            <button
+              type="button"
+              onClick={() => setSearchTerm('')}
+              className="absolute inset-y-0 right-0 pr-3 flex items-center text-xs text-slate-400 hover:text-white cursor-pointer"
+            >
+              Limpar
+            </button>
+          )}
         </div>
-        <input
-          type="text"
-          value={searchTerm}
-          onChange={(e) => setSearchTerm(e.target.value)}
-          placeholder="Pesquisar por Nome, Matrícula, BI, Processo, Visitante, Parente, Telefone, Bairro, Cela..."
-          className="w-full bg-[#10233f] border border-blue-800/60 rounded-2xl pl-10 pr-16 py-3 text-sm text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
-        />
-        {searchTerm && (
-          <button
-            type="button"
-            onClick={() => setSearchTerm('')}
-            className="absolute inset-y-0 right-0 pr-3 flex items-center text-xs text-slate-400 hover:text-white cursor-pointer"
-          >
-            Limpar
-          </button>
+
+        {/* Filtros Rápidos por Critério */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs scrollbar-none">
+          <span className="text-slate-400 flex items-center gap-1 pr-1 font-medium shrink-0">
+            <Filter className="w-3 h-3 text-blue-400" /> Filtro:
+          </span>
+          {SEARCH_CHIPS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setSelectedFilterCategory(item.id)}
+              className={`px-2.5 py-1 rounded-xl whitespace-nowrap transition-all font-medium cursor-pointer shrink-0 ${
+                selectedFilterCategory === item.id
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'bg-[#132847] text-slate-300 hover:bg-[#1a355d] border border-blue-900/50'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {searchError && (
+          <div className="bg-amber-950/70 border border-amber-700/60 text-amber-200 px-3 py-2 rounded-xl text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{searchError} (a apresentar índice local em cache)</span>
+          </div>
         )}
       </div>
 
-      {/* Filtros Rápidos por Critério */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-2 text-xs scrollbar-none mb-3">
-        <span className="text-slate-400 flex items-center gap-1 pr-1 font-medium">
-          <Filter className="w-3 h-3 text-blue-400" /> Filtro:
-        </span>
-        {SEARCH_CHIPS.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => setSelectedFilterCategory(item.id)}
-            className={`px-2.5 py-1 rounded-xl whitespace-nowrap transition-all font-medium cursor-pointer ${
-              selectedFilterCategory === item.id
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'bg-[#132847] text-slate-300 hover:bg-[#1a355d] border border-blue-900/50'
-            }`}
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
-
-      {searchError && (
-        <div className="mb-3 bg-amber-950/70 border border-amber-700/60 text-amber-200 px-3 py-2 rounded-xl text-xs flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{searchError} (a apresentar índice local em cache)</span>
-        </div>
-      )}
-
-      {/* Resultados da Busca */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between text-xs text-slate-400 px-1">
-          <span>{filteredInmates.length} recluso(s) localizado(s) no índice nacional</span>
-          {searchTerm && (
+      {/* Container Exclusivo de Scroll dos Cards Abaixo do Header */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 md:px-6 md:pb-6 space-y-3">
+        {searchTerm && (
+          <div className="flex items-center justify-between text-xs text-slate-400 px-1">
+            <span>{filteredInmates.length} recluso(s) localizado(s) no índice nacional</span>
             <span className="text-blue-400">Termo ativo: &quot;{searchTerm}&quot;</span>
-          )}
-        </div>
+          </div>
+        )}
 
         {filteredInmates.length === 0 ? (
           <div className="text-center py-10 bg-[#10233f] rounded-2xl border border-blue-900/40 p-6">
@@ -292,7 +305,9 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
                               : 'bg-purple-950 text-purple-300 border-purple-700'
                           }`}
                         >
-                          {custodyState}
+                          {custodyState === 'PRE_ADMISSAO'
+                            ? 'Pré-Admissão'
+                            : getFurStatusMetadata(custodyState).label}
                         </span>
                         {(custodyState === 'EM_PASSE_EXTRAPENAL' ||
                           custodyState === 'NAO_RETORNADO_PASSE') &&
@@ -332,22 +347,37 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
                           <span className="text-slate-400 font-mono"> · Proc. {inmate.processNumber}</span>
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
-                        <Home className="w-3 h-3 text-amber-400 shrink-0" />
-                        <span>Bairro: {inmate.neighborhood}</span>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
-                        <User className="w-3 h-3 text-slate-400 shrink-0" />
-                        <span>Parente: <strong className="text-slate-300">{inmate.parentName || 'N/D'}</strong></span>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
-                        <Phone className="w-3 h-3 text-slate-400 shrink-0" />
-                        <span>Contacto: {inmate.emergencyPhone || 'N/D'}</span>
-                      </div>
-                      {inmate.visitorKeywords && (
-                        <div className="text-[10px] text-emerald-300/80 truncate">
-                          Visitantes na FUR: {inmate.visitorKeywords}
-                        </div>
+                      {hasDirectAccess ? (
+                        <>
+                          <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
+                            <Home className="w-3 h-3 text-amber-400 shrink-0" />
+                            <span>Bairro: {inmate.neighborhood}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
+                            <User className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>Parente: <strong className="text-slate-300">{inmate.parentName || 'N/D'}</strong></span>
+                          </div>
+                          <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
+                            <Phone className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>Contacto: {inmate.emergencyPhone || 'N/D'}</span>
+                          </div>
+                          {inmate.visitorKeywords && (
+                            <div className="text-[10px] text-emerald-300/80 truncate">
+                              Visitantes na FUR: {inmate.visitorKeywords}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <div className="flex items-center gap-1.5 text-slate-500 text-[11px]">
+                            <Home className="w-3 h-3 text-slate-500 shrink-0" />
+                            <span>Bairro: Oculto (jurisdição externa)</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 text-slate-500 text-[11px]">
+                            <Phone className="w-3 h-3 text-slate-500 shrink-0" />
+                            <span>Contacto familiar: Protegido</span>
+                          </div>
+                        </>
                       )}
                     </div>
 
@@ -375,7 +405,9 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
                       <div className="space-y-1.5">
                         <div className="text-[10px] text-purple-300/80 flex items-center gap-1 bg-purple-950/40 p-1.5 rounded-lg border border-purple-800/30">
                           <Lock className="w-3 h-3 text-purple-400 shrink-0" />
-                          <span>Dossier clínico/disciplinar restrito à Comarca do {inmate.provinceName}.</span>
+                          <span>
+                            Dossier clínico/disciplinar, morada e contacto familiar restritos à Província de {inmate.provinceName}.
+                          </span>
                         </div>
                         {custodyState === 'FALECIDO' ? (
                           <div className="text-[10px] text-slate-300 bg-slate-900/90 border border-slate-700 px-3 py-2 rounded-xl text-center font-semibold">

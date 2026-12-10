@@ -105,6 +105,20 @@ export function canManagePenalControl(
   return canOperateEstablishment(user, provinceId, establishmentId);
 }
 
+export function canDecideDisciplinaryProcess(
+  user: PnapUser,
+  provinceId: string,
+  establishmentId: string
+): boolean {
+  const allowed: UserRole[] = [
+    'CENTRAL_ADMIN',
+    'PROVINCIAL_COMMAND',
+    'ESTABLISHMENT_DIRECTOR'
+  ];
+  if (!allowed.includes(user.assignments.role)) return false;
+  return canOperateEstablishment(user, provinceId, establishmentId);
+}
+
 export function canManageRehabilitation(
   user: PnapUser,
   provinceId: string,

@@ -438,10 +438,10 @@ export function canManageCourtRequestOficio(
   if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
     return { allowed: false, reason: 'Unidade fora da jurisdição.' };
   }
-  if (OPERATOR_ROLES.includes(role) || DIRECTOR_ROLES.includes(role)) {
-    return { allowed: true, reason: 'Controlo Penal / Direção autorizado a gerir Ofício ao Juiz.' };
+  if (OPERATOR_ROLES.includes(role) || DIRECTOR_ROLES.includes(role) || role === 'REHABILITATION') {
+    return { allowed: true, reason: 'Controlo Penal / Direção / Reabilitação autorizado a gerir Ofício ao Juiz.' };
   }
-  return { allowed: false, reason: 'Reservado à Direção / Controlo Penal.' };
+  return { allowed: false, reason: 'Reservado à Direção / Controlo Penal / Reabilitação.' };
 }
 
 /**
@@ -472,10 +472,10 @@ export function canCreateIndividualPlan(
   if (!matchesUnitScope(user, adm.provinceId, adm.establishmentId)) {
     return { allowed: false, reason: 'Unidade fora da jurisdição.' };
   }
-  if (role === 'REHABILITATION' || role === 'HEALTH_SPECIALIST') {
-    return { allowed: true, reason: 'Reabilitação + Psicologia autorizada a elaborar Plano Individual.' };
+  if (role === 'REHABILITATION' || role === 'HEALTH_SPECIALIST' || DIRECTOR_ROLES.includes(role)) {
+    return { allowed: true, reason: 'Reabilitação / Psicologia / Direção autorizada a elaborar Plano Individual.' };
   }
-  return { allowed: false, reason: 'Reservado à Reabilitação + Psicologia.' };
+  return { allowed: false, reason: 'Reservado à Reabilitação, Psicologia ou Direção.' };
 }
 
 /**

@@ -282,8 +282,12 @@ export function evaluateExitLicenseEligibility(
     estNameNormalized.includes('preparacao acelerada');
   const isMaxSecurityOrAccelerated = isMaxSecurityUnit || isAcceleratedPrep;
 
-  const activeSanctionDetail = (inmate.disciplinary?.activeSanction || '').trim() || undefined;
-  const hasActiveDisciplinarySanction = Boolean(activeSanctionDetail);
+  const privacaoSaidaUntil = inmate.disciplinary?.privacaoSaidaUntil?.slice(0, 10) || undefined;
+  const hasActivePrivacaoSaida = Boolean(privacaoSaidaUntil && privacaoSaidaUntil >= refDateIso);
+  const activeSanctionDetail =
+    (inmate.disciplinary?.activeSanction || '').trim() ||
+    (hasActivePrivacaoSaida ? `Privação de saída até ${privacaoSaidaUntil}` : undefined);
+  const hasActiveDisciplinarySanction = Boolean(activeSanctionDetail || hasActivePrivacaoSaida);
 
   const revocationBanUntil = inmate.licenseRevocationBanUntil?.slice(0, 10) || undefined;
   const hasRevocationBan = Boolean(
@@ -330,7 +334,10 @@ export function evaluateExitLicenseEligibility(
   }
 
   if (hasActiveDisciplinarySanction) {
-    const msg = `Sanção disciplinar ativa (${activeSanctionDetail}).`;
+    const msg =
+      hasActivePrivacaoSaida && privacaoSaidaUntil
+        ? `Sanção disciplinar ativa: Privação de saída vigente até ${privacaoSaidaUntil} (${activeSanctionDetail}).`
+        : `Sanção disciplinar ativa (${activeSanctionDetail}).`;
     ordinaryReasons.push(msg);
     prolongedReasons.push(msg);
   }

@@ -6,11 +6,17 @@ import type {
   AdmissionRecord,
   AdmissionSpecialMedicalCondition,
   AdmissionStateIssuance,
+  AgendaTimeWindow,
+  AtendimentoClinico,
   AuditLogEvent,
   DeathApparentCause,
   DeathRecordData,
   DefinitiveBlockCode,
   DetentionInterval,
+  DisciplinaryDocumentRef,
+  DisciplinaryReclusoHearing,
+  DisciplinarySanctionType,
+  DisciplinarySeverity,
   EscapeIncidentData,
   EstablishmentProfile,
   EscortRiskLevel,
@@ -23,6 +29,7 @@ import type {
   ExternalConductionType,
   ExternalConductionVehicle,
   HealthAlertSummary,
+  HealthOperationalCounters,
   HealthRecord,
   Inmate,
   InmateIncident,
@@ -30,25 +37,51 @@ import type {
   InmateVisit,
   InmateVisitor,
   InternalMovementType,
+  IsolationHealthTask,
+  JudicialCommunicationRecord,
+  JudicialCommunicationStatus,
+  JudicialCommunicationType,
   JudicialProcess,
   LegalStatus,
   LegalTransitionRecord,
+  MatriculaEnsinoFormacao,
+  MedidaCoacaoType,
+  ModalidadeEnsinoFormacao,
   MovementOperationCategory,
   MovementRecord,
   MovementType,
   NationalInmateIndexItem,
+  OperationalEvent,
+  OperationalEventAck,
+  OperationalEventCategory,
+  OperationalEventSourceModule,
+  ParecerReabilitacao,
+  ParecerReabilitacaoEstado,
+  PenalControlWorkspaceKpis,
+  PlanoIndividualReabilitacao,
   PnapCatalog,
   PnapUser,
+  Prescricao,
+  PreventiveSuspensionInterval,
   PrisonRegime,
   ProcessMilestoneTarget,
+  ProcessoDisciplinar,
   ProcessPhaseStatus,
+  ProcessRole,
   ProvinceId,
   ProvinceStatistics,
   PsychicStateClassification,
   RecaptureDocumentsBundle,
   RecaptureStructuredPayload,
+  RegistoTrabalhoOficina,
+  RehabilitationCrimeFamilyBucket,
+  RehabilitationWorkspaceKpis,
   ReleaseRecord,
   SentenceLiquidationRecalculation,
+  SolicitacaoSaidaMedica,
+  TipoAtendimentoClinico,
+  TipoEntidadeTrabalho,
+  TipoSolicitacaoSaidaMedica,
   TransferCheckInVerification,
   TransferDeterminingAuthority,
   TransferEscortPlan,
@@ -57,6 +90,7 @@ import type {
   TransferOriginCheckoutData,
   TransferRecord,
   TransferRouteIncident,
+  TriagemEntradaSaude,
   VisitRecord,
   VisitorRecord
 } from '../types/pnap';
@@ -86,12 +120,33 @@ export function isApiConfigured(): boolean {
   return getApiBaseUrl().length > 0;
 }
 
+type UnauthorizedListener = (message: string) => void;
+const unauthorizedListeners = new Set<UnauthorizedListener>();
+
+export function subscribeApiUnauthorized(listener: UnauthorizedListener): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function notifyUnauthorized(message: string) {
+  unauthorizedListeners.forEach((fn) => {
+    try {
+      fn(message);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
     method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
     body?: unknown;
     requireAuth?: boolean;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const baseUrl = getApiBaseUrl();
@@ -111,25 +166,49 @@ export async function apiRequest<T>(
   if (options.requireAuth !== false) {
     const token = await getFirebaseIdToken();
     if (!token) {
-      throw new ApiClientError(
-        401,
-        'FIREBASE_AUTH_REQUIRED',
-        'Autenticação Firebase obrigatória para operar com a API oficial.'
-      );
+      const msg = 'Sessão expirada ou autenticação Firebase necessária para operar com a API oficial.';
+      notifyUnauthorized(msg);
+      throw new ApiClientError(401, 'FIREBASE_AUTH_REQUIRED', msg);
     }
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const response = await fetch(`${baseUrl}${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined
-  });
+  const timeoutMs = options.timeoutMs ?? 15000;
+  const controller = new AbortController();
+  const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiClientError(
+        408,
+        'REQUEST_TIMEOUT',
+        'Tempo limite de resposta da API excedido. Verifique a ligação.'
+      );
+    }
+    throw new ApiClientError(
+      503,
+      'NETWORK_ERROR',
+      'Falha de rede ao contactar o servidor PNAP.'
+    );
+  } finally {
+    clearTimeout(timeoutHandle);
+  }
 
   const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
     const code = typeof payload.error === 'string' ? payload.error : `HTTP_${response.status}`;
     const message = typeof payload.message === 'string' ? payload.message : code;
+    if (response.status === 401) {
+      notifyUnauthorized('Sessão oficial expirada ou inválida. Autentique-se novamente.');
+    }
     throw new ApiClientError(response.status, code, message, payload.details);
   }
 
@@ -439,7 +518,14 @@ export async function recordAdmissionPsychRehabViaApi(
         mode: 'REHABILITATION';
         familyEnvironment: string;
         effectiveEducation: string;
+        leituraEscrita?: 'DOMINA' | 'ELEMENTAR' | 'ANALFABETO';
+        profissaoAnterior?: string;
         workAptitude: string;
+        aptidoes?: string[];
+        contactosFamiliares?: string;
+        necessidadesEscolares?: string;
+        necessidadesLaborais?: string;
+        familiaDelitiva?: RehabilitationCrimeFamilyBucket;
         socioEconomicStatus: string;
         internalConflictsOrCoDefendants?: string;
         observationPavilion30DaysConfirmed: boolean;
@@ -448,12 +534,19 @@ export async function recordAdmissionPsychRehabViaApi(
         isPregnant8thMonth?: boolean;
         hasChildUnder3Years?: boolean;
         mandatorySeparationsApplied?: string[];
+        operationId?: string;
+        expectedVersion?: number;
       }
 ) {
-  return apiRequest<{ success: boolean; admission: AdmissionRecord; inmate: Inmate }>(
-    `/api/pnap/admissions/${encodeURIComponent(admissionId)}/psych-rehab`,
-    { method: 'POST', body: payload }
-  );
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/admissions/${encodeURIComponent(admissionId)}/psych-rehab`, {
+    method: 'POST',
+    body: payload
+  });
 }
 
 export async function manageAdmissionCourtOficioViaApi(
@@ -462,12 +555,26 @@ export async function manageAdmissionCourtOficioViaApi(
     action: 'SEND_OFICIO' | 'REITERATE_15D' | 'RECORD_RESPONSE';
     oficioNumber?: string;
     courtConfirmationNotes?: string;
+    enviadoDiretorProvincial?: boolean;
+    diretorProvincialRef?: string;
+    enviadoDelegadoMinint?: boolean;
+    delegadoMinintRef?: string;
+    copiaDiretorGeral?: boolean;
+    copiaDiretorGeralRef?: string;
+    observacoes?: string;
+    operationId?: string;
+    expectedVersion?: number;
   }
 ) {
-  return apiRequest<{ success: boolean; admission: AdmissionRecord; inmate: Inmate }>(
-    `/api/pnap/admissions/${encodeURIComponent(admissionId)}/court-oficio`,
-    { method: 'POST', body: payload }
-  );
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/admissions/${encodeURIComponent(admissionId)}/court-oficio`, {
+    method: 'POST',
+    body: payload
+  });
 }
 
 export async function signObservationConclusionActViaApi(
@@ -478,12 +585,19 @@ export async function signObservationConclusionActViaApi(
     signedByInmate: boolean;
     sentToProvincialDirectorate: boolean;
     provincialDispatchRef?: string;
+    operationId?: string;
+    expectedVersion?: number;
   }
 ) {
-  return apiRequest<{ success: boolean; admission: AdmissionRecord; inmate: Inmate }>(
-    `/api/pnap/admissions/${encodeURIComponent(admissionId)}/observation-act`,
-    { method: 'POST', body: payload }
-  );
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/admissions/${encodeURIComponent(admissionId)}/observation-act`, {
+    method: 'POST',
+    body: payload
+  });
 }
 
 export async function createAdmissionIndividualPlanViaApi(
@@ -495,12 +609,19 @@ export async function createAdmissionIndividualPlanViaApi(
     trainingActivities: string;
     leisureOccupation: string;
     inmateSignedOrFingerprint: boolean;
+    operationId?: string;
+    expectedVersion?: number;
   }
 ) {
-  return apiRequest<{ success: boolean; admission: AdmissionRecord; inmate: Inmate }>(
-    `/api/pnap/admissions/${encodeURIComponent(admissionId)}/individual-plan`,
-    { method: 'POST', body: payload }
-  );
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/admissions/${encodeURIComponent(admissionId)}/individual-plan`, {
+    method: 'POST',
+    body: payload
+  });
 }
 
 export async function fetchReleasesViaApi() {
@@ -818,14 +939,27 @@ export async function addJudicialProcessViaApi(
     judgeName?: string;
     crimeCategory: string;
     penalCodeArticle?: string;
-    legalStatus?: JudicialProcess['legalStatus'];
+    legalStatus?: Exclude<LegalStatus, 'EXTINTO'>;
+    processRole?: ProcessRole;
+    medidaCoacao?: MedidaCoacaoType;
+    detentionTitleRef?: string;
     processPhaseStatus?: ProcessPhaseStatus;
     initialDetentionDate?: string;
     especialComplexidade?: boolean;
     maxAbstractPenaltyYears?: number;
     complexityDispatchRef?: string;
+    acrescimo4Meses?: boolean;
+    acrescimo4MesesDispatchRef?: string;
+    suspensaoPreventivaIntervals?: PreventiveSuspensionInterval[];
     crimeInadmissivelLc?: boolean;
     crimeGraveTwoThirds?: boolean;
+    jaBeneficiouLcAntes?: boolean;
+    reincidente?: boolean;
+    hasPendingAppeal?: boolean;
+    sentenceAcordaoNumber?: string;
+    sentenceDate?: string;
+    transitDate?: string;
+    guiaExecucaoRef?: string;
     totalSentenceYears?: number;
     totalSentenceMonths?: number;
     totalSentenceDays?: number;
@@ -833,11 +967,13 @@ export async function addJudicialProcessViaApi(
     detractionIntervals?: DetentionInterval[];
     diasPerdao?: number;
     startDate?: string;
+    operationId?: string;
     expectedVersion?: number;
   }
 ) {
   return apiRequest<{
     success: boolean;
+    idempotentReplay?: boolean;
     process: JudicialProcess;
     inmate: Inmate;
   }>(`/api/pnap/inmates/${inmateId}/processes`, { method: 'POST', body: payload });
@@ -867,17 +1003,30 @@ export async function advanceProcessPhaseViaApi(
   processId: string,
   payload: {
     targetMilestone?: ProcessMilestoneTarget;
+    legalStatus?: 'DETIDO' | 'PREVENTIVO' | 'RECORRENTE';
+    processRole?: ProcessRole;
+    medidaCoacao?: MedidaCoacaoType;
     maintenanceDispatchRef?: string;
     excessJudgeDecisionRef?: string;
     excessOficioRef?: string;
     especialComplexidade?: boolean;
     maxAbstractPenaltyYears?: number;
     complexityDispatchRef?: string;
+    acrescimo4Meses?: boolean;
+    acrescimo4MesesDispatchRef?: string;
+    addSuspensionInterval?: PreventiveSuspensionInterval;
+    closeSuspensionStartDate?: string;
+    closeSuspensionEndDate?: string;
+    initialDetentionDate?: string;
+    motivoAlteracao?: string;
+    documentoSuporteRef?: string;
+    operationId?: string;
     expectedVersion?: number;
   }
 ) {
   return apiRequest<{
     success: boolean;
+    idempotentReplay?: boolean;
     inmate: Inmate;
     process: JudicialProcess;
     message: string;
@@ -896,12 +1045,17 @@ export async function applySentenceAdjustmentViaApi(
     detractionInterval?: DetentionInterval;
     crimeInadmissivelLc?: boolean;
     crimeGraveTwoThirds?: boolean;
+    jaBeneficiouLcAntes?: boolean;
+    reincidente?: boolean;
     dispatchRef: string;
+    motivoAlteracao?: string;
+    operationId?: string;
     expectedVersion?: number;
   }
 ) {
   return apiRequest<{
     success: boolean;
+    idempotentReplay?: boolean;
     inmate: Inmate;
     process: JudicialProcess;
     message: string;
@@ -1369,6 +1523,42 @@ export async function cancelExternalConductionViaApi(
   });
 }
 
+// --- AGENDA OPERACIONAL UNIFICADA (READ-ONLY AGREGADA) ---
+
+export async function fetchOperationalAgendaEventsViaApi(params?: {
+  provinceId?: ProvinceId;
+  window?: AgendaTimeWindow;
+  category?: OperationalEventCategory | 'ALL';
+}) {
+  const qs = new URLSearchParams();
+  if (params?.provinceId) qs.set('provinceId', params.provinceId);
+  if (params?.window) qs.set('window', params.window);
+  if (params?.category && params.category !== 'ALL') qs.set('category', params.category);
+  const query = qs.toString();
+  return apiRequest<{ events: OperationalEvent[] }>(
+    `/api/pnap/agenda/events${query ? `?${query}` : ''}`
+  );
+}
+
+export async function acknowledgeOperationalEventViaApi(payload: {
+  eventId: string;
+  sourceModule: OperationalEventSourceModule;
+  sourceRecordId: string;
+  furId?: string;
+  provinceId?: ProvinceId;
+  establishmentId?: string;
+  actionNote: string;
+}) {
+  return apiRequest<{
+    success: boolean;
+    eventId: string;
+    ackBy: OperationalEventAck;
+  }>('/api/pnap/agenda/ack', {
+    method: 'POST',
+    body: payload
+  });
+}
+
 // --- MÓDULOS SETORIAIS (FASE 3: SAÚDE, REABILITAÇÃO, INCIDENTES, VISITAS, CATÁLOGOS) ---
 
 export async function fetchHealthRecordsViaApi(inmateId: string) {
@@ -1462,6 +1652,160 @@ export async function registerIncidentViaApi(
     incident: InmateIncident;
     inmate: Inmate;
   }>(`/api/pnap/inmates/${inmateId}/incidents`, { method: 'POST', body: payload });
+}
+
+export async function fetchDisciplinaryCasesViaApi(params?: {
+  provinceId?: ProvinceId;
+  furId?: string;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.provinceId) qs.set('provinceId', params.provinceId);
+  if (params?.furId) qs.set('furId', params.furId);
+  const query = qs.toString();
+  return apiRequest<{ cases: ProcessoDisciplinar[] }>(
+    `/api/pnap/disciplinary${query ? `?${query}` : ''}`
+  );
+}
+
+export async function createDisciplinaryCaseViaApi(payload: {
+  furId: string;
+  ocorrenciaId?: string;
+  gravidade: DisciplinarySeverity;
+  descricaoFatos: string;
+  dataFatos?: string;
+  localFatos: string;
+  testemunhas?: Array<{ nome: string; vinculo?: 'AGENTE' | 'RECLUSO' | 'TERCEIRO'; declaracao: string }>;
+  meiosApreendidos?: string[];
+  dispensaProcessoFormalAdmoestacao?: boolean;
+  despachoAdmoestacaoSumaria?: string;
+  expectedVersion?: number;
+}) {
+  return apiRequest<{ success: boolean; processo: ProcessoDisciplinar; inmate: Inmate }>(
+    '/api/pnap/disciplinary',
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function instructDisciplinaryCaseViaApi(
+  caseId: string,
+  payload: {
+    advanceTo?: 'INSTRUCAO_DEFESA' | 'AGUARDANDO_DECISAO';
+    addWitness?: { nome: string; vinculo?: 'AGENTE' | 'RECLUSO' | 'TERCEIRO'; declaracao: string };
+    addMeioApreendido?: string;
+    addDocument?: { titulo: string; tipo: DisciplinaryDocumentRef['tipo']; ref: string };
+    audicaoRecluso?: {
+      modalidade: DisciplinaryReclusoHearing['modalidade'];
+      declaracaoTexto: string;
+      assinadoRecluso: boolean;
+      testemunhaRecusa?: string;
+      docRef?: string;
+    };
+    motivo?: string;
+  }
+) {
+  return apiRequest<{ success: boolean; processo: ProcessoDisciplinar }>(
+    `/api/pnap/disciplinary/${encodeURIComponent(caseId)}/instruct`,
+    { method: 'PATCH', body: payload }
+  );
+}
+
+export async function decideDisciplinaryCaseViaApi(
+  caseId: string,
+  payload: {
+    resultado: 'ARQUIVADO' | 'SANCIONADO';
+    despachoDiretor: string;
+    fundamentacao: string;
+    sancaoTipo?: DisciplinarySanctionType;
+    sancaoDuracaoDias?: number;
+    comunicadaAoRecluso: boolean;
+    comunicacaoDocRef?: string;
+    recusaAssinaturaComunicacao?: boolean;
+    medidaCautelar?: boolean;
+    medidaCautelarJustificacao?: string;
+  }
+) {
+  return apiRequest<{ success: boolean; processo: ProcessoDisciplinar; inmate: Inmate }>(
+    `/api/pnap/disciplinary/${encodeURIComponent(caseId)}/decide`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function appealDisciplinaryCaseViaApi(
+  caseId: string,
+  payload: {
+    action: 'INTERPOR' | 'DECIDIR';
+    fundamentacao?: string;
+    docRef?: string;
+    decisaoRecurso?: 'IMPROCEDENTE' | 'PROVIDO_REVOGADO' | 'PROVIDO_ATENUADO';
+    novaSancaoTipo?: DisciplinarySanctionType;
+    novaDuracaoDias?: number;
+  }
+) {
+  return apiRequest<{ success: boolean; processo: ProcessoDisciplinar; inmate: Inmate }>(
+    `/api/pnap/disciplinary/${encodeURIComponent(caseId)}/appeal`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function startDisciplinaryExecutionViaApi(
+  caseId: string,
+  payload?: {
+    targetPavilionId?: string;
+    targetBlockId?: string;
+    targetCellId?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    processo: ProcessoDisciplinar;
+    inmate: Inmate;
+    isolationHealthTasksCount: number;
+  }>(`/api/pnap/disciplinary/${encodeURIComponent(caseId)}/start-execution`, {
+    method: 'POST',
+    body: payload || {}
+  });
+}
+
+export async function completeDisciplinaryExecutionViaApi(
+  caseId: string,
+  payload: {
+    motivoSaida: string;
+    returnPavilionId?: string;
+    returnBlockId?: string;
+    returnCellId?: string;
+  }
+) {
+  return apiRequest<{ success: boolean; processo: ProcessoDisciplinar; inmate: Inmate }>(
+    `/api/pnap/disciplinary/${encodeURIComponent(caseId)}/complete-execution`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function fetchIsolationHealthTasksViaApi(params?: {
+  furId?: string;
+  processoId?: string;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.furId) qs.set('furId', params.furId);
+  if (params?.processoId) qs.set('processoId', params.processoId);
+  const query = qs.toString();
+  return apiRequest<{ tasks: IsolationHealthTask[] }>(
+    `/api/pnap/disciplinary/health-tasks${query ? `?${query}` : ''}`
+  );
+}
+
+export async function recordIsolationHealthTaskViaApi(
+  taskId: string,
+  payload: {
+    tipoAssistencia: 'AVALIACAO_MEDICA' | 'MEDICACAO' | 'AMBOS';
+    medicacaoAdministrada?: string;
+    observacaoClinica?: string;
+  }
+) {
+  return apiRequest<{ success: boolean; task: IsolationHealthTask }>(
+    `/api/pnap/disciplinary/health-tasks/${encodeURIComponent(taskId)}/complete`,
+    { method: 'POST', body: payload }
+  );
 }
 
 export async function registerInmateVisitorViaApi(
@@ -1718,3 +2062,455 @@ export async function revokeUserSessionsViaApi(uid: string) {
   );
 }
 
+// --- MÓDULO SAÚDE OPERACIONAL & ESCOLTA MÉDICA ---
+
+export async function assignEscortExternalConductionViaApi(
+  conducaoId: string,
+  payload: {
+    chefeEscoltaId: string;
+    chefeEscoltaName: string;
+    agentesEscoltaIds: string[];
+    agentesEscoltaNames?: string[];
+    viaturas: ExternalConductionVehicle[];
+    armamentoEquipamento?: ExternalConductionEquipment;
+    nivelRiscoEscolta?: EscortRiskLevel;
+    dataHoraSaidaPrevista?: string;
+    dataHoraRetornoPrevista?: string;
+  }
+) {
+  return apiRequest<{ success: boolean; conduction: ExternalConductionRecord }>(
+    `/api/pnap/conducoes-externas/${encodeURIComponent(conducaoId)}/assign-escort`,
+    { method: 'PATCH', body: payload }
+  );
+}
+
+export async function fetchHealthOperationalCountersViaApi(provinceId?: ProvinceId) {
+  const qs = provinceId ? `?provinceId=${encodeURIComponent(provinceId)}` : '';
+  return apiRequest<{ counters: HealthOperationalCounters }>(
+    `/api/pnap/health/operational-counters${qs}`
+  );
+}
+
+export interface HealthWorkspaceApiResponse {
+  triagens72h: TriagemEntradaSaude[];
+  isolationTasks: IsolationHealthTask[];
+  atendimentos: AtendimentoClinico[];
+  prescricoes: Prescricao[];
+  saidasMedicas: SolicitacaoSaidaMedica[];
+  pendingDeaths: ReleaseRecord[];
+  counters: HealthOperationalCounters;
+}
+
+export async function fetchHealthWorkspaceViaApi(provinceId?: ProvinceId) {
+  const qs = provinceId ? `?provinceId=${encodeURIComponent(provinceId)}` : '';
+  return apiRequest<HealthWorkspaceApiResponse>(`/api/pnap/health/workspace${qs}`);
+}
+
+export async function completeHealthTriage72hViaApi(
+  triageId: string,
+  payload: {
+    furId?: string;
+    admissionId?: string;
+    sinaisVitais: TriagemEntradaSaude['sinaisVitais'];
+    lesoesEntrada: TriagemEntradaSaude['lesoesEntrada'];
+    doencasCronicas?: string[];
+    doencasTransmissiveis?: string[];
+    grupoSanguineo?: string;
+    alertaContagio?: boolean;
+    gestanteMes?: number;
+    restricaoCela?: string;
+    riscoSuicidio?: boolean;
+    mobilidadeReduzida?: boolean;
+    alergias?: string[];
+    dietas?: string[];
+    triageOutcome?: HealthRecord['triageOutcome'];
+    observacoesClinicas?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    triage: TriagemEntradaSaude;
+    healthRecord: HealthRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/health/triagens/${encodeURIComponent(triageId)}/complete`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function createHealthConsultationViaApi(payload: {
+  furId: string;
+  tipoAtendimento: TipoAtendimentoClinico;
+  queixa: string;
+  exameObjetivo: string;
+  diagnostico: string;
+  conduta?: string;
+  alertaContagio?: boolean;
+  gestanteMes?: number;
+  restricaoCela?: string;
+  regimeInternamento?: 'AMBULATORIO' | 'ENFERMARIA' | 'HOSPITAL_EXTERNO';
+  prescricoes?: Array<{
+    medicamento: string;
+    dosagem: string;
+    posologia: string;
+    duracaoDias: number;
+    viaAdministracao?: string;
+  }>;
+}) {
+  return apiRequest<{
+    success: boolean;
+    atendimento: AtendimentoClinico;
+    prescricoes: Prescricao[];
+    healthRecord: HealthRecord;
+    inmate: Inmate;
+  }>('/api/pnap/health/atendimentos', {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function dispensePrescriptionViaApi(
+  prescricaoId: string,
+  payload: {
+    farmaciaEstado: 'DISPENSADA_PARCIAL' | 'DISPENSADA_TOTAL' | 'SUSPENSA';
+    loteFarmacia?: string;
+    quantidadeDispensada?: string;
+  }
+) {
+  return apiRequest<{ success: boolean; prescricao: Prescricao }>(
+    `/api/pnap/health/prescricoes/${encodeURIComponent(prescricaoId)}/dispense`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function createMedicalExitRequestViaApi(payload: {
+  furId: string;
+  tipoSolicitacao: TipoSolicitacaoSaidaMedica;
+  urgencia: boolean;
+  especialidade?: string;
+  unidadeHospitalarDestino: string;
+  justificativaClinica: string;
+  guiaMedicaRef?: string;
+  dataHoraSugerida?: string;
+  retornoPrevisto?: string;
+}) {
+  return apiRequest<{
+    success: boolean;
+    solicitacao: SolicitacaoSaidaMedica;
+    conduction: ExternalConductionRecord;
+  }>('/api/pnap/health/saidas-medicas', {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function registerHealthDeathCertificateViaApi(payload: {
+  furId: string;
+  apparentCause: DeathApparentCause;
+  deathDateTime: string;
+  deathLocationType: 'ESTABELECIMENTO_PRISIONAL' | 'HOSPITAL_EXTERNO';
+  deathLocationDetail: string;
+  attestingDoctorName: string;
+  attestingDoctorOrderNumber: string;
+  healthUnitName: string;
+  deathCertificateNumber: string;
+  prolongedHospitalNaturalDeathConfirmed?: boolean;
+  autopsyDispatchedRef?: string;
+  notes?: string;
+}) {
+  return apiRequest<{
+    success: boolean;
+    release: ReleaseRecord;
+    inmate?: Inmate;
+  }>('/api/pnap/health/deaths', {
+    method: 'POST',
+    body: payload
+  });
+}
+
+// --- MÓDULO REABILITAÇÃO INTEGRADO NA FUR ---
+
+export interface RehabilitationWorkspaceApiResponse {
+  plans: PlanoIndividualReabilitacao[];
+  educations: MatriculaEnsinoFormacao[];
+  works: RegistoTrabalhoOficina[];
+  opinions: ParecerReabilitacao[];
+  kpis: RehabilitationWorkspaceKpis;
+}
+
+export async function fetchRehabilitationWorkspaceViaApi(provinceId?: ProvinceId) {
+  const qs = provinceId ? `?provinceId=${encodeURIComponent(provinceId)}` : '';
+  return apiRequest<RehabilitationWorkspaceApiResponse>(
+    `/api/pnap/rehabilitation/workspace${qs}`
+  );
+}
+
+export async function proposeObservationExtensionViaApi(
+  admissionId: string,
+  payload: {
+    diasAdicionais: number;
+    motivo: string;
+    propostaDocRef?: string;
+    operationId?: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/rehabilitation/observation/${encodeURIComponent(admissionId)}/propose-extension`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function authorizeObservationExtensionViaApi(
+  admissionId: string,
+  payload: {
+    aprovar: boolean;
+    despachoSpRef?: string;
+    decisaoNotas?: string;
+    operationId?: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+  }>(`/api/pnap/rehabilitation/observation/${encodeURIComponent(admissionId)}/authorize-extension`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function upsertRehabPlanViaApi(payload: {
+  planId?: string;
+  furId: string;
+  internamentoId?: string;
+  estado?: 'RASCUNHO' | 'ATIVO' | 'REVISAO' | 'CONCLUIDO';
+  regimeProposto: PrisonRegime;
+  trabalho: string;
+  formacao: string;
+  escolaridade: string;
+  atividadesFormativas: string;
+  temposLivres: string;
+  necessidadesEspeciais?: string;
+  medidasFlexibilidade?: string;
+  assinaturaOuDigitalRecluso: boolean;
+  responsaveisTecnicos?: string[];
+  proximaRevisaoAt?: string;
+  motivoAlteracao?: string;
+  operationId?: string;
+  expectedVersion?: number;
+}) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    plan: PlanoIndividualReabilitacao;
+    inmate: Inmate;
+    admission?: AdmissionRecord;
+  }>('/api/pnap/rehabilitation/plans', { method: 'POST', body: payload });
+}
+
+export async function upsertRehabEducationViaApi(payload: {
+  educationId?: string;
+  furId: string;
+  internamentoId?: string;
+  modalidade: ModalidadeEnsinoFormacao;
+  curso: string;
+  instituicaoFormador: string;
+  dataInicio: string;
+  dataFimPrevista?: string;
+  dataFimEfetiva?: string;
+  frequencia: string;
+  assiduidadePercent: number;
+  avaliacao?: string;
+  aproveitamento?: 'APROVADO' | 'EM_CURSO' | 'REPROVADO' | 'DESISTENCIA';
+  certificacao?: string;
+  estado?: 'ATIVA' | 'CONCLUIDA' | 'INTERROMPIDA';
+  proximaAvaliacaoAt?: string;
+  leituraEscrita?: 'DOMINA' | 'ELEMENTAR' | 'ANALFABETO';
+  operationId?: string;
+  expectedVersion?: number;
+}) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    education: MatriculaEnsinoFormacao;
+    inmate: Inmate;
+  }>('/api/pnap/rehabilitation/education', { method: 'POST', body: payload });
+}
+
+export async function upsertRehabWorkViaApi(payload: {
+  workId?: string;
+  furId: string;
+  internamentoId?: string;
+  atividade: string;
+  entidade: string;
+  tipoEntidade: TipoEntidadeTrabalho;
+  local: string;
+  tipoTrabalho: 'OFICINA_EP' | 'SERVICOS_INTERNOS' | 'AGROPECUARIA' | 'EXTERNO_PROTOCOLADO';
+  aptidaoFisicoMental: 'APTO' | 'APTO_COM_ADAPTACAO' | 'INAPTO_TEMPORARIO';
+  consentimentoExpresso?: boolean;
+  consentimentoDocRef?: string;
+  horario: string;
+  assiduidadePercent: number;
+  producao?: string;
+  remuneracaoPeculio: number;
+  acidentes?: string;
+  avaliacao?: string;
+  dataInicio: string;
+  dataFim?: string;
+  proximaAvaliacaoAt?: string;
+  estado?: 'ATIVO' | 'CONCLUIDO' | 'SUSPENSO';
+  operationId?: string;
+  expectedVersion?: number;
+}) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    work: RegistoTrabalhoOficina;
+    inmate: Inmate;
+  }>('/api/pnap/rehabilitation/work', { method: 'POST', body: payload });
+}
+
+export async function upsertRehabOpinionViaApi(payload: {
+  opinionId?: string;
+  furId: string;
+  internamentoId?: string;
+  finalidade?: 'GERAL' | 'REGIME' | 'LICENCA_SAIDA' | 'LIBERDADE_CONDICIONAL';
+  evolucao: string;
+  escolaridadeFormacao: string;
+  participacao: string;
+  assiduidade: string;
+  aproveitamento: string;
+  trabalho: string;
+  comportamento: string;
+  ambienteFamiliar: string;
+  recomendacoes: string;
+  anexos?: string[];
+  estado?: ParecerReabilitacaoEstado;
+  operationId?: string;
+  expectedVersion?: number;
+}) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    opinion: ParecerReabilitacao;
+    inmate: Inmate;
+  }>('/api/pnap/rehabilitation/opinions', { method: 'POST', body: payload });
+}
+
+// --- MÓDULO CONTROLO PENAL ---
+
+export async function fetchPenalControlWorkspaceViaApi(
+  provinceId?: ProvinceId,
+  lcPrepWindowDays?: number
+) {
+  const qs = new URLSearchParams();
+  if (provinceId) qs.set('provinceId', provinceId);
+  if (lcPrepWindowDays !== undefined) qs.set('lcPrepWindowDays', String(lcPrepWindowDays));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiRequest<{
+    inmates: Inmate[];
+    processesByInmate: Record<string, JudicialProcess[]>;
+    communications: JudicialCommunicationRecord[];
+    rehabOpinions: ParecerReabilitacao[];
+    kpis: PenalControlWorkspaceKpis;
+    lcPrepWindowDays: number;
+  }>(`/api/pnap/penal-control/workspace${suffix}`);
+}
+
+export async function recordJudicialDecisionViaApi(
+  inmateId: string,
+  processId: string,
+  payload: {
+    decisionType:
+      | 'SENTENCA_1A'
+      | 'RECURSO'
+      | 'TRANSITO'
+      | 'INDULTO_PERDAO'
+      | 'MANDADO'
+      | 'LC_CONSENTIMENTO'
+      | 'LC_DECISAO'
+      | 'REVOGACAO_LC';
+    referenceDoc: string;
+    courtOrAuthority?: string;
+    decisionDate?: string;
+    reason: string;
+    hasPendingAppeal?: boolean;
+    totalSentenceYears?: number;
+    totalSentenceMonths?: number;
+    totalSentenceDays?: number;
+    guiaExecucaoRef?: string;
+    addPerdaoDays?: number;
+    consentimentoReclusoLc?: boolean;
+    lcDecisionEstado?: 'PENDENTE' | 'CONCEDIDA' | 'NEGADA' | 'REVOGADA';
+    paroleExitDate?: string;
+    revokedAt?: string;
+    operationId?: string;
+    expectedVersion?: number;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    inmate: Inmate;
+    process: JudicialProcess;
+    message: string;
+  }>(
+    `/api/pnap/inmates/${encodeURIComponent(inmateId)}/processes/${encodeURIComponent(processId)}/decisions`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function registerJudicialCommunicationViaApi(
+  inmateId: string,
+  processId: string,
+  payload: {
+    documentType: JudicialCommunicationType;
+    recipientEntity: string;
+    issuingEntity?: string;
+    protocolNumber?: string;
+    summary: string;
+    legalBasis?: string;
+    sentAt?: string;
+    receiptProofRef?: string;
+    status?: JudicialCommunicationStatus;
+    operationId?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    communication: JudicialCommunicationRecord;
+  }>(
+    `/api/pnap/inmates/${encodeURIComponent(inmateId)}/processes/${encodeURIComponent(processId)}/communications`,
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function updateJudicialCommunicationStatusViaApi(
+  commId: string,
+  payload: {
+    status: JudicialCommunicationStatus;
+    sentAt?: string;
+    receiptConfirmedAt?: string;
+    receiptProofRef?: string;
+    expectedVersion?: number;
+    operationId?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    communication: JudicialCommunicationRecord;
+  }>(`/api/pnap/penal-control/communications/${encodeURIComponent(commId)}`, {
+    method: 'PATCH',
+    body: payload
+  });
+}

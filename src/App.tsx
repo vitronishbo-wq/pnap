@@ -4,16 +4,22 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { UserCheck, LogIn, LogOut } from 'lucide-react';
+import { UserCheck, LogIn, LogOut, AlertTriangle, RefreshCw } from 'lucide-react';
 import { onAuthStateChanged, type User as FirebaseAuthUser } from 'firebase/auth';
-import { ProvinceId, Inmate, NationalInmateIndexItem } from './types/pnap';
+import { ProvinceId, Inmate, NationalInmateIndexItem, OperationalEvent } from './types/pnap';
 import {
   MOCK_USERS,
   PROVINCES_DATA,
   buildProvincialCommandUser
 } from './data/mockPnapData';
 import { pnapStore } from './services/pnapStore';
-import { auth, signInWithGoogle, signOutFirebase, fetchAuthenticatedPnapUser } from './firebase';
+import {
+  auth,
+  signInWithGoogle,
+  signOutFirebase,
+  fetchAuthenticatedPnapUser,
+  formatFirebaseAuthError
+} from './firebase';
 import {
   fetchAdminOverviewViaApi,
   fetchApiProvinceStats,
@@ -22,6 +28,7 @@ import {
   fetchProvinceEstablishmentsViaApi,
   fetchProvinceInmatesViaApi,
   isApiConfigured,
+  subscribeApiUnauthorized,
   type AdminOverviewResponse
 } from './services/apiClient';
 import {
@@ -95,10 +102,34 @@ export default function App() {
   const [transferTargetInmate, setTransferTargetInmate] = useState<NationalInmateIndexItem | null>(null);
   const [fullSearchInitialQuery, setFullSearchInitialQuery] = useState('');
   const [modalReturnTo, setModalReturnTo] = useState<'movimentacao' | 'consultar' | null>(null);
+  const [movimentacaoInitialPanel, setMovimentacaoInitialPanel] = useState<
+    'ledger' | 'external_escort'
+  >('ledger');
+  const [initialDisciplinaryCaseId, setInitialDisciplinaryCaseId] = useState<string | undefined>(undefined);
+  const [initialRehabContext, setInitialRehabContext] = useState<
+    | {
+        tab?: 'OBSERVACAO' | 'PLANOS' | 'ENSINO' | 'TRABALHO' | 'PARECERES';
+        recordId?: string;
+        furId?: string;
+      }
+    | undefined
+  >(undefined);
+  const [initialPenalContext, setInitialPenalContext] = useState<
+    | {
+        tab?: 'PREVENTIVOS' | 'EXECUCAO_LC' | 'RECURSOS_MANDADOS' | 'COMUNICACOES';
+        recordId?: string;
+        furId?: string;
+      }
+    | undefined
+  >(undefined);
   const [, setStoreTick] = useState(0);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseAuthUser | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+  const [sessionAlert, setSessionAlert] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncingProvince, setSyncingProvince] = useState(false);
+  const [syncRetryNonce, setSyncRetryNonce] = useState(0);
 
   // Fase 2: Sessão Administrativa Verificada & Visão Nacional Real
   const [verifiedAdminSession, setVerifiedAdminSession] = useState<VerifiedAdminSession | null>(null);
@@ -157,13 +188,22 @@ export default function App() {
   }, [selectedInmateForDossier, activeModal, modalReturnTo, operationalView, activeArea]);
 
   useEffect(() => {
+    return subscribeApiUnauthorized((msg) => {
+      setIsOfficialSession(false);
+      setSessionAlert(msg);
+    });
+  }, []);
+
+  useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (!user) {
         setIsOfficialSession(false);
         setVerifiedAdminSession(null);
         setAdminOverview(null);
+        setSyncError(null);
         setActiveArea('operational');
+        pnapStore.restoreDemoStats();
         setCurrentUser((prev) =>
           prev.assignments.role === 'CENTRAL_ADMIN'
             ? buildProvincialCommandUser(selectedProvinceId)
@@ -185,6 +225,7 @@ export default function App() {
           : await fetchAuthenticatedPnapUser(user.uid);
         if (officialUser) {
           setIsOfficialSession(true);
+          setSessionAlert(null);
           setCurrentUser(officialUser);
           if (!canEnterAdminPanel(officialUser.assignments.role)) {
             setVerifiedAdminSession(null);
@@ -196,9 +237,17 @@ export default function App() {
           ) {
             setSelectedProvinceId(officialUser.assignments.assignedProvinceId as ProvinceId);
           }
+        } else {
+          setIsOfficialSession(false);
+          setSessionAlert(
+            'Conta Google autenticada sem perfil oficial ativo em pnap_users. A operar em modo de demonstração.'
+          );
         }
       } catch {
         setIsOfficialSession(false);
+        setSessionAlert(
+          'Não foi possível validar o perfil oficial da sessão. A operar em modo de demonstração.'
+        );
       }
     });
     return () => unsubscribe();
@@ -207,37 +256,71 @@ export default function App() {
   const apiActive = Boolean(isApiConfigured() && firebaseUser);
 
   useEffect(() => {
-    if (!apiActive) return;
+    if (!apiActive) {
+      setSyncingProvince(false);
+      setSyncError(null);
+      return;
+    }
     let mounted = true;
     const syncProvince = async () => {
+      setSyncingProvince(true);
+      setSyncError(null);
       try {
-        const [inmRes, estRes, statsRes] = await Promise.all([
-          fetchProvinceInmatesViaApi(selectedProvinceId).catch(() => null),
-          fetchProvinceEstablishmentsViaApi(selectedProvinceId).catch(() => null),
-          fetchApiProvinceStats().catch(() => null)
+        const [inmRes, estRes, statsRes] = await Promise.allSettled([
+          fetchProvinceInmatesViaApi(selectedProvinceId),
+          fetchProvinceEstablishmentsViaApi(selectedProvinceId),
+          fetchApiProvinceStats()
         ]);
         if (!mounted) return;
-        if (inmRes) pnapStore.syncLiveInmates(selectedProvinceId, inmRes.inmates);
-        if (estRes) pnapStore.syncLiveEstablishments(selectedProvinceId, estRes.establishments);
-        if (statsRes) pnapStore.syncLiveProvinceStats(statsRes.stats);
-      } catch {
-        // Falha silenciosa em sincronização passiva
+        const errors: string[] = [];
+        if (inmRes.status === 'fulfilled') {
+          pnapStore.syncLiveInmates(selectedProvinceId, inmRes.value.inmates);
+        } else {
+          errors.push(
+            inmRes.reason instanceof Error ? inmRes.reason.message : 'reclusos'
+          );
+        }
+        if (estRes.status === 'fulfilled') {
+          pnapStore.syncLiveEstablishments(selectedProvinceId, estRes.value.establishments);
+        } else {
+          errors.push(
+            estRes.reason instanceof Error ? estRes.reason.message : 'estabelecimentos'
+          );
+        }
+        if (statsRes.status === 'fulfilled') {
+          pnapStore.syncLiveProvinceStats(statsRes.value.stats, true);
+        } else {
+          errors.push(
+            statsRes.reason instanceof Error ? statsRes.reason.message : 'estatísticas'
+          );
+        }
+        if (errors.length > 0) {
+          setSyncError(`Falha na sincronização com o servidor: ${errors[0]}`);
+        }
+      } catch (err) {
+        if (mounted) {
+          setSyncError(
+            err instanceof Error ? err.message : 'Falha de comunicação com o servidor PNAP.'
+          );
+        }
+      } finally {
+        if (mounted) setSyncingProvince(false);
       }
     };
-    syncProvince();
+    void syncProvince();
     return () => {
       mounted = false;
     };
-  }, [apiActive, selectedProvinceId, currentUser.uid]);
+  }, [apiActive, selectedProvinceId, currentUser.uid, syncRetryNonce]);
 
   const handleFirebaseSignIn = async () => {
     setAuthBusy(true);
     try {
       const signed = await signInWithGoogle();
+      setSessionAlert(null);
       setBannerNotice(`Sessão Firebase ativa: ${signed.email || signed.uid}`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Falha na autenticação Google.';
-      setBannerNotice(`Autenticação cancelada ou recusada: ${msg}`);
+      setBannerNotice(formatFirebaseAuthError(err));
     } finally {
       setAuthBusy(false);
     }
@@ -249,7 +332,10 @@ export default function App() {
       await signOutFirebase();
       setVerifiedAdminSession(null);
       setAdminOverview(null);
+      setSessionAlert(null);
+      setSyncError(null);
       setActiveArea('operational');
+      pnapStore.restoreDemoStats();
       setBannerNotice('Sessão Firebase terminada.');
     } finally {
       setAuthBusy(false);
@@ -396,9 +482,111 @@ export default function App() {
     setModalReturnTo(null);
     setTransferTargetInmate(null);
     setEntradaSaidaExitModality(undefined);
+    setMovimentacaoInitialPanel('ledger');
     if (id === 'movimentacao') setActiveModal('movimentacao');
     else if (id === 'visitas') setActiveModal('visitantes');
     else if (id === 'ocorrencias') setActiveModal('ocorrencias');
+  };
+
+  const handleNavigateAgendaSource = (event: OperationalEvent) => {
+    setModalReturnTo(null);
+    setTransferTargetInmate(null);
+    setEntradaSaidaExitModality(undefined);
+
+    if (event.sourceModule === 'VISITAS') {
+      setActiveModal('visitantes');
+      return;
+    }
+
+    if (event.sourceModule === 'DISCIPLINA') {
+      setInitialDisciplinaryCaseId(event.sourceRecordId);
+      setActiveArea('operational');
+      setOperationalView('disciplina');
+      setActiveModal(null);
+      return;
+    }
+
+    if (event.sourceModule === 'REABILITACAO') {
+      const eventParts = event.id.split(':');
+      const evType = eventParts[2] || '';
+      const tab =
+        evType === 'REVISAO_PLANO'
+          ? 'PLANOS'
+          : evType === 'AVALIACAO_ENSINO'
+          ? 'ENSINO'
+          : evType === 'AVALIACAO_TRABALHO'
+          ? 'TRABALHO'
+          : evType === 'PARECER_PENDENTE'
+          ? 'PARECERES'
+          : 'OBSERVACAO';
+      setInitialRehabContext({
+        tab,
+        recordId: event.sourceRecordId,
+        furId: event.furId
+      });
+      setActiveArea('operational');
+      setOperationalView('reabilitacao');
+      setActiveModal(null);
+      return;
+    }
+
+    if (event.sourceModule === 'CONTROLO_PENAL') {
+      const evParts = event.id.split(':');
+      const evType = evParts[2] || '';
+      const tab =
+        evType === 'LC_PREP_WINDOW' || event.legalAlertTag === 'SOLTURA_60D'
+          ? 'EXECUCAO_LC'
+          : evType === 'AGUARDA_TRANSITO'
+          ? 'RECURSOS_MANDADOS'
+          : 'PREVENTIVOS';
+      setInitialPenalContext({
+        tab,
+        recordId: event.sourceRecordId,
+        furId: event.furId
+      });
+      setActiveArea('operational');
+      setOperationalView('controlo_penal');
+      setActiveModal(null);
+      return;
+    }
+
+    if (event.sourceModule === 'SAUDE') {
+      if (
+        currentUser.assignments.role === 'HEALTH_SPECIALIST' &&
+        !event.id.startsWith('cond:') &&
+        !event.id.startsWith('cond_health_req:')
+      ) {
+        if (event.id.startsWith('health_tri:') || event.legalAlertTag === 'TRIAGEM_SAUDE_72H') {
+          setActiveArea('operational');
+          setOperationalView('saude');
+          setActiveModal(null);
+        } else if (event.furId) {
+          void handleOpenInmateDossier(event.furId, 'health');
+        } else {
+          setActiveArea('operational');
+          setOperationalView('saude');
+          setActiveModal(null);
+        }
+      } else {
+        setMovimentacaoInitialPanel('external_escort');
+        setActiveModal('movimentacao');
+      }
+      return;
+    }
+
+    // MOVIMENTACAO
+    if (event.category === 'LICENCAS') {
+      setEntradaSaidaInitialTab('passes');
+      setActiveModal('entrada_saida');
+      return;
+    }
+    if (event.id.startsWith('trf:')) {
+      setEntradaSaidaInitialTab('transfers');
+      setActiveModal('entrada_saida');
+      return;
+    }
+    setMovimentacaoInitialPanel('external_escort');
+    setActiveModal('movimentacao');
   };
 
   const handleOpenFullSearch = (initialQuery = '') => {
@@ -409,6 +597,8 @@ export default function App() {
 
   const handleSelectSecondary = (id: SecondaryOperationalId) => {
     setActiveArea('operational');
+    if (id !== 'disciplina') setInitialDisciplinaryCaseId(undefined);
+    if (id !== 'reabilitacao') setInitialRehabContext(undefined);
     setOperationalView(id);
     setModalReturnTo(null);
     setActiveModal(null);
@@ -457,19 +647,6 @@ export default function App() {
             setActiveModal(activeModal === 'role_switcher' ? null : 'role_switcher')
           }
         />
-
-        {bannerNotice && (
-          <div className="bg-blue-950/90 border border-blue-600/60 text-blue-200 px-3 py-1.5 rounded-xl text-[11px] flex items-center justify-between mt-1.5 shrink-0">
-            <span className="truncate">{bannerNotice}</span>
-            <button
-              type="button"
-              onClick={() => setBannerNotice(null)}
-              className="text-slate-400 hover:text-white font-bold ml-2 cursor-pointer"
-            >
-              ✕
-            </button>
-          </div>
-        )}
 
         {/* Modal Flutuante de Sessão Operacional & Seleção de Zona Provincial */}
         {activeModal === 'role_switcher' && (
@@ -644,7 +821,72 @@ export default function App() {
             />
 
             {/* Área Central Operacional */}
-            <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <main className="flex-1 min-h-0 flex flex-col gap-2 overflow-hidden">
+              {(sessionAlert || syncError) && (
+                <div className="bg-rose-950/85 border border-rose-500/50 text-rose-100 px-3 py-1.5 rounded-xl text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                  <span className="flex items-start gap-1.5 min-w-0 flex-1 whitespace-normal leading-snug">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-300 shrink-0 mt-0.5" />
+                    <span className="break-words">{sessionAlert || syncError}</span>
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {syncError && apiActive && (
+                      <button
+                        type="button"
+                        disabled={syncingProvince}
+                        onClick={() => setSyncRetryNonce((n) => n + 1)}
+                        className="bg-rose-800/80 hover:bg-rose-700 text-white px-2 py-0.5 rounded-md font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${syncingProvince ? 'animate-spin' : ''}`} />
+                        <span>Tentar</span>
+                      </button>
+                    )}
+                    {!firebaseUser && (
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={() => void handleFirebaseSignIn()}
+                        className="bg-blue-600 hover:bg-blue-500 text-white px-2 py-0.5 rounded-md font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        Entrar
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {!sessionAlert && !syncError && (!isOfficialSession || !apiActive) && (
+                <div className="bg-amber-950/55 border border-amber-600/40 text-amber-200 px-3 py-1.5 rounded-xl text-[10px] sm:text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                  <span className="whitespace-normal leading-snug min-w-0 flex-1">
+                    Modo de demonstração local — os números exibidos são ilustrativos até autenticação oficial.
+                  </span>
+                  {!firebaseUser && (
+                    <button
+                      type="button"
+                      disabled={authBusy}
+                      onClick={() => void handleFirebaseSignIn()}
+                      className="shrink-0 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-100 px-2 py-0.5 rounded-md font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Autenticar
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {bannerNotice && (
+                <div className="bg-blue-950/90 border border-blue-600/60 text-blue-200 px-3 py-1.5 rounded-xl text-[11px] flex items-start justify-between gap-2 shrink-0">
+                  <span className="whitespace-normal leading-snug min-w-0 flex-1">
+                    {bannerNotice}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setBannerNotice(null)}
+                    className="text-slate-400 hover:text-white font-bold shrink-0 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
               {operationalView === 'laboratorio_arquivos' && isDevLabEnvironment() ? (
                 <React.Suspense
                   fallback={
@@ -664,8 +906,17 @@ export default function App() {
                   currentUser={currentUser}
                   provinceId={selectedProvinceId}
                   apiActive={apiActive}
-                  onBackHome={() => setOperationalView('home')}
+                  initialDisciplinaryCaseId={initialDisciplinaryCaseId}
+                  initialRehabContext={initialRehabContext}
+                  initialPenalContext={initialPenalContext}
+                  onBackHome={() => {
+                    setInitialDisciplinaryCaseId(undefined);
+                    setInitialRehabContext(undefined);
+                    setInitialPenalContext(undefined);
+                    setOperationalView('home');
+                  }}
                   onOpenConsultar={() => handleOpenFullSearch('')}
+                  onNavigateAgendaSource={handleNavigateAgendaSource}
                   onOpenInmateDossierTab={(inmId, tab) => void handleOpenInmateDossier(inmId, tab)}
                 />
               ) : (
@@ -677,7 +928,6 @@ export default function App() {
                   userAssignedProvince={currentUser.assignments.assignedProvinceId}
                   userAssignedEstablishmentId={currentUser.assignments.assignedEstablishmentId}
                   apiActive={apiActive}
-                  onSelectPrimary={handleSelectPrimary}
                   onOpenInmateDossier={(inmId) => void handleOpenInmateDossier(inmId)}
                   onRequestTransfer={handleRequestTransferFromSearch}
                   onOpenFullSearch={handleOpenFullSearch}
@@ -719,7 +969,7 @@ export default function App() {
               setFullSearchInitialQuery('');
             }
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6 bg-black/80 backdrop-blur-sm overflow-y-auto"
+          className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 md:p-6 bg-black/80 backdrop-blur-sm overflow-hidden"
         >
           <NationalInmateSearch
             currentUserRole={currentUser.assignments.role}
@@ -742,8 +992,10 @@ export default function App() {
           provinceId={selectedProvinceId}
           currentUser={currentUser}
           apiActive={apiActive}
+          initialFocusPanel={movimentacaoInitialPanel}
           onClose={() => {
             setModalReturnTo(null);
+            setMovimentacaoInitialPanel('ledger');
             setActiveModal(null);
             if (operationalView === 'movimentacao') setOperationalView('home');
           }}
@@ -853,6 +1105,12 @@ export default function App() {
           onOpenInmateDossierTab={(inmateId, tab) => {
             void handleOpenInmateDossier(inmateId, tab);
           }}
+          onOpenDisciplinaryCase={(caseId) => {
+            setActiveModal(null);
+            setActiveArea('operational');
+            setInitialDisciplinaryCaseId(caseId);
+            setOperationalView('disciplina');
+          }}
         />
       )}
 
@@ -864,6 +1122,14 @@ export default function App() {
           apiActive={apiActive}
           initialTab={dossierInitialTab}
           onInmateUpdated={(updated) => setSelectedInmateForDossier(updated)}
+          onOpenDisciplinaryModule={(caseId) => {
+            setSelectedInmateForDossier(null);
+            setDossierInitialTab('profile');
+            setActiveModal(null);
+            setActiveArea('operational');
+            setInitialDisciplinaryCaseId(caseId);
+            setOperationalView('disciplina');
+          }}
           onClose={() => {
             setSelectedInmateForDossier(null);
             setDossierInitialTab('profile');

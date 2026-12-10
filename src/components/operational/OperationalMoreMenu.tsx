@@ -86,25 +86,45 @@ export const OperationalMoreMenu: React.FC<OperationalMoreMenuProps> = ({
                   {SECONDARY_GROUP_LABELS[groupId]}
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {items.map((mod) => (
-                    <button
-                      key={mod.id}
-                      type="button"
-                      onClick={() => onSelectModule(mod.id)}
-                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[#10233f] hover:bg-[#163055] border border-blue-900/50 text-left transition-all cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-8 h-8 rounded-lg bg-[#0b192c] border border-blue-900/60 flex items-center justify-center shrink-0">
-                          {MODULE_ICONS[mod.id]}
+                  {items.map((mod) => {
+                    const isPrep = mod.status === 'PREPARATION';
+                    return (
+                      <button
+                        key={mod.id}
+                        type="button"
+                        disabled={isPrep}
+                        title={isPrep ? 'Módulo em preparação' : mod.label}
+                        onClick={() => {
+                          if (!isPrep) onSelectModule(mod.id);
+                        }}
+                        className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border text-left transition-all ${
+                          isPrep
+                            ? 'bg-[#0e1e36] border-blue-900/35 opacity-45 pointer-events-none'
+                            : 'bg-[#10233f] hover:bg-[#163055] border-blue-900/50 cursor-pointer'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-8 h-8 rounded-lg bg-[#0b192c] border border-blue-900/60 flex items-center justify-center shrink-0">
+                            {MODULE_ICONS[mod.id]}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-bold text-white truncate">
+                                {mod.label}
+                              </span>
+                              {isPrep && (
+                                <span className="text-[9px] uppercase tracking-wider font-semibold text-slate-400 bg-slate-900/80 border border-slate-700/70 px-1.5 py-0.2 rounded shrink-0">
+                                  Prep.
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate">{mod.subtitle}</div>
+                          </div>
                         </div>
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-white truncate">{mod.label}</div>
-                          <div className="text-[10px] text-slate-400 truncate">{mod.subtitle}</div>
-                        </div>
-                      </div>
-                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                    </button>
-                  ))}
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             );

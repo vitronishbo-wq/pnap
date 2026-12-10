@@ -99,7 +99,8 @@ export function isLegalStatusCompatibleWithPavilion(
   if (!legalStatus || legalStatus === 'EXTINTO') return true;
   const rule = resolvePavilionAllowedLegalStatus(pav);
   if (rule === 'MISTO') return true;
-  const isPreventive = legalStatus === 'PREVENTIVO' || legalStatus === 'RECORRENTE';
+  const isPreventive =
+    legalStatus === 'DETIDO' || legalStatus === 'PREVENTIVO' || legalStatus === 'RECORRENTE';
   if (rule === 'PREVENTIVO') return isPreventive;
   if (rule === 'CONDENADO') return !isPreventive;
   return true;
@@ -214,7 +215,11 @@ export function suggestCompatibleTriageCells(
   if (isYoungAdult16To21) {
     separationWarnings.push(`Jovem Adulto (${ageYears} anos · 16–21): separar de adultos (Art. 15.º/16.º).`);
   }
-  if (params.legalStatus === 'PREVENTIVO' || params.legalStatus === 'RECORRENTE') {
+  if (
+    params.legalStatus === 'DETIDO' ||
+    params.legalStatus === 'PREVENTIVO' ||
+    params.legalStatus === 'RECORRENTE'
+  ) {
     separationWarnings.push('Detido/Preventivo: separar de condenados.');
   }
   if (params.isPrimaryOffender === true) {

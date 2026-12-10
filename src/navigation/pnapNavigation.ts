@@ -85,9 +85,9 @@ export const PRIMARY_OPERATIONAL_MODULES: PrimaryModuleMeta[] = [
 ];
 
 export const SECONDARY_GROUP_LABELS: Record<SecondaryGroupId, string> = {
-  operacoes_complementares: 'Grupo A · Operações Complementares',
-  gestao_especializada: 'Grupo B · Gestão Prisional Especializada',
-  informacao_acompanhamento: 'Grupo C · Informação e Acompanhamento'
+  operacoes_complementares: 'COMPLEMENTAR',
+  gestao_especializada: 'ESPECIALIDADES',
+  informacao_acompanhamento: 'ACOMPANHAMENTO'
 };
 
 export const SECONDARY_OPERATIONAL_MODULES: SecondaryModuleMeta[] = [
@@ -110,48 +110,48 @@ export const SECONDARY_OPERATIONAL_MODULES: SecondaryModuleMeta[] = [
     id: 'saude',
     group: 'gestao_especializada',
     label: 'Saúde',
-    subtitle: 'Prontuário clínico protegido',
-    status: 'INTEGRATED_FUR',
+    subtitle: 'Triagem 72h, isolamento, consultas e encaminhamentos',
+    status: 'INTEGRATED_FLOW',
     responsibilities: [
-      'Triagem clínica inicial e avaliações médicas contínuas',
-      'Sigilo clínico estrito exclusivo ao perfil HEALTH_SPECIALIST',
-      'Projeção de alertas operacionais não-clínicos (dieta/risco)'
+      'Triagem de entrada (Art. 14.º NEP · 72h) e visitas diárias em isolamento (Art. 135.º)',
+      'Atendimentos clínicos, prescrições de farmácia e encaminhamento externo',
+      'Sigilo clínico estrito ao perfil HEALTH_SPECIALIST (apenas contadores para não-clínicos)'
     ]
   },
   {
     id: 'reabilitacao',
     group: 'gestao_especializada',
     label: 'Reabilitação',
-    subtitle: 'Educação, formação e reinserção',
-    status: 'INTEGRATED_FUR',
+    subtitle: 'Observação 30d, PIR/PIA, ensino, trabalho e pareceres',
+    status: 'INTEGRATED_FLOW',
     responsibilities: [
-      'Avaliação psicossocial, risco e classificação de conduta',
-      'Programas escolares, laborais e mérito',
-      'Alocação compatível de pavilhão/cela e plano pós-institucional'
+      'Entrevista primária, observação 30d (Art. 16.º–20.º NEP) e prorrogação SP',
+      'Planos Individuais (PIR/PIA) com versionamento e histórico por internamento',
+      'Ensino/formação, trabalho/pecúlio e pareceres informativos na FUR'
     ]
   },
   {
     id: 'controlo_penal',
     group: 'gestao_especializada',
     label: 'Controlo Penal',
-    subtitle: 'Processos e acompanhamento jurídico',
-    status: 'INTEGRATED_FUR',
+    subtitle: 'Prazos preventivos Art. 283.º, liquidação CPA, LC e comunicações judiciais',
+    status: 'INTEGRATED_FLOW',
     responsibilities: [
-      'Gestão de múltiplos processos judiciais vinculados à FUR',
-      'Verificação de prazos de prisão preventiva e liberdade condicional',
-      'Consolidação de extinção processual antes da soltura'
+      'Prazos preventivos (4/6/12/18m, complexidade, +4m, suspensões e detração)',
+      'Liquidação de pena, LC (1/2, 2/3, 5/6, revogação) e execução sucessiva',
+      'Trava de soltura cadeia-a-cadeia e ofícios protocolados ao Tribunal/PGR'
     ]
   },
   {
     id: 'disciplina',
     group: 'gestao_especializada',
     label: 'Disciplina',
-    subtitle: 'Infrações e medidas disciplinares',
-    status: 'INTEGRATED_FUR',
+    subtitle: 'Infrações, defesa, decisão, recurso e isolamento (Lei 8/08)',
+    status: 'INTEGRATED_FLOW',
     responsibilities: [
-      'Registo formal de infrações e sanções aplicadas',
-      'Bloqueio temporário automático de visitas por sanção',
-      'Histórico de pontos de mérito e conduta'
+      'Autos de infração, instrução/audição e decisão sancionatória',
+      'Matriz legal Art. 88.º, recurso de 7 dias úteis e cela disciplinar',
+      'Bloqueio automático de licenças, visitas e tarefas diárias na Saúde'
     ]
   },
 
@@ -184,8 +184,8 @@ export const SECONDARY_OPERATIONAL_MODULES: SecondaryModuleMeta[] = [
     id: 'agenda',
     group: 'informacao_acompanhamento',
     label: 'Agenda',
-    subtitle: 'Diligências, audiências e escoltas',
-    status: 'PREPARATION',
+    subtitle: 'Vista agregada read-only · Prazos, escoltas e alertas',
+    status: 'INTEGRATED_FLOW',
     responsibilities: [
       'Calendário de apresentações em Tribunal e PGR',
       'Consultas hospitalares externas agendadas',

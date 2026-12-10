@@ -1,18 +1,33 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import type {
+  AdmissionRecord,
+  AtendimentoClinico,
   EstablishmentProfile,
   HealthRecord,
   Inmate,
   InmateIncident,
+  IsolationHealthTask,
   JudicialProcess,
+  MatriculaEnsinoFormacao,
   MovementRecord,
   MovementType,
+  ParecerReabilitacao,
+  PlanoIndividualReabilitacao,
   PnapUser,
+  Prescricao,
   PrisonRegime,
   ProcessMilestoneTarget,
-  ProcessPhaseStatus
+  ProcessoDisciplinar,
+  ProcessPhaseStatus,
+  RegistoTrabalhoOficina,
+  TriagemEntradaSaude
 } from '../types/pnap';
 import { pnapStore } from '../services/pnapStore';
+import {
+  DISCIPLINARY_SANCTION_LABELS,
+  DISCIPLINARY_SEVERITY_LABELS,
+  DISCIPLINARY_STATE_LABELS
+} from '../utils/disciplinaryWorkflow';
 import { isPassOverdue } from '../utils/inmateSearch';
 import { calculateAgeYears, resolveLocationDisplay } from '../utils/cellAllocation';
 import { redactHealthSummaryForViewer } from '../utils/clinicalConfidentiality';
@@ -50,19 +65,30 @@ import {
   applySentenceAdjustmentViaApi,
   executeInternalMovementViaApi,
   extinguishJudicialProcessViaApi,
+  fetchAdmissionsViaApi,
+  fetchDisciplinaryCasesViaApi,
   fetchHealthRecordsViaApi,
+  fetchHealthWorkspaceViaApi,
   fetchInmateByIdViaApi,
   fetchInmateMovementsViaApi,
   fetchInmateProcessesViaApi,
+  fetchIsolationHealthTasksViaApi,
   fetchProvinceEstablishmentsViaApi,
   fetchProvinceInmatesViaApi,
+  fetchRehabilitationWorkspaceViaApi,
   recordClinicalEvaluationViaApi,
+  recordIsolationHealthTaskViaApi,
   registerCumuloJuridicoViaApi,
   registerIncidentViaApi,
   registerInmateExitViaApi,
   registerMovementViaApi,
   updateRehabilitationViaApi
 } from '../services/apiClient';
+import {
+  MODALIDADE_ENSINO_LABELS,
+  computeObservationMetrics,
+  resolveTechnicalBlockRecommendation
+} from '../utils/rehabilitationWorkflow';
 import {
   X,
   User,
@@ -88,6 +114,7 @@ interface InmateDossierModalProps {
   apiActive?: boolean;
   initialTab?: 'profile' | 'legal' | 'health' | 'rehabilitation' | 'disciplinary' | 'post' | 'documents';
   onInmateUpdated?: (updated: Inmate) => void;
+  onOpenDisciplinaryModule?: (caseId?: string) => void;
   onClose: () => void;
 }
 
@@ -97,6 +124,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   apiActive = false,
   initialTab = 'profile',
   onInmateUpdated,
+  onOpenDisciplinaryModule,
   onClose
 }) => {
   const [inmate, setInmate] = useState<Inmate>(initialInmate);
@@ -112,13 +140,28 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   const [healthRecords, setHealthRecords] = useState<HealthRecord[]>([]);
   const [clinicalDenied, setClinicalDenied] = useState(false);
   const [movements, setMovements] = useState<MovementRecord[]>([]);
+  const [formalDisciplinaryCases, setFormalDisciplinaryCases] = useState<ProcessoDisciplinar[]>([]);
+  const [isolationHealthTasks, setIsolationHealthTasks] = useState<IsolationHealthTask[]>([]);
+  const [isoAssistType, setIsoAssistType] = useState<'AVALIACAO_MEDICA' | 'MEDICACAO' | 'AMBOS'>('AMBOS');
+  const [isoAssistMed, setIsoAssistMed] = useState('');
+  const [isoAssistObs, setIsoAssistObs] = useState('');
+  const [clinicalTriages, setClinicalTriages] = useState<TriagemEntradaSaude[]>([]);
+  const [clinicalConsults, setClinicalConsults] = useState<AtendimentoClinico[]>([]);
+  const [clinicalPrescriptions, setClinicalPrescriptions] = useState<Prescricao[]>([]);
+  const [rehabPlans, setRehabPlans] = useState<PlanoIndividualReabilitacao[]>([]);
+  const [rehabEducations, setRehabEducations] = useState<MatriculaEnsinoFormacao[]>([]);
+  const [rehabWorks, setRehabWorks] = useState<RegistoTrabalhoOficina[]>([]);
+  const [rehabOpinions, setRehabOpinions] = useState<ParecerReabilitacao[]>([]);
+  const [furAdmissions, setFurAdmissions] = useState<AdmissionRecord[]>([]);
 
   // Form novo processo
   const [showAddProcess, setShowAddProcess] = useState(false);
   const [procNumber, setProcNumber] = useState('');
   const [procCourt, setProcCourt] = useState('');
   const [procCrime, setProcCrime] = useState('');
-  const [procLegalStatus, setProcLegalStatus] = useState<'PREVENTIVO' | 'CONDENADO'>('PREVENTIVO');
+  const [procLegalStatus, setProcLegalStatus] = useState<
+    'DETIDO' | 'PREVENTIVO' | 'RECORRENTE' | 'CONDENADO' | 'TRANSITO_EM_JULGADO'
+  >('PREVENTIVO');
   const [procInitialDate, setProcInitialDate] = useState(todayIsoDate());
   const [procYears, setProcYears] = useState('');
   const [procMonths, setProcMonths] = useState('');
@@ -148,6 +191,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   const [adjInadmissivelLc, setAdjInadmissivelLc] = useState(false);
   const [adjGraveTwoThirds, setAdjGraveTwoThirds] = useState(false);
   const [adjDispatchRef, setAdjDispatchRef] = useState('');
+  const [adjMotivo, setAdjMotivo] = useState('');
 
   // Cúmulo Jurídico (Art. 78.º CP)
   const [cumuloSelectedIds, setCumuloSelectedIds] = useState<string[]>([]);
@@ -343,11 +387,36 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
     if (!apiActive) {
       if (activeTab === 'legal' && !isHealthSpecialist) {
         setProcesses(pnapStore.getProcessesForInmateOffline(inmate.inmateId));
+      } else if (activeTab === 'health' && isHealthSpecialist) {
+        setIsolationHealthTasks(
+          pnapStore.getIsolationHealthTasks(currentUser, inmate.inmateId)
+        );
+        setClinicalTriages(pnapStore.getHealthTriages(currentUser, undefined, inmate.inmateId));
+        setClinicalConsults(
+          pnapStore.getHealthConsultations(currentUser, undefined, inmate.inmateId)
+        );
+        setClinicalPrescriptions(
+          pnapStore.getHealthPrescriptions(currentUser, undefined, inmate.inmateId)
+        );
       } else if (activeTab === 'rehabilitation' && !isHealthSpecialist) {
         setMovements(pnapStore.getMovementsForInmate(inmate.inmateId));
+        const r = pnapStore.getRehabRecordsForFur(inmate.inmateId);
+        setRehabPlans(r.plans);
+        setRehabEducations(r.educations);
+        setRehabWorks(r.works);
+        setRehabOpinions(r.opinions);
+        setFurAdmissions(
+          pnapStore
+            .getAdmissions()
+            .filter((a) => a.inmateId === inmate.inmateId)
+            .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+        );
         loadOfflineUnitContext();
       } else if (activeTab === 'disciplinary') {
         loadOfflineUnitContext();
+        setFormalDisciplinaryCases(
+          pnapStore.getDisciplinaryCases(currentUser, undefined, inmate.inmateId)
+        );
       }
       return;
     }
@@ -360,6 +429,10 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
       if (!isHealthSpecialist) {
         setClinicalDenied(true);
         setHealthRecords([]);
+        setIsolationHealthTasks([]);
+        setClinicalTriages([]);
+        setClinicalConsults([]);
+        setClinicalPrescriptions([]);
       } else {
         fetchHealthRecordsViaApi(inmate.inmateId)
           .then((res) => {
@@ -371,11 +444,67 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
               setClinicalDenied(true);
             }
           });
+        fetchHealthWorkspaceViaApi(inmate.provinceId)
+          .then((res) => {
+            pnapStore.syncLiveHealthWorkspace(res);
+            setClinicalTriages(res.triagens72h.filter((t) => t.furId === inmate.inmateId));
+            setClinicalConsults(res.atendimentos.filter((a) => a.furId === inmate.inmateId));
+            setClinicalPrescriptions(res.prescricoes.filter((p) => p.furId === inmate.inmateId));
+          })
+          .catch(() => {
+            setClinicalTriages(pnapStore.getHealthTriages(currentUser, undefined, inmate.inmateId));
+            setClinicalConsults(
+              pnapStore.getHealthConsultations(currentUser, undefined, inmate.inmateId)
+            );
+            setClinicalPrescriptions(
+              pnapStore.getHealthPrescriptions(currentUser, undefined, inmate.inmateId)
+            );
+          });
+        fetchIsolationHealthTasksViaApi({ furId: inmate.inmateId })
+          .then((res) => setIsolationHealthTasks(res.tasks || []))
+          .catch(() =>
+            setIsolationHealthTasks(
+              pnapStore.getIsolationHealthTasks(currentUser, inmate.inmateId)
+            )
+          );
       }
     } else if (activeTab === 'rehabilitation' && !isHealthSpecialist) {
       fetchInmateMovementsViaApi(inmate.inmateId)
         .then((res) => setMovements(res.movements))
         .catch(() => {});
+      fetchRehabilitationWorkspaceViaApi(inmate.provinceId)
+        .then((res) => {
+          pnapStore.syncLiveRehabWorkspace(res);
+          const r = pnapStore.getRehabRecordsForFur(inmate.inmateId);
+          setRehabPlans(r.plans);
+          setRehabEducations(r.educations);
+          setRehabWorks(r.works);
+          setRehabOpinions(r.opinions);
+        })
+        .catch(() => {
+          const r = pnapStore.getRehabRecordsForFur(inmate.inmateId);
+          setRehabPlans(r.plans);
+          setRehabEducations(r.educations);
+          setRehabWorks(r.works);
+          setRehabOpinions(r.opinions);
+        });
+      fetchAdmissionsViaApi()
+        .then((res) => {
+          pnapStore.syncLiveAdmissions(res.admissions);
+          setFurAdmissions(
+            res.admissions
+              .filter((a) => a.inmateId === inmate.inmateId)
+              .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+          );
+        })
+        .catch(() =>
+          setFurAdmissions(
+            pnapStore
+              .getAdmissions()
+              .filter((a) => a.inmateId === inmate.inmateId)
+              .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+          )
+        );
       Promise.all([
         fetchProvinceEstablishmentsViaApi(inmate.provinceId),
         fetchProvinceInmatesViaApi(inmate.provinceId)
@@ -390,8 +519,16 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
           );
         })
         .catch(() => loadOfflineUnitContext());
+    } else if (activeTab === 'disciplinary' && !isHealthSpecialist) {
+      fetchDisciplinaryCasesViaApi({ furId: inmate.inmateId })
+        .then((res) => setFormalDisciplinaryCases(res.cases || []))
+        .catch(() =>
+          setFormalDisciplinaryCases(
+            pnapStore.getDisciplinaryCases(currentUser, undefined, inmate.inmateId)
+          )
+        );
     }
-  }, [activeTab, apiActive, inmate.inmateId, inmate.provinceId, inmate.establishmentId, isHealthSpecialist]);
+  }, [activeTab, apiActive, inmate.inmateId, inmate.provinceId, inmate.establishmentId, isHealthSpecialist, currentUser]);
 
   const handleError = (err: unknown, fallback: string) => {
     if (err instanceof ApiClientError && err.code === 'VERSION_CONFLICT') {
@@ -639,7 +776,13 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   const handleSubmitSentenceAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
     const pid = targetProcId || activeAnyProcs[0]?.processId;
-    if (!pid || !adjDispatchRef.trim()) return;
+    if (!pid || !adjDispatchRef.trim() || !adjMotivo.trim()) {
+      setFeedback({
+        type: 'err',
+        text: 'Informe a referência do despacho/diploma e o motivo fundamentado da alteração.'
+      });
+      return;
+    }
     const payload = {
       addPerdaoDays: Math.max(0, parseInt(adjPerdaoDays || '0', 10) || 0),
       addDetractionDays: Math.max(0, parseInt(adjDetractionDays || '0', 10) || 0),
@@ -654,7 +797,8 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
         : {}),
       crimeInadmissivelLc: adjInadmissivelLc,
       crimeGraveTwoThirds: adjGraveTwoThirds,
-      dispatchRef: adjDispatchRef.trim()
+      dispatchRef: adjDispatchRef.trim(),
+      motivoAlteracao: adjMotivo.trim()
     };
     if (!apiActive) {
       const res = pnapStore.applySentenceAdjustmentOffline(currentUser, inmate.inmateId, pid, payload);
@@ -670,6 +814,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
       setAdjDetractionStart('');
       setAdjDetractionEnd('');
       setAdjDispatchRef('');
+      setAdjMotivo('');
       setLegalActionPanel(null);
       return;
     }
@@ -688,6 +833,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
       setAdjDetractionStart('');
       setAdjDetractionEnd('');
       setAdjDispatchRef('');
+      setAdjMotivo('');
       setLegalActionPanel(null);
     } catch (err) {
       handleError(err, 'Erro ao ajustar liquidação da pena.');
@@ -2149,6 +2295,14 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                       className="bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white font-mono text-xs"
                     />
                   </div>
+                  <input
+                    type="text"
+                    value={adjMotivo}
+                    onChange={(e) => setAdjMotivo(e.target.value)}
+                    placeholder="Motivo fundamentado da alteração *"
+                    className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                    required
+                  />
                   <div className="flex flex-wrap gap-4 text-[11px]">
                     <label className="flex items-center gap-1.5 text-rose-300 cursor-pointer">
                       <input
@@ -2402,11 +2556,23 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-center">
                     <select
                       value={procLegalStatus}
-                      onChange={(e) => setProcLegalStatus(e.target.value as 'PREVENTIVO' | 'CONDENADO')}
+                      onChange={(e) =>
+                        setProcLegalStatus(
+                          e.target.value as
+                            | 'DETIDO'
+                            | 'PREVENTIVO'
+                            | 'RECORRENTE'
+                            | 'CONDENADO'
+                            | 'TRANSITO_EM_JULGADO'
+                        )
+                      }
                       className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-2 text-white text-xs"
                     >
+                      <option value="DETIDO">DETIDO</option>
                       <option value="PREVENTIVO">PREVENTIVO</option>
+                      <option value="RECORRENTE">RECORRENTE</option>
                       <option value="CONDENADO">CONDENADO</option>
+                      <option value="TRANSITO_EM_JULGADO">TRÂNSITO EM JULGADO</option>
                     </select>
                     <input
                       type="date"
@@ -2414,7 +2580,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                       onChange={(e) => setProcInitialDate(e.target.value)}
                       className="bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-2 text-white font-mono text-xs"
                     />
-                    {procLegalStatus === 'CONDENADO' && (
+                    {(procLegalStatus === 'CONDENADO' || procLegalStatus === 'TRANSITO_EM_JULGADO') && (
                       <>
                         <input
                           type="number"
@@ -2437,7 +2603,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                       </>
                     )}
                   </div>
-                  {procLegalStatus === 'CONDENADO' && (
+                  {(procLegalStatus === 'CONDENADO' || procLegalStatus === 'TRANSITO_EM_JULGADO') && (
                     <div className="flex flex-wrap gap-4 text-[11px]">
                       <label className="flex items-center gap-1.5 text-rose-300 cursor-pointer">
                         <input
@@ -2502,9 +2668,19 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                                 {PROCESS_PHASE_LABELS[phaseBadge]}
                               </span>
                             )}
+                            {proc.processRole === 'A_ORDEM' && (
+                              <span className="text-[9px] bg-amber-950 text-amber-300 border border-amber-700 px-1.5 py-0.5 rounded">
+                                À ORDEM
+                              </span>
+                            )}
                             {proc.especialComplexidade && (
                               <span className="text-[9px] bg-indigo-950 text-indigo-300 border border-indigo-700 px-1.5 py-0.5 rounded">
                                 COMPLEXO (+2m)
+                              </span>
+                            )}
+                            {proc.acrescimo4Meses && (
+                              <span className="text-[9px] bg-purple-950 text-purple-300 border border-purple-700 px-1.5 py-0.5 rounded">
+                                +4M (ART. 283)
                               </span>
                             )}
                             {proc.crimeInadmissivelLc && (
@@ -2617,6 +2793,21 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                     {inmate.healthAlerts?.mobilityRestricted && (
                       <span className="px-2 py-0.5 rounded bg-sky-950/70 border border-sky-700/60 text-sky-300 text-[10px] font-bold">
                         Acessibilidade Piso Térreo
+                      </span>
+                    )}
+                    {inmate.admission?.gestanteMes !== undefined && inmate.admission.gestanteMes >= 8 && (
+                      <span className="px-2 py-0.5 rounded bg-fuchsia-950/70 border border-fuchsia-700/60 text-fuchsia-300 text-[10px] font-bold">
+                        Ala Materno-Infantil Obrigatória
+                      </span>
+                    )}
+                    {inmate.healthAlerts?.hospitalExternoAtivo && (
+                      <span className="px-2 py-0.5 rounded bg-violet-950/70 border border-violet-700/60 text-violet-300 text-[10px] font-bold">
+                        Internado Hospital Externo
+                      </span>
+                    )}
+                    {inmate.healthAlerts?.restricaoCela && (
+                      <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-300 text-[10px] font-bold">
+                        Cela: {inmate.healthAlerts.restricaoCela}
                       </span>
                     )}
                   </div>
@@ -2735,6 +2926,193 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                       ))
                     )}
                   </div>
+
+                  {clinicalTriages.length > 0 && (
+                    <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-2">
+                      <div className="font-bold text-amber-300 text-xs">
+                        Triagens de Entrada 72h ({clinicalTriages.length})
+                      </div>
+                      {clinicalTriages.map((tri) => (
+                        <div
+                          key={tri.id}
+                          className="bg-[#0b192c] p-2.5 rounded-xl border border-blue-900/40 text-[11px] flex flex-wrap justify-between gap-2"
+                        >
+                          <span className="text-white font-semibold">
+                            {tri.status} {tri.triageOutcome ? `(${tri.triageOutcome})` : ''} · TA{' '}
+                            {tri.sinaisVitais?.pressaoArterial || '—'} · Temp{' '}
+                            {tri.sinaisVitais?.temperaturaC || '—'}
+                          </span>
+                          <span className="text-slate-400">
+                            {tri.concluidaEm
+                              ? tri.concluidaEm.slice(0, 16).replace('T', ' ')
+                              : `Prazo ${tri.prazo72hAt.slice(0, 16).replace('T', ' ')}`}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {clinicalConsults.length > 0 && (
+                    <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-2">
+                      <div className="font-bold text-rose-300 text-xs">
+                        Consultas Clínicas Imutáveis ({clinicalConsults.length}) &amp; Prescrições ({clinicalPrescriptions.length})
+                      </div>
+                      {clinicalConsults.map((c) => (
+                        <div
+                          key={c.id}
+                          className="bg-[#0b192c] p-2.5 rounded-xl border border-rose-900/40 text-[11px] space-y-0.5"
+                        >
+                          <div className="flex justify-between text-white font-semibold">
+                            <span>
+                              {c.tipoAtendimento} — {c.diagnostico}
+                            </span>
+                            <span className="text-slate-400">
+                              {c.atendimentoAt.slice(0, 16).replace('T', ' ')}
+                            </span>
+                          </div>
+                          <div className="text-slate-400">
+                            Queixa: {c.queixa} | Exame: {c.exameObjetivo}
+                            {c.conduta ? ` | Conduta: ${c.conduta}` : ''}
+                          </div>
+                        </div>
+                      ))}
+                      {clinicalPrescriptions.length > 0 && (
+                        <div className="pt-1 space-y-1">
+                          {clinicalPrescriptions.map((pr) => (
+                            <div
+                              key={pr.id}
+                              className="bg-[#081220] px-2.5 py-1.5 rounded-lg border border-blue-900/30 flex justify-between text-[11px]"
+                            >
+                              <span className="text-slate-200">
+                                {pr.medicamento} {pr.dosagem} · {pr.posologia}
+                              </span>
+                              <span className="text-emerald-300 font-semibold">
+                                {pr.farmaciaEstado}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {isolationHealthTasks.length > 0 && (
+                    <div className="bg-[#10233f] p-4 rounded-2xl border border-rose-700/50 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <div className="font-bold text-rose-200">
+                          Assistência Diária Obrigatória em Isolamento (Art. 135.º NEP · {isolationHealthTasks.length})
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={isoAssistType}
+                            onChange={(e) =>
+                              setIsoAssistType(
+                                e.target.value as 'AVALIACAO_MEDICA' | 'MEDICACAO' | 'AMBOS'
+                              )
+                            }
+                            aria-label="Tipo de assistência diária"
+                            className="bg-[#0b192c] border border-rose-700/60 rounded-lg px-2 py-1 text-[11px] text-white"
+                          >
+                            <option value="AMBOS">Avaliação + Medicação</option>
+                            <option value="AVALIACAO_MEDICA">Avaliação Médica</option>
+                            <option value="MEDICACAO">Medicação</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={isoAssistMed}
+                          onChange={(e) => setIsoAssistMed(e.target.value)}
+                          placeholder="Medicação administrada (opcional)"
+                          className="w-full bg-[#0b192c] border border-blue-900 rounded-lg px-2.5 py-1.5 text-[11px] text-white"
+                        />
+                        <input
+                          type="text"
+                          value={isoAssistObs}
+                          onChange={(e) => setIsoAssistObs(e.target.value)}
+                          placeholder="Observação clínica (sigilo médico)"
+                          className="w-full bg-[#0b192c] border border-blue-900 rounded-lg px-2.5 py-1.5 text-[11px] text-white"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        {isolationHealthTasks.map((t) => (
+                          <div
+                            key={t.taskId}
+                            className="bg-[#0b192c] border border-blue-900/40 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                          >
+                            <div>
+                              <strong className="text-white font-mono">
+                                {t.caseNumber} · Dia {t.diaNumero} ({t.dataPrevista})
+                              </strong>
+                              {t.status === 'REALIZADA' && (
+                                <div className="text-emerald-300 text-[10px]">
+                                  {t.tipoAssistencia} · {t.profissionalNome} ·{' '}
+                                  {t.assistenciaAt?.slice(0, 16).replace('T', ' ')}
+                                  {t.medicacaoAdministrada ? ` · Med.: ${t.medicacaoAdministrada}` : ''}
+                                  {t.observacaoClinica ? ` · ${t.observacaoClinica}` : ''}
+                                </div>
+                              )}
+                            </div>
+                            {t.status === 'PENDENTE' ? (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  if (!apiActive) {
+                                    const res = pnapStore.recordIsolationHealthTaskOffline(
+                                      currentUser,
+                                      t.taskId,
+                                      {
+                                        tipoAssistencia: isoAssistType,
+                                        medicacaoAdministrada: isoAssistMed.trim() || undefined,
+                                        observacaoClinica: isoAssistObs.trim() || undefined
+                                      }
+                                    );
+                                    setFeedback({ type: res.success ? 'ok' : 'err', text: res.message });
+                                    if (res.success && res.task) {
+                                      setIsolationHealthTasks((prev) =>
+                                        prev.map((x) => (x.taskId === res.task!.taskId ? res.task! : x))
+                                      );
+                                      setIsoAssistMed('');
+                                      setIsoAssistObs('');
+                                    }
+                                    return;
+                                  }
+                                  setBusy(true);
+                                  try {
+                                    const res = await recordIsolationHealthTaskViaApi(t.taskId, {
+                                      tipoAssistencia: isoAssistType,
+                                      medicacaoAdministrada: isoAssistMed.trim() || undefined,
+                                      observacaoClinica: isoAssistObs.trim() || undefined
+                                    });
+                                    setIsolationHealthTasks((prev) =>
+                                      prev.map((x) => (x.taskId === res.task.taskId ? res.task : x))
+                                    );
+                                    pnapStore.upsertIsolationHealthTasks([res.task]);
+                                    setIsoAssistMed('');
+                                    setIsoAssistObs('');
+                                    setFeedback({ type: 'ok', text: 'Assistência diária registada.' });
+                                  } catch (err) {
+                                    handleError(err, 'Erro ao registar assistência em isolamento.');
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-3 py-1 rounded-lg text-[10px] cursor-pointer disabled:opacity-50"
+                              >
+                                Registar Assistência
+                              </button>
+                            ) : (
+                              <span className="text-[10px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-700 px-2 py-0.5 rounded">
+                                REALIZADA
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -2744,6 +3122,169 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
           {/* TAB 4: REABILITAÇÃO & MOVIMENTAÇÕES INTERNAS / TEMPORÁRIAS */}
           {activeTab === 'rehabilitation' && (
             <div className="space-y-4">
+              {(() => {
+                const currentAdm = furAdmissions[0];
+                const currentInternamentoId = currentAdm?.admissionId || inmate.admission?.admissionId;
+                const obsMetrics = currentAdm ? computeObservationMetrics(currentAdm) : null;
+                const currentPlans = rehabPlans.filter(
+                  (p) => !currentInternamentoId || p.internamentoId === currentInternamentoId
+                );
+                const historicalPlans = rehabPlans.filter(
+                  (p) => currentInternamentoId && p.internamentoId !== currentInternamentoId
+                );
+                const currentEdus = rehabEducations.filter(
+                  (e) => !currentInternamentoId || e.internamentoId === currentInternamentoId
+                );
+                const currentWorks = rehabWorks.filter(
+                  (w) => !currentInternamentoId || w.internamentoId === currentInternamentoId
+                );
+                const currentOpinions = rehabOpinions.filter(
+                  (o) => !currentInternamentoId || o.internamentoId === currentInternamentoId
+                );
+                const activePlan = currentPlans[0];
+                const totalPeculioKz = currentWorks.reduce(
+                  (acc, w) => acc + Number(w.remuneracaoPeculio || 0),
+                  0
+                );
+                const hasAnyPlan = Boolean(activePlan || inmate.admission?.triageIndividualPlanRef);
+
+                return (
+                  <div className="bg-[#10233f] p-4 rounded-2xl border border-emerald-900/50 space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                        <GraduationCap className="w-4 h-4 text-emerald-400" />
+                        Reabilitação Integrada na FUR (Ciclo {currentInternamentoId || 'Atual'})
+                      </h3>
+                      {!hasAnyPlan ? (
+                        <span className="text-[11px] bg-amber-950/70 text-amber-300 border border-amber-700/60 px-2.5 py-0.5 rounded-lg font-semibold">
+                          Sem PIR/PIA (pendente · não bloqueia movimentações/licenças)
+                        </span>
+                      ) : (
+                        <span className="text-[11px] bg-emerald-950/70 text-emerald-300 border border-emerald-700/60 px-2.5 py-0.5 rounded-lg font-mono">
+                          {activePlan
+                            ? `${activePlan.tipo} ${activePlan.planNumber} · v${activePlan.version} (${activePlan.estado})`
+                            : inmate.admission?.triageIndividualPlanRef}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-[#0b192c] p-3 rounded-xl border border-blue-900/50">
+                      <div>
+                        <div className="text-[10px] text-slate-400">Observação (30d)</div>
+                        <div className="text-white font-semibold mt-0.5">
+                          {obsMetrics
+                            ? `${obsMetrics.daysElapsed}d · ${
+                                obsMetrics.isConcluded
+                                  ? 'Acta Concluída'
+                                  : obsMetrics.hasAuthorizedExtension
+                                  ? 'Prorrogada SP'
+                                  : 'Em Curso'
+                              }`
+                            : 'Sem registo ativo'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400">Recomendação Técnica (Não Auto-Aloca)</div>
+                        <div className="text-emerald-300 font-semibold mt-0.5">
+                          {currentAdm?.rehabilitationIntake?.familiaDelitiva
+                            ? resolveTechnicalBlockRecommendation(
+                                currentAdm.rehabilitationIntake.familiaDelitiva
+                              ).label
+                            : inmate.rehabilitation.recommendedBlockTechnical || 'A definir'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400">Pecúlio Laboral Acumulado</div>
+                        <div className="text-emerald-300 font-mono font-bold mt-0.5 tabular-nums">
+                          {Number(inmate.rehabilitation.totalPeculioKz ?? totalPeculioKz).toLocaleString('pt-AO')} Kz
+                        </div>
+                      </div>
+                    </div>
+
+                    {activePlan && (
+                      <div className="bg-[#0b192c] p-3 rounded-xl border border-blue-900/50 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <strong className="text-emerald-300">
+                            {activePlan.tipo} {activePlan.planNumber} · Regime {activePlan.regimeProposto}
+                          </strong>
+                          <span className="text-[10px] text-slate-400">
+                            {activePlan.versoes.length} versão(ões) registada(s)
+                          </span>
+                        </div>
+                        <div className="text-slate-200">
+                          Escolaridade: {activePlan.escolaridade} · Formação: {activePlan.formacao} · Trabalho:{' '}
+                          {activePlan.trabalho}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <div className="bg-[#0b192c] p-3 rounded-xl border border-blue-900/40 space-y-1">
+                        <div className="text-[11px] font-bold text-blue-300">
+                          Ensino & Formação ({currentEdus.length})
+                        </div>
+                        {currentEdus.length === 0 ? (
+                          <div className="text-[11px] text-slate-400">Sem matrículas no ciclo atual.</div>
+                        ) : (
+                          currentEdus.map((e) => (
+                            <div key={e.id} className="text-[11px] text-slate-200">
+                              • <strong>{e.curso}</strong> ({MODALIDADE_ENSINO_LABELS[e.modalidade]}) ·{' '}
+                              {e.assiduidadePercent}% · {e.estado}
+                              {e.prioridadeAplicada && (
+                                <span className="ml-1 text-amber-300">[Prioritário]</span>
+                              )}
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      <div className="bg-[#0b192c] p-3 rounded-xl border border-blue-900/40 space-y-1">
+                        <div className="text-[11px] font-bold text-blue-300">
+                          Trabalho & Oficinas ({currentWorks.length})
+                        </div>
+                        {currentWorks.length === 0 ? (
+                          <div className="text-[11px] text-slate-400">Sem atividades laborais no ciclo atual.</div>
+                        ) : (
+                          currentWorks.map((w) => (
+                            <div key={w.id} className="text-[11px] text-slate-200">
+                              • <strong>{w.atividade}</strong> ({w.entidade}) ·{' '}
+                              {w.remuneracaoPeculio.toLocaleString('pt-AO')} Kz · {w.estado}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+
+                    {currentOpinions.length > 0 && (
+                      <div className="bg-[#0b192c] p-3 rounded-xl border border-blue-900/40 space-y-1">
+                        <div className="text-[11px] font-bold text-teal-300">
+                          Pareceres Técnicos — Informativos / Não Vinculativos ({currentOpinions.length})
+                        </div>
+                        {currentOpinions.slice(0, 3).map((op) => (
+                          <div key={op.id} className="text-[11px] text-slate-200">
+                            • <strong className="font-mono">{op.parecerNumber}</strong> ({op.estado}):{' '}
+                            {op.evolucao}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {historicalPlans.length > 0 && (
+                      <div className="bg-[#081322] p-2.5 rounded-xl border border-slate-800 space-y-1">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Histórico de Ciclos Anteriores ({historicalPlans.length} PIR/PIA preservados)
+                        </div>
+                        {historicalPlans.map((hp) => (
+                          <div key={hp.id} className="text-[11px] text-slate-400">
+                            • Ciclo {hp.internamentoId}: {hp.tipo} {hp.planNumber} (v{hp.version} · {hp.estado})
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -3266,12 +3807,70 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                     <AlertOctagon className="w-4 h-4 text-amber-400" />
                     Registo Disciplinar ({inmate.disciplinary.infractionsCount} infrações)
                   </h3>
-                  {inmate.disciplinary.visitsBlockedUntil && (
-                    <span className="text-[11px] bg-rose-950 text-rose-300 border border-rose-700 px-2.5 py-1 rounded-full font-bold">
-                      Visitas bloqueadas até {inmate.disciplinary.visitsBlockedUntil}
-                    </span>
-                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {inmate.disciplinary.privacaoSaidaUntil && (
+                      <span className="text-[11px] bg-amber-950 text-amber-300 border border-amber-700 px-2.5 py-1 rounded-full font-bold">
+                        Licenças bloqueadas até {inmate.disciplinary.privacaoSaidaUntil}
+                      </span>
+                    )}
+                    {inmate.disciplinary.visitsBlockedUntil && (
+                      <span className="text-[11px] bg-rose-950 text-rose-300 border border-rose-700 px-2.5 py-1 rounded-full font-bold">
+                        Visitas bloqueadas até {inmate.disciplinary.visitsBlockedUntil}
+                      </span>
+                    )}
+                    {onOpenDisciplinaryModule && !isHealthSpecialist && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenDisciplinaryModule(formalDisciplinaryCases[0]?.id)}
+                        className="text-[11px] bg-blue-600 hover:bg-blue-500 text-white px-2.5 py-1 rounded-lg font-bold cursor-pointer"
+                      >
+                        Abrir Módulo Disciplina
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {formalDisciplinaryCases.length > 0 && (
+                  <div className="space-y-2 mb-4">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-blue-300">
+                      Processos Disciplinares Formais ({formalDisciplinaryCases.length})
+                    </div>
+                    {formalDisciplinaryCases.map((proc) => (
+                      <div
+                        key={proc.id}
+                        className="bg-[#0b192c] p-3 rounded-xl border border-blue-800/60 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <strong className="font-mono text-white">{proc.caseNumber}</strong>
+                            <span className="text-[10px] text-amber-300 font-bold">
+                              {DISCIPLINARY_SEVERITY_LABELS[proc.gravidade]}
+                            </span>
+                            <span className="text-[10px] bg-blue-950 text-blue-200 border border-blue-800 px-1.5 py-0.5 rounded">
+                              {DISCIPLINARY_STATE_LABELS[proc.estado]}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-300 mt-0.5">
+                            {proc.sancaoTipo
+                              ? `${DISCIPLINARY_SANCTION_LABELS[proc.sancaoTipo]}${
+                                  proc.sancaoDuracaoDias ? ` (${proc.sancaoDuracaoDias}d)` : ''
+                                }`
+                              : proc.descricaoFatos}
+                          </div>
+                        </div>
+                        {onOpenDisciplinaryModule && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenDisciplinaryModule(proc.id)}
+                            className="bg-slate-800 hover:bg-slate-700 text-blue-300 px-2.5 py-1 rounded-lg text-[10px] font-bold cursor-pointer"
+                          >
+                            Tramitar Processo
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 {canPenalControl && apiActive && (
                   <form

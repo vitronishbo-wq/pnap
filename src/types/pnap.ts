@@ -195,6 +195,7 @@ export type CustodyState =
  * Eixo 2 (Jurídico-Penal): Situação processual consolidada sobre N processos ativos.
  */
 export type LegalStatus =
+  | 'DETIDO'
   | 'PREVENTIVO'
   | 'CONDENADO'
   | 'RECORRENTE'
@@ -253,20 +254,63 @@ export interface EscapeInterval {
   captureDate: string; // YYYY-MM-DD
 }
 
+export type ProcessRole = 'PRINCIPAL' | 'CONEXO' | 'A_ORDEM';
+
+export type MedidaCoacaoType =
+  | 'PRISAO_PREVENTIVA'
+  | 'PRISAO_DOMICILIARIA'
+  | 'TERMO_IDENTIDADE_RESIDENCIA'
+  | 'CAUCAO'
+  | 'EXECUCAO_PENA';
+
+export type PreventiveSuspensionReason =
+  | 'INTERNAMENTO_HOSPITALAR'
+  | 'PERICIA_MEDICO_LEGAL'
+  | 'EVASAO'
+  | 'CARTA_ROGATORIA_DILIGENCIA_EXTERIOR'
+  | 'INCIDENTE_SUSPENSIVO_JUDICIAL';
+
+export interface PreventiveSuspensionInterval {
+  startDate: string; // YYYY-MM-DD
+  endDate?: string; // YYYY-MM-DD (ausente se suspensão ainda em curso)
+  reason: PreventiveSuspensionReason;
+  fundamentoLegal?: string;
+  documentRef?: string;
+}
+
+export type LcInstructionState =
+  | 'NAO_APLICAVEL'
+  | 'PENDENTE_INSTRUCAO'
+  | 'EM_INSTRUCAO_REABILITACAO'
+  | 'PARECER_EMITIDO'
+  | 'ENVIADO_TEP'
+  | 'CONCEDIDA'
+  | 'NEGADA'
+  | 'REVOGADA'
+  | 'VEDADA_ART_63';
+
 export interface PreventiveDeadlineEvaluation {
   processId: string;
   processNumber: string;
   phaseStatus: ProcessPhaseStatus;
   targetMilestone: ProcessMilestoneTarget;
   initialDetentionDate: string;
+  effectiveAnchorDate: string;
+  detencaoPreviaEDomiciliariaDias: number;
   especialComplexidade: boolean;
   especialComplexidadeAllowed: boolean;
+  acrescimo4Meses: boolean;
+  acrescimo4MesesAllowed: boolean;
+  baseMesesLimite: number;
   mesesLimite: number;
   diasFuga: number;
+  diasSuspensaoLegal: number;
   dataVencimentoPp: string;
   daysRemaining: number;
   alertLevel: PreventiveSlaAlertLevel;
   pausedForEscape: boolean;
+  suspendedLegalNow: boolean;
+  suspendedLegalReason?: string;
   escapePausedAt?: string;
   tacitMaintenanceBlocked: boolean;
   canGenerateExcessOficio: boolean;
@@ -286,15 +330,32 @@ export interface SentenceLiquidationEvaluation {
   diasPerdao: number;
   totalDiasPena: number;
   diasDetracao: number;
+  diasDomiciliaria: number;
   diasFuga: number;
   effectiveServedDays: number;
   sixMonthFloorDays: number;
   dataTermoPena: string;
   dataLicenca14: string | null;
   eligibleLicense14Today: boolean;
+  dataLc12: string | null;
+  dataLc23: string | null;
+  dataLc56Individual: string | null;
+  marcoLcAplicavel: '1/2' | '2/3' | '5/6' | 'VEDADA_ART_63' | 'NAO_APLICA';
   dataLc: string | null;
   eligibleLcToday: boolean;
-  lcRuleApplied: 'VEDADA_ART_63' | 'GRAVE_2_3' | 'NORMAL_MAX_HALF_6M' | 'PENA_ATE_6M_NAO_APLICA';
+  inLcPrepWindow: boolean;
+  lcPrepWindowDays: number;
+  daysToLc: number | null;
+  consentimentoReclusoExigido: boolean;
+  consentimentoReclusoRegistado: boolean;
+  decisaoJudicialLcEstado: 'PENDENTE' | 'CONCEDIDA' | 'NEGADA' | 'REVOGADA';
+  revokedParoleRemainingDays?: number;
+  lcRuleApplied:
+    | 'VEDADA_ART_63'
+    | 'GRAVE_2_3'
+    | 'FIVE_SIXTHS_GT_6Y'
+    | 'NORMAL_MAX_HALF_6M'
+    | 'PENA_ATE_6M_NAO_APLICA';
   lcBlockedReason?: string;
   twoThirdsDate?: string;
   pausedForEscape: boolean;
@@ -315,6 +376,7 @@ export interface SuccessiveExecutionEvaluation {
   isSuccessive: boolean;
   steps: SuccessiveExecutionStep[];
   sumTotalDiasPena: number;
+  sumExceeds6Years: boolean;
   uniqueDetractionDays: number;
   totalEscapeDays: number;
   totalPardonDays: number;
@@ -322,6 +384,8 @@ export interface SuccessiveExecutionEvaluation {
   fiveSixthsCapReached: boolean;
   combinedEndDate: string | null;
   hasInadmissibleLcCrime: boolean;
+  hasActiveLcRevocation?: boolean;
+  totalRevokedParoleDaysOut?: number;
 }
 
 export interface CumuloValidationResult {
@@ -349,6 +413,7 @@ export interface InmatePenalDeadlinesSummary {
       | 'LC_VEDADA_ART_63'
       | 'ELEGIVEL_LICENCA_1_4'
       | 'SUCESSIVA_5_6'
+      | 'AGUARDA_TRANSITO'
       | 'SUSPENSO_EVASAO';
     label: string;
     tone: 'ok' | 'warn' | 'danger' | 'info' | 'muted';
@@ -363,6 +428,7 @@ export interface InmatePenalDeadlinesSummary {
   canRequestLicense14: boolean;
   canInstructLc: boolean;
   lcBlockReason?: string;
+  awaitingTransitOrGuide: boolean;
   mustGenerateExcessPpOficio: boolean;
   excessPpBlocked: boolean;
   needsDirectorRedAlert: boolean;
@@ -372,6 +438,34 @@ export interface InmatePenalDeadlinesSummary {
  * Melhoria 2 & 3: Processo Judicial Individual (1 recluso pode ter N processos simultâneos).
  * A soltura definitiva é bloqueada se existir qualquer processo com isActive === true.
  */
+export interface JudicialDecisionHistoryEntry {
+  id: string;
+  kind:
+    | 'REGISTO_INICIAL'
+    | 'DESPACHO_FASE'
+    | 'DECISAO_FASE'
+    | 'ACRESCIMO_4M'
+    | 'SUSPENSAO_PP'
+    | 'SENTENCA_1A'
+    | 'TRANSITO'
+    | 'MANDADO'
+    | 'RECURSO'
+    | 'INDULTO_PERDAO'
+    | 'LC_DECISAO'
+    | 'REVOGACAO_LC'
+    | 'AJUSTE_LIQUIDACAO'
+    | 'EXTINCAO';
+  referenceDoc: string;
+  courtOrAuthority: string;
+  reason: string;
+  date: string;
+  recordedAt: string;
+  recordedByUid: string;
+  recordedByName: string;
+  previousState?: string;
+  newState?: string;
+}
+
 export interface JudicialProcess {
   processId: string;
   inmateId: string;
@@ -383,20 +477,75 @@ export interface JudicialProcess {
   crimeCategory: string;
   penalCodeArticle: string;
   legalStatus: LegalStatus;
+  processRole?: ProcessRole;
+  medidaCoacao?: MedidaCoacaoType;
   processPhaseStatus?: ProcessPhaseStatus;
+  situacaoJuridica?: LegalStatus;
+  faseProcessual?: ProcessPhaseStatus;
   initialDetentionDate?: string; // data_detencao_inicial (YYYY-MM-DD)
   especialComplexidade?: boolean;
   maxAbstractPenaltyYears?: number;
   complexityDispatchRef?: string;
+  acrescimo4Meses?: boolean; // Art. 283.º n.º 3 CPPA
+  acrescimo4MesesDispatchRef?: string;
+  suspensaoPreventivaIntervals?: PreventiveSuspensionInterval[];
+  diasSuspensaoPreventiva?: number;
   maintenanceDispatchRef?: string;
   excessJudgeDecisionRef?: string;
   excessOficioHistory?: Array<{ issuedAt: string; reference: string; issuedBy: string }>;
   crimeInadmissivelLc?: boolean; // Art. 63 CP
   crimeGraveTwoThirds?: boolean; // Art. 59.4 CP
+  jaBeneficiouLcAntes?: boolean; // Art. 59/60 CP (afasta 1/2 e exige 5/6 > 6a)
+  reincidente?: boolean;
+  consentimentoReclusoLc?: boolean;
+  consentimentoReclusoRef?: string;
+  consentimentoReclusoAt?: string;
+  estadoLc?: LcInstructionState;
+  decisaoJudicialLc?: {
+    estado: 'PENDENTE' | 'CONCEDIDA' | 'NEGADA' | 'REVOGADA';
+    tribunal?: string;
+    despachoRef?: string;
+    dataDecisao?: string;
+    observacoes?: string;
+  };
+  transitoEmJulgado?: {
+    transitado: boolean;
+    transitDate?: string;
+    hasPendingAppeal?: boolean;
+    appealRef?: string;
+    appealFiledAt?: string;
+    guiaExecucaoRef?: string;
+  };
+  execucaoPena?: {
+    startDate?: string;
+    penaAnos: number;
+    penaMeses: number;
+    penaDias?: number;
+    diasDetracao: number;
+    diasDomiciliaria?: number;
+    diasFuga: number;
+    diasPerdao: number;
+    dataTermoPena?: string;
+    revokedParoleRemainingDays?: number;
+  };
+  liberdadeCondicional?: {
+    marcoAplicavel?: '1/2' | '2/3' | '5/6' | 'VEDADA_ART_63' | 'NAO_APLICA';
+    data12?: string;
+    data23?: string;
+    data56?: string;
+    consentimentoRecluso?: boolean;
+    consentimentoRef?: string;
+    estadoInstrucao: LcInstructionState;
+    decisaoJudicialEstado?: 'PENDENTE' | 'CONCEDIDA' | 'NEGADA' | 'REVOGADA';
+    decisaoJudicialRef?: string;
+  };
   regime?: LegacyPrisonRegime;
   sentenceAcordaoNumber?: string;
   sentenceDate?: string;
   transitDate?: string;
+  hasPendingAppeal?: boolean;
+  guiaExecucaoRef?: string;
+  detentionTitleRef?: string;
   totalSentenceYears: number;
   totalSentenceMonths: number;
   totalSentenceDays?: number;
@@ -410,6 +559,7 @@ export interface JudicialProcess {
   endOfSentenceDate?: string;
   eligibleParoleDate?: string;
   twoThirdsDate?: string;
+  fiveSixthsDate?: string;
   isActive: boolean;
   cumuloTargetProcessId?: string; // processo_cumulo_id quando ABSORVIDO_CUMULO
   absorbedProcessIds?: string[];
@@ -421,10 +571,62 @@ export interface JudicialProcess {
   paroleDate?: string;
   revokedAt?: string;
   revocationOrderNumber?: string;
+  revokedParoleRemainingDays?: number;
   judicialRecidivismDeclared?: boolean;
+  decisionsHistory?: JudicialDecisionHistoryEntry[];
   cycleId?: string;
+  version?: number;
+  lastOperationId?: string;
+  processedOperationIds?: string[];
   updatedAt: string;
   updatedBy: string;
+}
+
+export type JudicialCommunicationType =
+  | 'OFICIO_EXCESSO_PP'
+  | 'OFICIO_REEXAME_PRAZO'
+  | 'OFICIO_INSTRUCAO_LC_TEP'
+  | 'OFICIO_PEDIDO_ORDEM_SOLTURA'
+  | 'REMESSA_RECURSO'
+  | 'COMUNICACAO_TRANSITO_GUIA'
+  | 'MANDADO_CAPTURA_SOLTURA';
+
+export type JudicialCommunicationStatus = 'EMITIDO' | 'PROTOCOLADO' | 'RECEBIDO_TRIBUNAL';
+
+export interface JudicialCommunicationRecord {
+  id: string;
+  protocolNumber: string;
+  furId: string;
+  matricula: string;
+  inmateName: string;
+  processId: string;
+  processNumber: string;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  documentType: JudicialCommunicationType;
+  recipientEntity: string; // Tribunal / PGR / SIC / TEP
+  issuingEntity: string; // Estabelecimento Prisional / Comando Provincial
+  issuedAt: string;
+  sentAt?: string;
+  receiptConfirmedAt?: string;
+  receiptProofRef?: string;
+  status: JudicialCommunicationStatus;
+  summary: string;
+  legalBasis?: string;
+  responsibleUid: string;
+  responsibleName: string;
+  version: number;
+  lastOperationId?: string;
+  processedOperationIds?: string[];
+  updatedAt: string;
+}
+
+export interface PenalControlWorkspaceKpis {
+  preventivosAtivos: number;
+  preventivosEmAlerta: number;
+  prazosCriticosExcesso: number;
+  elegiveisLc: number;
+  aguardandoGuiaTransito: number;
 }
 
 /**
@@ -453,6 +655,9 @@ export interface HealthAlertSummary {
   initialScreeningStatus?: InitialScreeningStatus;
   confidentialityAcknowledged?: boolean;
   lastTriagedAt?: string;
+  gestanteMes?: number;
+  restricaoCela?: string;
+  hospitalExternoAtivo?: boolean;
 }
 
 /**
@@ -845,13 +1050,27 @@ export interface AdmissionPsychologyInterview {
   interviewedByName: string;
 }
 
+export type RehabilitationCrimeFamilyBucket =
+  | 'PESSOAS'
+  | 'PROPRIEDADE'
+  | 'ORDEM_TRANQUILIDADE';
+
 export interface AdmissionRehabilitationIntake {
   familyEnvironment: string;
   effectiveEducation: string;
+  leituraEscrita?: 'DOMINA' | 'ELEMENTAR' | 'ANALFABETO';
+  profissaoAnterior?: string;
   workAptitude: string;
+  aptidoes?: string[];
+  contactosFamiliares?: string;
+  necessidadesEscolares?: string;
+  necessidadesLaborais?: string;
+  familiaDelitiva?: RehabilitationCrimeFamilyBucket;
+  blocoRecomendado?: 'BLOCO_A' | 'BLOCO_B' | 'BLOCO_C';
   socioEconomicStatus: string;
   internalConflictsOrCoDefendants?: string;
   observationPavilion30DaysConfirmed: boolean;
+  observationStartedAt?: string;
   observationEndDate: string;
   recommendedDefinitiveBlock: DefinitiveBlockCode;
   isPrimaryOffender?: boolean;
@@ -861,6 +1080,21 @@ export interface AdmissionRehabilitationIntake {
   recordedAt: string;
   recordedByUid: string;
   recordedByName: string;
+  version?: number;
+  lastOperationId?: string;
+}
+
+export interface CourtInsistenceEscalation {
+  enviadoDiretorProvincial: boolean;
+  diretorProvincialRef?: string;
+  enviadoDelegadoMinint: boolean;
+  delegadoMinintRef?: string;
+  copiaDiretorGeral: boolean;
+  copiaDiretorGeralRef?: string;
+  comunicadaEm: string;
+  comunicadaPorUid: string;
+  comunicadaPorNome: string;
+  observacoes?: string;
 }
 
 export interface AdmissionCourtRequestTask {
@@ -870,14 +1104,36 @@ export interface AdmissionCourtRequestTask {
   oficioNumber?: string;
   sentAt?: string;
   reiterationAt?: string;
+  insistenciaComunicacao?: CourtInsistenceEscalation;
   courtResponseReceivedAt?: string;
   courtConfirmationNotes?: string;
   handledByName?: string;
+  version?: number;
+  lastOperationId?: string;
+}
+
+export interface ObservationExtensionRequest {
+  estado: 'PENDENTE_AUTORIZACAO_SP' | 'AUTORIZADA' | 'REJEITADA';
+  diasAdicionais: number;
+  motivo: string;
+  novoPrazoAt: string;
+  propostoEm: string;
+  propostoPorUid: string;
+  propostoPorNome: string;
+  propostaDocRef?: string;
+  autorizadoEm?: string;
+  autorizadoPorUid?: string;
+  autorizadoPorNome?: string;
+  despachoSpRef?: string;
+  decisaoNotas?: string;
 }
 
 export interface AdmissionObservationAct {
-  status: 'PENDENTE' | 'CONCLUIDA';
+  status: 'PENDENTE' | 'PRORROGADA' | 'CONCLUIDA';
+  startedAtReception?: string;
   dueAt30Days: string;
+  effectiveDueAt?: string;
+  prorrogacao?: ObservationExtensionRequest;
   actNumber?: string;
   interviewDate?: string;
   summaryNotes?: string;
@@ -886,13 +1142,27 @@ export interface AdmissionObservationAct {
   signedByInmate?: boolean;
   sentToProvincialDirectorate?: boolean;
   provincialDispatchRef?: string;
+  provincialSentAt?: string;
   completedAt?: string;
+  completedByUid?: string;
   completedByName?: string;
+  version?: number;
+  lastOperationId?: string;
 }
 
+export type IndividualPlanKind = 'PIR' | 'PIA';
+export type IndividualPlanLifecycleState =
+  | 'PENDENTE'
+  | 'RASCUNHO'
+  | 'ATIVO'
+  | 'REVISAO'
+  | 'CONCLUIDO';
+
 export interface AdmissionIndividualPlan {
+  planId?: string;
+  planKind?: IndividualPlanKind;
   planType: 'REABILITACAO_CONDENADO' | 'ACOMPANHAMENTO_DETIDO';
-  status: 'PENDENTE' | 'ATIVO';
+  status: IndividualPlanLifecycleState;
   planNumber: string;
   recommendedRegime: LegacyPrisonRegime;
   workshopOrWork: string;
@@ -900,11 +1170,19 @@ export interface AdmissionIndividualPlan {
   schoolingGradeOrCourse: string;
   trainingActivities: string;
   leisureOccupation: string;
+  necessidadesEspeciais?: string;
+  medidasFlexibilidade?: string;
   inmateSignedOrFingerprint: boolean;
+  responsaveisTecnicos?: string[];
+  datasRevisao?: string[];
+  nextReviewDate?: string;
+  version?: number;
   createdAt: string;
   createdByUid: string;
   createdByName: string;
   createdByRole: UserRole;
+  updatedAt?: string;
+  lastOperationId?: string;
 }
 
 export interface AdmissionMedicalTriage72h {
@@ -1174,6 +1452,15 @@ export interface InmateRehabilitation {
   riskLevel?: 'BAIXO' | 'MEDIO' | 'ALTO' | 'MAXIMO';
   rehabOpinion?: 'FAVORAVEL' | 'NEUTRO' | 'DESFAVORAVEL';
   rehabOpinionNotes?: string;
+  activePlanId?: string;
+  activePlanKind?: IndividualPlanKind;
+  activePlanStatus?: IndividualPlanLifecycleState;
+  activePlanVersion?: number;
+  lastOpinionId?: string;
+  lastOpinionState?: 'PENDENTE' | 'FAVORAVEL' | 'NEUTRO' | 'DESFAVORAVEL';
+  lastOpinionDate?: string;
+  recommendedBlockTechnical?: 'BLOCO_A' | 'BLOCO_B' | 'BLOCO_C';
+  totalPeculioKz?: number;
   coarguidosIds?: string[];
   inimigosDeclaradosIds?: string[];
   youngAdultAdultCellOverride?: boolean;
@@ -1186,6 +1473,9 @@ export interface InmateDisciplinary {
   lastInfractionDate?: string;
   activeSanction?: string;
   visitsBlockedUntil?: string;
+  privacaoSaidaUntil?: string;
+  privacaoAtividadesUntil?: string;
+  activeDisciplinaryCaseIds?: string[];
   graveInfractionTrigger?: boolean;
   graveInfractionTriggerDate?: string;
   graveInfractionTriggerReason?: string;
@@ -1794,6 +2084,8 @@ export interface AdmissionRecord {
   psychologyInterview?: AdmissionPsychologyInterview;
   rehabilitationIntake?: AdmissionRehabilitationIntake;
   medicalTriage72h?: AdmissionMedicalTriage72h;
+  triageStartedAt?: string;
+  triageSlaDueAt?: string;
   courtRequestTask?: AdmissionCourtRequestTask;
   observationConclusionAct?: AdmissionObservationAct;
   individualPlan?: AdmissionIndividualPlan;
@@ -1845,6 +2137,11 @@ export interface ExitChecklistData {
   excessPreventiveDetentionDeclared?: boolean;
   warrantSignedAndStamped?: boolean;
   warrantAttachmentRef?: string;
+  warrantValidUntil?: string;
+  warrantTargetProcessId?: string;
+  warrantTargetInmateId?: string;
+  warrantRevoked?: boolean;
+  warrantStatus?: 'VALIDO' | 'REVOGADO';
   smeHandoverUnit?: string;
   smeDeliveryOfficer?: string;
   effectiveExitDateTime?: string;
@@ -2146,6 +2443,7 @@ export interface ExternalConductionRecord {
   establishmentId: string;
   tipo: ExternalConductionType;
   urgencia: boolean; // true = dispensa SLA 24h (e em SAUDE_EXTERNA atestada dispensa guia prévia)
+  solicitacaoSaidaMedicaId?: string;
   medicalPostAttestedBy?: string;
   medicalPostAttestedAt?: string;
   destinoEntidade: string;
@@ -2204,3 +2502,582 @@ export interface ExternalConductionRecord {
   updatedAt: string;
   version: number;
 }
+
+export type OperationalEventSourceModule =
+  | 'MOVIMENTACAO'
+  | 'CONTROLO_PENAL'
+  | 'SAUDE'
+  | 'REABILITACAO'
+  | 'VISITAS'
+  | 'DISCIPLINA';
+
+export type OperationalEventCategory =
+  | 'ESCOLTAS_AUDIENCIAS'
+  | 'LICENCAS'
+  | 'PRAZOS_PENAIS'
+  | 'SAUDE_TRIAGEM'
+  | 'REABILITACAO'
+  | 'VISITAS';
+
+export type OperationalEventPriority = 'CRITICA' | 'ALTA' | 'NORMAL';
+
+export type OperationalEventStatus =
+  | 'PENDENTE'
+  | 'ATRASADO'
+  | 'CONFIRMADO'
+  | 'CONCLUIDO';
+
+export type AgendaTimeWindow = 'HOJE' | 'AMANHA' | '72H' | '7D' | 'MES';
+
+export interface OperationalEventAck {
+  userId: string;
+  at: string;
+  actionNote: string;
+}
+
+export interface OperationalEvent {
+  id: string;
+  sourceModule: OperationalEventSourceModule;
+  sourceRecordId: string;
+  furId?: string;
+  category: OperationalEventCategory;
+  priority: OperationalEventPriority;
+  startAt: string;
+  status: OperationalEventStatus;
+  ackBy?: OperationalEventAck;
+  title: string;
+  subtitle?: string;
+  furLabel?: string;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  legalAlertTag?:
+    | 'AUDIENCIA_72H'
+    | 'ESCOLTA_48H'
+    | 'SOLTURA_60D'
+    | 'TRAVA_SOLTURA'
+    | 'EXCESSO_PP'
+    | 'ATRASO_LICENCA'
+    | 'FIM_ISOLAMENTO'
+    | 'TRIAGEM_SAUDE_72H'
+    | 'OBSERVACAO_30D'
+    | 'ENTREVISTA_DIRETOR'
+    | 'PEDIDO_SENTENCA_30D'
+    | 'INSISTENCIA_15D'
+    | 'REVISAO_PLANO'
+    | 'AVALIACAO_REAB'
+    | 'PARECER_PENDENTE';
+  legalBasisLabel?: string;
+}
+
+// --- MÓDULO DISCIPLINA (LEI N.º 8/08 ART. 85.º–97.º & DEC. EXEC. N.º 272/16 ART. 135.º–136.º) ---
+export type DisciplinarySeverity = 'LEVE' | 'GRAVE' | 'MUITO_GRAVE';
+
+export type DisciplinaryProcessState =
+  | 'AUTO_NOTICIA'
+  | 'INSTRUCAO_DEFESA'
+  | 'AGUARDANDO_DECISAO'
+  | 'AGUARDANDO_RECURSO'
+  | 'SANCAO_EM_EXECUCAO'
+  | 'CONCLUIDO'
+  | 'ARQUIVADO'
+  | 'REVOGADO';
+
+export type DisciplinarySanctionType =
+  | 'ADMOESTACAO'
+  | 'PRIVACAO_ATOS_RECREATIVOS'
+  | 'ISOLAMENTO_CELA'
+  | 'PRIVACAO_SAIDA'
+  | 'PRIVACAO_COMUNICACOES_VISITAS'
+  | 'PRIVACAO_ATIVIDADES_CULTURAIS_DESPORTIVAS';
+
+export interface DisciplinaryWitness {
+  id: string;
+  nome: string;
+  vinculo: 'AGENTE' | 'RECLUSO' | 'TERCEIRO';
+  declaracao: string;
+  registadoAt: string;
+  registadoPorNome: string;
+}
+
+export interface DisciplinaryReclusoHearing {
+  modalidade: 'DECLARACAO_ASSINADA' | 'AUTO_RECUSA';
+  declaracaoTexto: string;
+  assinadoRecluso: boolean;
+  testemunhaRecusa?: string;
+  docRef?: string;
+  registadoAt: string;
+  registadoPorUid: string;
+  registadoPorNome: string;
+}
+
+export interface DisciplinaryAutoNoticia {
+  numeroAuto: string;
+  registadoPorUid: string;
+  registadoPorNome: string;
+  registadoAt: string;
+  origemOcorrenciaId?: string;
+  dispensaProcessoFormal?: boolean; // Art. 85.º n.º 2 (Admoestação em falta leve)
+}
+
+export interface DisciplinaryInstructor {
+  uid: string;
+  nome: string;
+  role: UserRole;
+  designadoAt: string;
+}
+
+export interface DisciplinaryDirectorDecision {
+  resultado: 'ARQUIVADO' | 'SANCIONADO';
+  despachoDiretor: string;
+  fundamentacao: string;
+  decididoPorUid: string;
+  decididoPorNome: string;
+  decididoAt: string;
+  medidaCautelar?: boolean;
+  medidaCautelarJustificacao?: string;
+  comunicacaoRecluso: {
+    comunicada: boolean;
+    comunicadaAt?: string;
+    comunicadaPorNome?: string;
+    recusaAssinatura?: boolean;
+    docRef?: string;
+  };
+}
+
+export interface DisciplinaryAppeal {
+  prazoLimite7DiasUteis: string;
+  interposto: boolean;
+  interpostoAt?: string;
+  fundamentacao?: string;
+  docRef?: string;
+  decisaoRecurso?: 'PENDENTE' | 'IMPROCEDENTE' | 'PROVIDO_REVOGADO' | 'PROVIDO_ATENUADO';
+  decididoRecursoAt?: string;
+  decididoRecursoPor?: string;
+}
+
+export interface DisciplinaryDocumentRef {
+  docId: string;
+  titulo: string;
+  tipo: 'AUTO_NOTICIA' | 'AUDICAO' | 'PROVA' | 'DESPACHO' | 'RECURSO' | 'TERMO_ISOLAMENTO' | 'OUTRO';
+  ref: string;
+  criadoAt: string;
+  criadoPorNome: string;
+}
+
+export interface DisciplinaryStateHistoryEntry {
+  estadoAnterior?: DisciplinaryProcessState;
+  estadoNovo: DisciplinaryProcessState;
+  userId: string;
+  userName?: string;
+  at: string;
+  motivo: string;
+  docRef?: string;
+}
+
+export interface DisciplinaryIsolationCellLink {
+  pavilionId: string;
+  pavilionName?: string;
+  blockId: string;
+  cellId: string;
+  cellCode?: string;
+  previousPavilionId: string;
+  previousBlockId: string;
+  previousCellId: string;
+  movementIdEntrada?: string;
+  movementIdSaida?: string;
+  saidaConfirmadaAt?: string;
+  saidaConfirmadaPorNome?: string;
+}
+
+export interface ProcessoDisciplinar {
+  id: string;
+  caseNumber: string;
+  furId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  ocorrenciaId?: string;
+  gravidade: DisciplinarySeverity;
+  descricaoFatos: string;
+  dataFatos: string;
+  localFatos: string;
+  testemunhas: DisciplinaryWitness[];
+  meiosApreendidos: string[];
+  autoNoticia: DisciplinaryAutoNoticia;
+  responsavelInstrucao: DisciplinaryInstructor;
+  audicaoRecluso?: DisciplinaryReclusoHearing;
+  decisao?: DisciplinaryDirectorDecision;
+  sancaoTipo?: DisciplinarySanctionType;
+  sancaoDuracaoDias?: number;
+  sancaoInicio?: string;
+  sancaoFimPrevisto?: string;
+  sancaoFimEfetivo?: string;
+  isolamentoCela?: DisciplinaryIsolationCellLink;
+  recurso?: DisciplinaryAppeal;
+  estado: DisciplinaryProcessState;
+  documentos: DisciplinaryDocumentRef[];
+  historicoEstados: DisciplinaryStateHistoryEntry[];
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+}
+
+export interface IsolationHealthTask {
+  taskId: string;
+  processoId: string;
+  caseNumber: string;
+  furId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  diaNumero: number;
+  dataPrevista: string; // YYYY-MM-DD
+  status: 'PENDENTE' | 'REALIZADA';
+  profissionalUid?: string;
+  profissionalNome?: string;
+  assistenciaAt?: string;
+  tipoAssistencia?: 'AVALIACAO_MEDICA' | 'MEDICACAO' | 'AMBOS';
+  medicacaoAdministrada?: string;
+  observacaoClinica?: string; // Redigido/lido exclusivamente por HEALTH_SPECIALIST
+}
+
+// ============================================================================
+// MÓDULO SAÚDE (LEI N.º 8/08 ART. 51.º–58.º & DEC. EXEC. N.º 272/16 ART. 14.º, 120.º–137.º)
+// ============================================================================
+
+export type TriagemEntradaSaudeStatus = 'PENDENTE' | 'EM_OBSERVACAO' | 'CONCLUIDA';
+
+export interface TriagemSinaisVitais {
+  pressaoArterial?: string;
+  temperaturaC?: string;
+  frequenciaCardiaca?: string;
+  saturacaoO2?: string;
+  resumo?: string;
+}
+
+export interface TriagemLesoesEntrada {
+  possuiLesoes: boolean;
+  descricao?: string;
+  autoClinicoRef?: string;
+  autoFotograficoRef?: string;
+  fotoUrl?: string;
+}
+
+export interface TriagemEntradaSaude {
+  id: string;
+  furId: string;
+  admissionId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  status: TriagemEntradaSaudeStatus;
+  geradaEm: string;
+  prazo72hAt: string;
+  concluidaEm?: string;
+  urgenteEntrada?: boolean;
+  sinaisVitais: TriagemSinaisVitais;
+  lesoesEntrada: TriagemLesoesEntrada;
+  doencasCronicas: string[];
+  doencasTransmissiveis: string[];
+  grupoSanguineo?: string;
+  alertaContagio: boolean;
+  gestanteMes?: number;
+  restricaoCela?: string;
+  riscoSuicidio?: boolean;
+  mobilidadeReduzida?: boolean;
+  alergias?: string[];
+  dietas?: string[];
+  triageOutcome?: HealthRecord['triageOutcome'];
+  observacoesClinicas?: string;
+  profissionalUid?: string;
+  profissionalNome?: string;
+  updatedAt: string;
+}
+
+/** Alias de domínio para Visita Médica em Isolamento (consolidado com IsolationHealthTask) */
+export type VisitaMedicaIsolamento = IsolationHealthTask;
+
+export type TipoAtendimentoClinico =
+  | 'CONSULTA_ROTINA'
+  | 'URGENCIA'
+  | 'ENFERMARIA'
+  | 'ACOMPANHAMENTO_CRONICO'
+  | 'ALTA_ENFERMARIA';
+
+export interface AtendimentoClinico {
+  id: string;
+  furId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  atendimentoAt: string;
+  tipoAtendimento: TipoAtendimentoClinico;
+  queixa: string;
+  exameObjetivo: string;
+  diagnostico: string;
+  conduta?: string;
+  alertaContagio: boolean;
+  gestanteMes?: number;
+  restricaoCela?: string;
+  regimeInternamento: 'AMBULATORIO' | 'ENFERMARIA' | 'HOSPITAL_EXTERNO';
+  prescricaoIds: string[];
+  healthRecordId?: string;
+  profissionalUid: string;
+  profissionalNome: string;
+  immutable: true;
+  createdAt: string;
+}
+
+export type PrescricaoFarmaciaEstado =
+  | 'PRESCRITA'
+  | 'DISPENSADA_PARCIAL'
+  | 'DISPENSADA_TOTAL'
+  | 'SUSPENSA';
+
+export interface Prescricao {
+  id: string;
+  atendimentoId: string;
+  furId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  medicamento: string;
+  dosagem: string;
+  posologia: string;
+  duracaoDias: number;
+  viaAdministracao?: string;
+  farmaciaEstado: PrescricaoFarmaciaEstado;
+  loteFarmacia?: string;
+  quantidadeDispensada?: string;
+  dispensadaEm?: string;
+  dispensadaPorUid?: string;
+  dispensadaPorNome?: string;
+  prescritoEm: string;
+  prescritoPorUid: string;
+  prescritoPorNome: string;
+  updatedAt: string;
+}
+
+export type TipoSolicitacaoSaidaMedica =
+  | 'CONSULTA_ESPECIALIZADA'
+  | 'INTERNAMENTO_HOSPITALAR';
+
+export type EstadoSolicitacaoSaidaMedica =
+  | 'PENDENTE_ESCOLTA'
+  | 'EM_CONDUCAO'
+  | 'INTERNADO_HOSPITAL'
+  | 'CONCLUIDA'
+  | 'CANCELADA';
+
+export interface SolicitacaoSaidaMedica {
+  id: string;
+  furId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  tipoSolicitacao: TipoSolicitacaoSaidaMedica;
+  urgencia: boolean;
+  especialidade?: string;
+  unidadeHospitalarDestino: string;
+  justificativaClinica: string;
+  guiaMedicaRef?: string;
+  dataHoraSugerida: string;
+  retornoPrevisto?: string;
+  estado: EstadoSolicitacaoSaidaMedica;
+  conducaoId?: string;
+  solicitadoEm: string;
+  solicitadoPorUid: string;
+  solicitadoPorNome: string;
+  updatedAt: string;
+}
+
+/**
+ * Projeção estritamente operacional (não-clínica) visível a perfis não-clínicos.
+ * Contém zero diagnósticos, CID, queixas ou prescrições.
+ */
+export interface HealthOperationalCounters {
+  triagens72hPendentes: number;
+  visitasIsolamentoPendentes: number;
+  internadosHospitalExterno: number;
+  alertasIsolamentoSanitario: number;
+}
+
+// --- MÓDULO REABILITAÇÃO (LEI N.º 8/08 ART. 59.º–62.º, 65.º–68.º, 73.º & DEC. EXEC. N.º 272/16 ART. 16.º–21.º) ---
+export interface PlanoIndividualVersao {
+  versaoNumero: number;
+  estado: Exclude<IndividualPlanLifecycleState, 'PENDENTE'>;
+  regimeProposto: PrisonRegime;
+  trabalho: string;
+  formacao: string;
+  escolaridade: string;
+  atividadesFormativas: string;
+  temposLivres: string;
+  necessidadesEspeciais?: string;
+  medidasFlexibilidade?: string;
+  assinaturaOuDigitalRecluso: boolean;
+  responsaveisTecnicos: string[];
+  datasRevisao: string[];
+  motivoAlteracao?: string;
+  registadoAt: string;
+  registadoPorUid: string;
+  registadoPorNome: string;
+}
+
+export interface PlanoIndividualReabilitacao {
+  id: string;
+  planNumber: string;
+  furId: string;
+  internamentoId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  tipo: IndividualPlanKind; // PIR (Condenado) | PIA (Detido)
+  estado: Exclude<IndividualPlanLifecycleState, 'PENDENTE'>;
+  regimeProposto: PrisonRegime;
+  trabalho: string;
+  formacao: string;
+  escolaridade: string;
+  atividadesFormativas: string;
+  temposLivres: string;
+  necessidadesEspeciais?: string;
+  medidasFlexibilidade?: string;
+  assinaturaOuDigitalRecluso: boolean;
+  responsaveisTecnicos: string[];
+  datasRevisao: string[];
+  proximaRevisaoAt?: string;
+  versoes: PlanoIndividualVersao[];
+  version: number;
+  lastOperationId?: string;
+  processedOperationIds?: string[];
+  criadoEm: string;
+  criadoPorUid: string;
+  criadoPorNome: string;
+  updatedAt: string;
+}
+
+export type ModalidadeEnsinoFormacao =
+  | 'ALFABETIZACAO'
+  | 'ESCOLARIDADE'
+  | 'FORMACAO_PROFISSIONAL';
+
+export interface MatriculaEnsinoFormacao {
+  id: string;
+  furId: string;
+  internamentoId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  modalidade: ModalidadeEnsinoFormacao;
+  curso: string;
+  instituicaoFormador: string;
+  dataInicio: string;
+  dataFimPrevista?: string;
+  dataFimEfetiva?: string;
+  frequencia: string;
+  assiduidadePercent: number;
+  avaliacao?: string;
+  aproveitamento?: 'APROVADO' | 'EM_CURSO' | 'REPROVADO' | 'DESISTENCIA';
+  certificacao?: string;
+  prioridadeAplicada: boolean;
+  prioridadeMotivos: string[]; // ex: ['Idade < 25 anos', 'Analfabeto'] (nunca exclui outros)
+  estado: 'ATIVA' | 'CONCLUIDA' | 'INTERROMPIDA';
+  proximaAvaliacaoAt?: string;
+  registadoPorUid: string;
+  registadoPorNome: string;
+  version: number;
+  lastOperationId?: string;
+  processedOperationIds?: string[];
+  criadoEm: string;
+  updatedAt: string;
+}
+
+export type TipoEntidadeTrabalho = 'PUBLICA_EP' | 'PRIVADA';
+
+export interface RegistoTrabalhoOficina {
+  id: string;
+  furId: string;
+  internamentoId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  atividade: string;
+  entidade: string;
+  tipoEntidade: TipoEntidadeTrabalho;
+  local: string;
+  tipoTrabalho: 'OFICINA_EP' | 'SERVICOS_INTERNOS' | 'AGROPECUARIA' | 'EXTERNO_PROTOCOLADO';
+  aptidaoFisicoMental: 'APTO' | 'APTO_COM_ADAPTACAO' | 'INAPTO_TEMPORARIO';
+  consentimentoExpresso?: boolean; // Obrigatório === true se tipoEntidade === 'PRIVADA' (Art. 60.º n.º 4)
+  consentimentoDocRef?: string;
+  horario: string;
+  assiduidadePercent: number;
+  producao?: string;
+  remuneracaoPeculio: number; // Kz acumulados/registados em pecúlio
+  acidentes?: string;
+  avaliacao?: string;
+  dataInicio: string;
+  dataFim?: string;
+  proximaAvaliacaoAt?: string;
+  estado: 'ATIVO' | 'CONCLUIDO' | 'SUSPENSO';
+  registadoPorUid: string;
+  registadoPorNome: string;
+  version: number;
+  lastOperationId?: string;
+  processedOperationIds?: string[];
+  criadoEm: string;
+  updatedAt: string;
+}
+
+export type ParecerReabilitacaoEstado = 'PENDENTE' | 'FAVORAVEL' | 'DESFAVORAVEL';
+
+export interface ParecerReabilitacao {
+  id: string;
+  parecerNumber: string;
+  furId: string;
+  internamentoId: string;
+  processId?: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  estabelecimentoId: string;
+  finalidade?: 'GERAL' | 'REGIME' | 'LICENCA_SAIDA' | 'LIBERDADE_CONDICIONAL';
+  evolucao: string;
+  escolaridadeFormacao: string;
+  participacao: string;
+  assiduidade: string;
+  aproveitamento: string;
+  trabalho: string;
+  comportamento: string;
+  ambienteFamiliar: string;
+  recomendacoes: string;
+  anexos: string[];
+  tecnicoUid: string;
+  tecnicoNome: string;
+  dataParecer: string;
+  estado: ParecerReabilitacaoEstado;
+  informativoNaoVinculativo: true;
+  version: number;
+  lastOperationId?: string;
+  processedOperationIds?: string[];
+  criadoEm: string;
+  updatedAt: string;
+}
+
+export interface RehabilitationWorkspaceKpis {
+  emObservacao: number;
+  semPlanoIndividual: number;
+  emEnsinoFormacao: number;
+  emTrabalhoOficinas: number;
+}
+
+
+
+

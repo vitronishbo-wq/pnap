@@ -82,6 +82,7 @@ import {
   detectOtherActiveProcesses,
   evaluatePreventiveDetentionSla,
   isAutopsyMandatoryForDeath,
+  validateChainReleaseLock,
   validateConditionalParoleEligibilityForExit,
   validateWarrantRequirementForRelease
 } from '../utils/exitWorkflow';
@@ -2219,16 +2220,46 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       : undefined;
 
     if (isJudicialRelease && exitChecklistPayload) {
-      const warrantCheck = validateWarrantRequirementForRelease(exitModality, exitChecklistPayload);
-      if (!warrantCheck.valid) {
-        setFeedback({ type: 'err', text: warrantCheck.message || 'Mandado autenticado obrigatório.' });
+      const chainLock = validateChainReleaseLock(exitInmateProcesses, {
+        modality: exitModality,
+        extinguishProcessId,
+        checklist: exitChecklistPayload,
+        warrantNumber: exitDocNumber.trim(),
+        warrantIssuerAuthority: exitAuthority.trim(),
+        warrantValidUntil: exitChecklistPayload.warrantValidUntil,
+        warrantTargetProcessId: exitChecklistPayload.warrantTargetProcessId,
+        warrantTargetInmateId: exitChecklistPayload.warrantTargetInmateId,
+        warrantRevoked: exitChecklistPayload.warrantRevoked,
+        warrantStatus: exitChecklistPayload.warrantStatus,
+        inmateId: selectedExitInmate?.inmateId,
+        referenceDateIso: effectiveExitDate
+      });
+      if (!chainLock.allowedForProcessExtinction) {
+        setFeedback({
+          type: 'err',
+          text: chainLock.blockingReason || 'Mandado autenticado obrigatório ou processo bloqueado.'
+        });
+        return;
+      }
+      if (
+        chainLock.resultingMode === 'MANTIDO_OUTRO_PROCESSO' &&
+        !chainNextProcess &&
+        !(exitModality === 'LIBERDADE_PROVISORIA' && keepProcessActiveOnProvisional)
+      ) {
+        setFeedback({
+          type: 'err',
+          text:
+            chainLock.blockingReason ||
+            'Trava Cadeia-a-Cadeia: confirme manutenção à ordem de outro processo ativo.'
+        });
         return;
       }
       if (exitModality === 'LIBERDADE_CONDICIONAL' && selectedExitInmate) {
         const lcCheck = validateConditionalParoleEligibilityForExit(
           selectedExitInmate,
           exitInmateProcesses,
-          effectiveExitDate
+          effectiveExitDate,
+          extinguishProcessId
         );
         if (!lcCheck.valid) {
           setFeedback({
@@ -2794,7 +2825,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         text:
           res.transitionedCount > 0
             ? `Varredura automática concluída: ${res.transitionedCount} licença(s) vencida(s) marcada(s) em ATRASO_LICENCA (cela e efetivo preservados).`
-            : `Varredura automática concluída (${res.scannedCount} licença(s) verificada(s)): nenhuma licença vencida pendente.`
+            : `Varredura automática concluída (${res.checkedCount} licença(s) verificada(s)): nenhuma licença vencida pendente.`
       });
     } catch (err) {
       setFeedback({
@@ -6072,7 +6103,8 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                 ? validateConditionalParoleEligibilityForExit(
                     selectedExitInmate,
                     exitInmateProcesses,
-                    exitDate
+                    exitDate,
+                    extinguishProcessId
                   )
                 : { valid: true };
             const { remainingActive: chainedProcesses } = detectOtherActiveProcesses(
@@ -6237,7 +6269,8 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                         >
                           {activeProcesses.map((p) => (
                             <option key={p.processId} value={p.processId}>
-                              {p.processNumber} · {p.legalStatus} · {p.crimeCategory}
+                              {p.processNumber} · {p.legalStatus}
+                              {p.processRole === 'A_ORDEM' ? ' [À ORDEM]' : ''} · {p.crimeCategory}
                             </option>
                           ))}
                         </select>
@@ -6250,7 +6283,11 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                               className="mt-0.5 accent-blue-500"
                             />
                             <span>
-                              <strong>Cadeia a Cadeia:</strong> Recluso mantém {chainedProcesses.length} outro(s) processo(s) ativo(s) ({chainedProcesses.map((p) => p.processNumber).join(', ')}). Extinção apenas do processo selecionado; permanece fisicamente na unidade à ordem do processo seguinte.
+                              <strong>Cadeia a Cadeia:</strong> Recluso mantém {chainedProcesses.length} outro(s) processo(s) ativo(s) (
+                              {chainedProcesses
+                                .map((p) => `${p.processNumber}${p.processRole === 'A_ORDEM' ? ' [À ORDEM]' : ''}`)
+                                .join(', ')}
+                              ). Extinção apenas do processo selecionado; liberdade física bloqueada à ordem do processo seguinte.
                             </span>
                           </label>
                         )}

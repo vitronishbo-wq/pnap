@@ -29,7 +29,8 @@ import {
   detectOtherActiveProcesses,
   isAutopsyMandatoryForDeath,
   resolveReleaseStage,
-  scanPreventiveDetentionAlerts
+  scanPreventiveDetentionAlerts,
+  validateChainReleaseLock
 } from '../../utils/exitWorkflow';
 import {
   AlertTriangle,
@@ -257,6 +258,37 @@ export const ReleaseWorkflowPanel: React.FC<ReleaseWorkflowPanelProps> = ({
       peculioClosedAndDelivered: signPeculioClosed,
       stateUniformAndBeddingReturned: signUniformReturned
     };
+    const procsForLock = pnapStore.getProcessesForInmateOffline(rel.inmateId);
+    const chainLock = validateChainReleaseLock(procsForLock, {
+      modality: rel.reason,
+      extinguishProcessId: rel.extinguishProcessId,
+      checklist: checklistPayload,
+      warrantNumber: rel.alvaraNumber,
+      warrantIssuerAuthority: rel.judgeName,
+      warrantValidUntil: checklistPayload.warrantValidUntil,
+      warrantTargetProcessId: checklistPayload.warrantTargetProcessId,
+      warrantTargetInmateId: checklistPayload.warrantTargetInmateId,
+      warrantRevoked: checklistPayload.warrantRevoked,
+      warrantStatus: checklistPayload.warrantStatus,
+      inmateId: rel.inmateId,
+      referenceDateIso: rel.releaseDate
+    });
+    if (!chainLock.allowedForProcessExtinction) {
+      setFeedback({
+        type: 'err',
+        text: chainLock.blockingReason || 'Mandado inválido ou bloqueio legal ativo.'
+      });
+      return;
+    }
+    if (chainLock.resultingMode === 'MANTIDO_OUTRO_PROCESSO' && !signChainNextProcess) {
+      setFeedback({
+        type: 'err',
+        text:
+          chainLock.blockingReason ||
+          'Trava Cadeia-a-Cadeia: confirme manutenção à ordem do processo seguinte.'
+      });
+      return;
+    }
     if (!apiActive) {
       const res = pnapStore.signReleaseGuideOffline(currentUser, rel.releaseId, {
         exitChecklist: checklistPayload,
@@ -769,7 +801,10 @@ export const ReleaseWorkflowPanel: React.FC<ReleaseWorkflowPanelProps> = ({
                         <div className="text-xs font-bold text-blue-200 flex items-center gap-1.5">
                           <Scale className="w-4 h-4 text-blue-400" />
                           <span>
-                            Trava Cadeia a Cadeia: outro processo ativo ({signRemainingProcs[0].processNumber})
+                            Trava Cadeia a Cadeia: {signRemainingProcs.length} processo(s) ativo(s) (
+                            {signRemainingProcs
+                              .map((p) => `${p.processNumber}${p.processRole === 'A_ORDEM' ? ' [À ORDEM]' : ''}`)
+                              .join(', ')})
                           </span>
                         </div>
                         <label className="flex items-center gap-2 text-[11px] text-slate-200 cursor-pointer">
@@ -780,7 +815,7 @@ export const ReleaseWorkflowPanel: React.FC<ReleaseWorkflowPanelProps> = ({
                             className="accent-blue-500"
                           />
                           <span>
-                            Extinto apenas o processo atual · manter recluso fisicamente à ordem do processo seguinte
+                            Extinto apenas o processo atual · manter recluso fisicamente à ordem do processo seguinte (liberdade física bloqueada)
                           </span>
                         </label>
                       </div>

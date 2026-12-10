@@ -102,7 +102,7 @@ export const PnapHeader: React.FC<PnapHeaderProps> = ({
             <span className="truncate font-medium text-slate-300">
               {activeArea === 'admin'
                 ? 'RDPA 2024 · 21 Províncias'
-                : `Zona Operacional: ${provinceName}`}
+                : currentUser.profile.rank}
             </span>
             {currentUser.assignments.assignedEstablishmentId && activeArea === 'operational' && (
               <span className="hidden md:inline text-slate-500 truncate">

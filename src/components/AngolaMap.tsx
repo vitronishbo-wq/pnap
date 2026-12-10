@@ -91,7 +91,6 @@ export const AngolaMap: React.FC<AngolaMapProps> = ({
 
   const isProvincialFocus = !hasGlobalScope || !nationalOverviewActive;
   const currentProvinceMeta = PROVINCES_DATA[selectedProvinceId];
-  const currentStats = pnapStore.getProvinceStats(selectedProvinceId);
   const establishments = pnapStore.getEstablishments(selectedProvinceId);
 
   const selectedProjected = ANGOLA_PROJECTED_PROVINCES.find(
@@ -122,36 +121,21 @@ export const AngolaMap: React.FC<AngolaMapProps> = ({
         <div className="min-w-0">
           <h2 className="text-[11px] md:text-xs font-bold tracking-wider text-slate-300 uppercase truncate">
             {isProvincialFocus
-              ? `Zona Operacional · ${currentProvinceMeta?.name || selectedProvinceId}`
+              ? `Mapa Operacional · ${currentProvinceMeta?.name || selectedProvinceId}`
               : 'RDPA 2024 · 21 Províncias'}
           </h2>
           {isProvincialFocus && currentProvinceMeta && (
             <p className="text-[10px] text-slate-400 truncate mt-0.5">
               Capital: {currentProvinceMeta.capital} · {establishments.length}{' '}
-              {establishments.length === 1 ? 'unidade prisional' : 'unidades prisionais'}
+              {establishments.length === 1 ? 'estabelecimento' : 'estabelecimentos'}
             </p>
           )}
         </div>
 
-        {/* Métricas essenciais inline sem cápsula pesada */}
-        <div className="flex items-center gap-2 text-[10px] md:text-xs font-medium text-slate-300 shrink-0 tabular-nums">
-          <span className="font-semibold text-white flex items-center gap-1">
-            <MapPin className="w-3 h-3 text-blue-400" />
-            {currentProvinceMeta?.shortCode || selectedProvinceId.toUpperCase()}
-          </span>
-          <span aria-hidden="true" className="text-slate-600">·</span>
-          <span>{currentStats.activeInmates.toLocaleString()} reclusos</span>
-          <span aria-hidden="true" className="text-slate-600">·</span>
-          <span
-            className={
-              currentStats.occupancyRate > 90
-                ? 'text-amber-400 font-bold'
-                : 'text-emerald-400 font-bold'
-            }
-          >
-            {currentStats.occupancyRate}%
-          </span>
-        </div>
+        <span className="text-[10px] md:text-xs font-semibold text-white flex items-center gap-1 shrink-0">
+          <MapPin className="w-3 h-3 text-blue-400" />
+          {currentProvinceMeta?.shortCode || selectedProvinceId.toUpperCase()}
+        </span>
       </div>
 
       {/* Aviso inline de isolamento de jurisdição */}
@@ -268,22 +252,22 @@ export const AngolaMap: React.FC<AngolaMapProps> = ({
                   opacity="0.75"
                   transform="rotate(-90 25 240)"
                 >
-                  ATLANTIC OCEAN
+                  OCEANO ATLÂNTICO
                 </text>
                 <text x="28" y="22" fill="#64748b" fontSize="8" fontWeight="600" letterSpacing="0.5" opacity="0.7">
-                  REP. OF CONGO
+                  REP. DO CONGO
                 </text>
                 <text x="270" y="75" fill="#64748b" fontSize="9.5" fontWeight="700" letterSpacing="1" opacity="0.7">
-                  DEMOCRATIC REPUBLIC
+                  REP. DEMOCRÁTICA
                 </text>
                 <text x="290" y="90" fill="#64748b" fontSize="8.5" fontWeight="700" letterSpacing="1" opacity="0.7">
-                  OF THE CONGO
+                  DO CONGO
                 </text>
                 <text x="440" y="475" fill="#64748b" fontSize="9" fontWeight="700" letterSpacing="1" opacity="0.7">
-                  ZAMBIA
+                  ZÂMBIA
                 </text>
                 <text x="210" y="542" fill="#64748b" fontSize="9" fontWeight="700" letterSpacing="1" opacity="0.7">
-                  NAMIBIA
+                  NAMÍBIA
                 </text>
               </g>
             )}

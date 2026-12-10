@@ -95,7 +95,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
         {/* Operações Principais */}
         <div>
           <div className="px-2.5 mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-            Operações Principais
+            OPERAÇÕES
           </div>
           <div className="space-y-1">
             {PRIMARY_OPERATIONAL_MODULES.map((mod) => {
@@ -130,22 +130,29 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
               <div className="space-y-0.5">
                 {items.map((mod) => {
                   const isActive = activeView === mod.id;
+                  const isPrep = mod.status === 'PREPARATION';
                   return (
                     <button
                       key={mod.id}
                       type="button"
-                      onClick={() => onSelectSecondary(mod.id)}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer ${
-                        isActive
-                          ? 'bg-blue-600/25 text-blue-200 border border-blue-500/40 font-semibold'
-                          : 'text-slate-300 hover:bg-slate-800/60 hover:text-white border border-transparent'
+                      disabled={isPrep}
+                      title={isPrep ? 'Módulo em preparação' : mod.label}
+                      onClick={() => {
+                        if (!isPrep) onSelectSecondary(mod.id);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-all ${
+                        isPrep
+                          ? 'opacity-45 pointer-events-none text-slate-400 border border-transparent'
+                          : isActive
+                          ? 'bg-blue-600/25 text-blue-200 border border-blue-500/40 font-semibold cursor-pointer'
+                          : 'text-slate-300 hover:bg-slate-800/60 hover:text-white border border-transparent cursor-pointer'
                       }`}
                     >
                       <span className="flex items-center gap-2 min-w-0">
                         {SECONDARY_ICONS[mod.id]}
                         <span className="truncate">{mod.label}</span>
                       </span>
-                      {mod.status === 'PREPARATION' && (
+                      {isPrep && (
                         <span className="text-[9px] text-slate-500 font-medium shrink-0">
                           Prep.
                         </span>

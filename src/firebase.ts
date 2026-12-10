@@ -103,6 +103,40 @@ export async function reauthenticateWithGoogle(): Promise<User> {
   return result.user;
 }
 
+export function formatFirebaseAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : '';
+
+  const matchCode = code || (msg.match(/auth\/[a-z0-9-]+/i)?.[0] ?? '');
+
+  switch (matchCode) {
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'Sessão não iniciada. A janela de autenticação foi fechada.';
+    case 'auth/popup-blocked':
+      return 'Janela de autenticação bloqueada pelo navegador. Permita pop-ups para continuar.';
+    case 'auth/network-request-failed':
+      return 'Falha de ligação ao serviço de autenticação. Verifique a internet.';
+    case 'auth/unauthorized-domain':
+      return 'Domínio não autorizado para autenticação institucional.';
+    case 'auth/user-mismatch':
+    case 'auth/requires-recent-login':
+      return 'Confirme a autenticação utilizando a mesma conta institucional ativa.';
+    case 'auth/user-disabled':
+      return 'Esta conta institucional encontra-se suspensa.';
+    case 'auth/too-many-requests':
+      return 'Demasiadas tentativas seguidas. Aguarde alguns instantes e tente novamente.';
+    default:
+      if (!msg || /firebase:/i.test(msg) || /auth\//i.test(msg)) {
+        return 'Sessão não iniciada. Tente novamente.';
+      }
+      return msg;
+  }
+}
+
 export function getEnrolledMfaInfo(user: User | null): { count: number; factors: Array<{ uid: string; factorId: string; displayName?: string | null }> } {
   if (!user) return { count: 0, factors: [] };
   try {

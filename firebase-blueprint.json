@@ -385,7 +385,15 @@
         },
         "legalStatus": {
           "type": "string",
-          "enum": ["PREVENTIVO", "CONDENADO", "RECORRENTE", "TRANSITO_EM_JULGADO", "EXTINTO"]
+          "enum": ["DETIDO", "PREVENTIVO", "CONDENADO", "RECORRENTE", "TRANSITO_EM_JULGADO", "EXTINTO"]
+        },
+        "processRole": {
+          "type": "string",
+          "enum": ["PRINCIPAL", "CONEXO", "A_ORDEM"]
+        },
+        "medidaCoacao": {
+          "type": "string",
+          "enum": ["PRISAO_PREVENTIVA", "PRISAO_DOMICILIARIA", "TERMO_IDENTIDADE_RESIDENCIA", "CAUCAO", "EXECUCAO_PENA"]
         },
         "isActive": {
           "type": "boolean"
@@ -493,6 +501,30 @@
           "maxItems": 50
         },
         "escapePausedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "acrescimo4Meses": {
+          "type": "boolean"
+        },
+        "acrescimo4MesesDispatchRef": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "diasSuspensaoPreventiva": {
+          "type": "integer"
+        },
+        "fiveSixthsDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "hasPendingAppeal": {
+          "type": "boolean"
+        },
+        "consentimentoReclusoLc": {
+          "type": "boolean"
+        },
+        "estadoLc": {
           "type": "string",
           "maxLength": 64
         },
@@ -1212,6 +1244,278 @@
         }
       },
       "required": ["conducaoId", "furId", "internamentoId", "provinceId", "establishmentId", "tipo", "status"]
+    },
+    "ProcessoDisciplinar": {
+      "title": "ProcessoDisciplinar",
+      "description": "Processo disciplinar formal vinculado à FUR (Lei n.º 8/08 Art. 85.º–97.º e Dec. Exec. n.º 272/16 Art. 135.º–136.º).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "caseNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "furId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "provinceId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "estabelecimentoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ocorrenciaId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "gravidade": {
+          "type": "string",
+          "enum": ["LEVE", "GRAVE", "MUITO_GRAVE"]
+        },
+        "estado": {
+          "type": "string",
+          "enum": [
+            "AUTO_NOTICIA",
+            "INSTRUCAO_DEFESA",
+            "AGUARDANDO_DECISAO",
+            "AGUARDANDO_RECURSO",
+            "SANCAO_EM_EXECUCAO",
+            "CONCLUIDO",
+            "ARQUIVADO",
+            "REVOGADO"
+          ]
+        },
+        "sancaoTipo": {
+          "type": "string",
+          "enum": [
+            "ADMOESTACAO",
+            "PRIVACAO_ATOS_RECREATIVOS",
+            "ISOLAMENTO_CELA",
+            "PRIVACAO_SAIDA",
+            "PRIVACAO_COMUNICACOES_VISITAS",
+            "PRIVACAO_ATIVIDADES_CULTURAIS_DESPORTIVAS"
+          ]
+        }
+      },
+      "required": ["id", "caseNumber", "furId", "provinceId", "estabelecimentoId", "gravidade", "estado"]
+    },
+    "IsolationHealthTask": {
+      "title": "IsolationHealthTask",
+      "description": "Tarefa diária obrigatória de assistência médica e medicamentosa em isolamento disciplinar (Art. 135.º NEP).",
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "processoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "furId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "provinceId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "estabelecimentoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "dataPrevista": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDENTE", "REALIZADA"]
+        }
+      },
+      "required": ["taskId", "processoId", "furId", "provinceId", "estabelecimentoId", "dataPrevista", "status"]
+    },
+    "TriagemEntradaSaude": {
+      "title": "TriagemEntradaSaude",
+      "description": "Triagem clínica obrigatória de entrada em 72h (Art. 14.º NEP).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "furId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "admissionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provinceId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "estabelecimentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["PENDENTE", "EM_OBSERVACAO", "CONCLUIDA"] },
+        "alertaContagio": { "type": "boolean" }
+      },
+      "required": ["id", "furId", "admissionId", "provinceId", "estabelecimentoId", "status"]
+    },
+    "AtendimentoClinico": {
+      "title": "AtendimentoClinico",
+      "description": "Registo clínico imutável de consulta/enfermaria vinculado à FUR (Art. 120.º NEP).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "furId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provinceId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "estabelecimentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tipoAtendimento": {
+          "type": "string",
+          "enum": ["CONSULTA_ROTINA", "URGENCIA", "ENFERMARIA", "ACOMPANHAMENTO_CRONICO", "ALTA_ENFERMARIA"]
+        },
+        "diagnostico": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      },
+      "required": ["id", "furId", "provinceId", "estabelecimentoId", "tipoAtendimento", "diagnostico"]
+    },
+    "Prescricao": {
+      "title": "Prescricao",
+      "description": "Prescrição medicamentosa vinculada a atendimento e controlada pela farmácia do EP.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "atendimentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "furId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provinceId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "estabelecimentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "farmaciaEstado": {
+          "type": "string",
+          "enum": ["PRESCRITA", "DISPENSADA_PARCIAL", "DISPENSADA_TOTAL", "SUSPENSA"]
+        }
+      },
+      "required": ["id", "atendimentoId", "furId", "provinceId", "estabelecimentoId", "farmaciaEstado"]
+    },
+    "SolicitacaoSaidaMedica": {
+      "title": "SolicitacaoSaidaMedica",
+      "description": "Encaminhamento médico para consulta externa ou internamento hospitalar.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "furId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provinceId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "estabelecimentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tipoSolicitacao": { "type": "string", "enum": ["CONSULTA_ESPECIALIZADA", "INTERNAMENTO_HOSPITALAR"] },
+        "urgencia": { "type": "boolean" },
+        "estado": {
+          "type": "string",
+          "enum": ["PENDENTE_ESCOLTA", "EM_CONDUCAO", "INTERNADO_HOSPITAL", "CONCLUIDA", "CANCELADA"]
+        }
+      },
+      "required": ["id", "furId", "provinceId", "estabelecimentoId", "tipoSolicitacao", "estado"]
+    },
+    "PlanoIndividualReabilitacao": {
+      "title": "PlanoIndividualReabilitacao",
+      "description": "Plano Individual de Reabilitação (PIR) ou Acompanhamento (PIA) versionado e vinculado à FUR + internamentoId.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "planNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "furId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "internamentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provinceId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "estabelecimentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tipo": { "type": "string", "enum": ["PIR", "PIA"] },
+        "estado": { "type": "string", "enum": ["RASCUNHO", "ATIVO", "REVISAO", "CONCLUIDO"] },
+        "version": { "type": "integer" }
+      },
+      "required": ["id", "planNumber", "furId", "internamentoId", "provinceId", "estabelecimentoId", "tipo", "estado", "version"]
+    },
+    "MatriculaEnsinoFormacao": {
+      "title": "MatriculaEnsinoFormacao",
+      "description": "Matrícula de alfabetização, escolaridade ou formação profissional vinculada à FUR + internamentoId.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "furId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "internamentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provinceId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "estabelecimentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "modalidade": { "type": "string", "enum": ["ALFABETIZACAO", "ESCOLARIDADE", "FORMACAO_PROFISSIONAL"] },
+        "estado": { "type": "string", "enum": ["ATIVA", "CONCLUIDA", "INTERROMPIDA"] },
+        "version": { "type": "integer" }
+      },
+      "required": ["id", "furId", "internamentoId", "provinceId", "estabelecimentoId", "modalidade", "estado", "version"]
+    },
+    "RegistoTrabalhoOficina": {
+      "title": "RegistoTrabalhoOficina",
+      "description": "Registo laboral/oficina com controlo de entidade privada (consentimento expresso Art. 60.º n.º 4) e pecúlio.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "furId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "internamentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provinceId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "estabelecimentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tipoEntidade": { "type": "string", "enum": ["PUBLICA_EP", "PRIVADA"] },
+        "estado": { "type": "string", "enum": ["ATIVO", "CONCLUIDO", "SUSPENSO"] },
+        "version": { "type": "integer" }
+      },
+      "required": ["id", "furId", "internamentoId", "provinceId", "estabelecimentoId", "tipoEntidade", "estado", "version"]
+    },
+    "ParecerReabilitacao": {
+      "title": "ParecerReabilitacao",
+      "description": "Parecer técnico de reabilitação estritamente informativo/histórico (nunca vinculativo).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "parecerNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "furId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "internamentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provinceId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "estabelecimentoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "estado": { "type": "string", "enum": ["PENDENTE", "FAVORAVEL", "DESFAVORAVEL"] },
+        "informativoNaoVinculativo": { "type": "boolean" },
+        "version": { "type": "integer" }
+      },
+      "required": ["id", "parecerNumber", "furId", "internamentoId", "provinceId", "estabelecimentoId", "estado", "informativoNaoVinculativo", "version"]
+    },
+    "JudicialCommunicationRecord": {
+      "title": "JudicialCommunicationRecord",
+      "description": "Ofício ou comunicação oficial do Controlo Penal ao Tribunal, PGR, SIC ou TEP com protocolo e comprovativo.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "protocolNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "furId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "processId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provinceId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "establishmentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "documentType": {
+          "type": "string",
+          "enum": [
+            "OFICIO_EXCESSO_PP",
+            "OFICIO_REEXAME_PRAZO",
+            "OFICIO_INSTRUCAO_LC_TEP",
+            "OFICIO_PEDIDO_ORDEM_SOLTURA",
+            "REMESSA_RECURSO",
+            "COMUNICACAO_TRANSITO_GUIA",
+            "MANDADO_CAPTURA_SOLTURA"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["EMITIDO", "PROTOCOLADO", "RECEBIDO_TRIBUNAL"]
+        },
+        "version": { "type": "integer" }
+      },
+      "required": ["id", "protocolNumber", "furId", "processId", "provinceId", "establishmentId", "documentType", "status", "version"]
     }
   },
   "firestore": {
@@ -1290,6 +1594,50 @@
     "/pnap_conducoes_externas/{conducaoId}": {
       "schema": { "$ref": "#/entities/ConducaoExterna" },
       "description": "Conduções externas, escoltas, baixas hospitalares e retornos na Portaria."
+    },
+    "/pnap_disciplinary_cases/{caseId}": {
+      "schema": { "$ref": "#/entities/ProcessoDisciplinar" },
+      "description": "Processos disciplinares formais, autos de notícia, defesas, recursos e sanções em execução."
+    },
+    "/pnap_isolation_health_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/IsolationHealthTask" },
+      "description": "Tarefas diárias de assistência médica e medicamentosa durante isolamento disciplinar (sigilo clínico)."
+    },
+    "/pnap_health_triages/{triageId}": {
+      "schema": { "$ref": "#/entities/TriagemEntradaSaude" },
+      "description": "Triagens clínicas obrigatórias de admissão (72h NEP) com acesso exclusivo a HEALTH_SPECIALIST."
+    },
+    "/pnap_health_consultations/{atendimentoId}": {
+      "schema": { "$ref": "#/entities/AtendimentoClinico" },
+      "description": "Atendimentos clínicos imutáveis na FUR com acesso exclusivo a HEALTH_SPECIALIST."
+    },
+    "/pnap_health_prescriptions/{prescricaoId}": {
+      "schema": { "$ref": "#/entities/Prescricao" },
+      "description": "Prescrições medicamentosas controladas pela farmácia do EP."
+    },
+    "/pnap_health_exit_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/SolicitacaoSaidaMedica" },
+      "description": "Solicitações de saída médica que originam conduções externas SAUDE_EXTERNA."
+    },
+    "/pnap_rehab_plans/{planId}": {
+      "schema": { "$ref": "#/entities/PlanoIndividualReabilitacao" },
+      "description": "Planos Individuais de Reabilitação (PIR) e Acompanhamento (PIA) com histórico imutável de versões."
+    },
+    "/pnap_rehab_education/{educationId}": {
+      "schema": { "$ref": "#/entities/MatriculaEnsinoFormacao" },
+      "description": "Matrículas de alfabetização, escolaridade e formação profissional."
+    },
+    "/pnap_rehab_work/{workId}": {
+      "schema": { "$ref": "#/entities/RegistoTrabalhoOficina" },
+      "description": "Registos de trabalho prisional, oficinas e pecúlio acumulado."
+    },
+    "/pnap_rehab_opinions/{opinionId}": {
+      "schema": { "$ref": "#/entities/ParecerReabilitacao" },
+      "description": "Pareceres técnicos informativos de evolução e comportamento."
+    },
+    "/pnap_judicial_communications/{communicationId}": {
+      "schema": { "$ref": "#/entities/JudicialCommunicationRecord" },
+      "description": "Comunicações e ofícios judiciais protocolados (Tribunal, PGR, SIC, TEP) vinculados à FUR e ao processo."
     }
   }
 }

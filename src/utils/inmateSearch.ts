@@ -129,7 +129,12 @@ export function matchesCustodyScope(
       state === 'HOSPITALIZADO_EXTERNO' ||
       state === 'EM_ATIVIDADE_PRODUTIVA_EXTERNA' ||
       state === 'EM_PASSE_EXTRAPENAL';
-    return isPresent && (item.legalStatus === 'PREVENTIVO' || item.legalStatus === 'RECORRENTE');
+    return (
+      isPresent &&
+      (item.legalStatus === 'DETIDO' ||
+        item.legalStatus === 'PREVENTIVO' ||
+        item.legalStatus === 'RECORRENTE')
+    );
   }
   return true;
 }
@@ -412,9 +417,9 @@ export const ARCHIVE_CATEGORIES_META: Array<{
   { id: 'ALL', label: 'Todos os Arquivos (FUR)', description: 'Base nacional unificada sem duplicação' },
   { id: 'DETIDOS_SOLTOS', label: 'Detidos Soltos', description: 'Preventivos com libertação registada' },
   { id: 'CONDENADOS_SOLTOS', label: 'Condenados Soltos', description: 'Condenados com saída definitiva ou condicional' },
-  { id: 'FORAGIDOS', label: 'Foragidos / Evadidos', description: 'Ocorrência de evasão ativa pendente' },
+  { id: 'FORAGIDOS', label: 'Evadidos', description: 'Ocorrência de evasão ativa pendente' },
   { id: 'HOSPITALIZADOS', label: 'Hospitalizados', description: 'Internamento hospitalar externo com vaga reservada' },
-  { id: 'PASSE_EXTRAPENAL', label: 'Em Passe Extrapenal', description: 'Autorização temporária ou não regresso de passe' },
+  { id: 'PASSE_EXTRAPENAL', label: 'Em Licença de Saída', description: 'Autorização temporária ou não regresso de licença de saída' },
   { id: 'ATIVIDADE_PRODUTIVA', label: 'Atividade Produtiva Externa', description: 'Destacamento laboral externo autorizado' },
   { id: 'ACTIVOS', label: 'Ativos na Unidade', description: 'Presentes na unidade ou em diligência' },
   { id: 'TRANSFERENCIA', label: 'Em Transferência / Trânsito', description: 'Guia despachada aguardando receção' },
