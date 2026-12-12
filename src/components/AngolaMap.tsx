@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { EstablishmentProfile, ProvinceId } from '../types/pnap';
+import { EstablishmentProfile, PnapUser, ProvinceId } from '../types/pnap';
 import { PROVINCES_DATA } from '../data/mockPnapData';
 import { ANGOLA_PROJECTED_PROVINCES, ProjectedProvince } from '../data/angolaVectorMapData';
 import { pnapStore } from '../services/pnapStore';
@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 
 interface AngolaMapProps {
+  currentUser?: PnapUser;
   selectedProvinceId: ProvinceId;
   onSelectProvince: (provinceId: ProvinceId) => void;
   userRole: string;
@@ -30,6 +31,7 @@ interface AngolaMapProps {
 }
 
 export const AngolaMap: React.FC<AngolaMapProps> = ({
+  currentUser,
   selectedProvinceId,
   onSelectProvince,
   userRole,
@@ -91,7 +93,9 @@ export const AngolaMap: React.FC<AngolaMapProps> = ({
 
   const isProvincialFocus = !hasGlobalScope || !nationalOverviewActive;
   const currentProvinceMeta = PROVINCES_DATA[selectedProvinceId];
-  const establishments = pnapStore.getEstablishments(selectedProvinceId);
+  const establishments = currentUser
+    ? pnapStore.getScopedEstablishments(currentUser, selectedProvinceId)
+    : pnapStore.getEstablishments(selectedProvinceId);
 
   const selectedProjected = ANGOLA_PROJECTED_PROVINCES.find(
     (p) => p.provinceId === selectedProvinceId

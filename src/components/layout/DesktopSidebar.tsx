@@ -25,7 +25,15 @@ import {
   type SecondaryOperationalId
 } from '../../navigation/pnapNavigation';
 
+import type { PnapUser } from '../../types/pnap';
+import {
+  getRoleWorkspacePolicy,
+  isRoleAllowedInPrimaryArea,
+  isRoleAllowedInSecondaryModule
+} from '../../utils/scopePolicy';
+
 interface DesktopSidebarProps {
+  currentUser: PnapUser;
   activeView: OperationalViewId;
   onSelectHome: () => void;
   onSelectPrimary: (id: PrimaryOperationalId) => void;
@@ -58,11 +66,21 @@ const GROUP_ORDER: SecondaryGroupId[] = [
 ];
 
 export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
+  currentUser,
   activeView,
   onSelectHome,
   onSelectPrimary,
   onSelectSecondary
 }) => {
+  const role = currentUser.assignments.role;
+  const policy = getRoleWorkspacePolicy(role);
+  const visiblePrimary = PRIMARY_OPERATIONAL_MODULES.filter((mod) =>
+    isRoleAllowedInPrimaryArea(role, mod.id)
+  );
+  const allVisibleSecondary = getVisibleSecondaryModules().filter((mod) =>
+    isRoleAllowedInSecondaryModule(role, mod.id)
+  );
+
   return (
     <aside
       aria-label="Sidebar operacional"
@@ -77,51 +95,56 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
 
       <div className="flex-1 overflow-y-auto p-2 space-y-4">
         {/* Início / Mapa */}
-        <div>
-          <button
-            type="button"
-            onClick={onSelectHome}
-            className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-              activeView === 'home'
-                ? 'bg-blue-600/20 text-blue-200 border border-blue-500/40'
-                : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border border-transparent'
-            }`}
-          >
-            <Map className="w-4 h-4 text-blue-400 shrink-0" />
-            <span>Mapa Operacional</span>
-          </button>
-        </div>
+        {policy.canAccessOperationalHome && (
+          <div>
+            <button
+              type="button"
+              onClick={onSelectHome}
+              className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                activeView === 'home'
+                  ? 'bg-blue-600/20 text-blue-200 border border-blue-500/40'
+                  : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border border-transparent'
+              }`}
+            >
+              <Map className="w-4 h-4 text-blue-400 shrink-0" />
+              <span>Mapa Operacional</span>
+            </button>
+          </div>
+        )}
 
         {/* Operações Principais */}
-        <div>
-          <div className="px-2.5 mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-            OPERAÇÕES
+        {visiblePrimary.length > 0 && (
+          <div>
+            <div className="px-2.5 mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+              OPERAÇÕES
+            </div>
+            <div className="space-y-1">
+              {visiblePrimary.map((mod) => {
+                const isActive = activeView === mod.id;
+                return (
+                  <button
+                    key={mod.id}
+                    type="button"
+                    onClick={() => onSelectPrimary(mod.id)}
+                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                      isActive
+                        ? 'bg-blue-600 text-white shadow'
+                        : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                    }`}
+                  >
+                    {PRIMARY_ICONS[mod.id]}
+                    <span className="truncate">{mod.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <div className="space-y-1">
-            {PRIMARY_OPERATIONAL_MODULES.map((mod) => {
-              const isActive = activeView === mod.id;
-              return (
-                <button
-                  key={mod.id}
-                  type="button"
-                  onClick={() => onSelectPrimary(mod.id)}
-                  className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                    isActive
-                      ? 'bg-blue-600 text-white shadow'
-                      : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
-                  }`}
-                >
-                  {PRIMARY_ICONS[mod.id]}
-                  <span className="truncate">{mod.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        )}
 
         {/* Módulos Complementares & Especializados (Menu Mais) */}
         {GROUP_ORDER.map((groupId) => {
-          const items = getVisibleSecondaryModules().filter((m) => m.group === groupId);
+          const items = allVisibleSecondary.filter((m) => m.group === groupId);
+          if (items.length === 0) return null;
           return (
             <div key={groupId}>
               <div className="px-2.5 mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">

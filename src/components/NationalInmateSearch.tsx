@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { NationalInmateIndexItem, UserRole } from '../types/pnap';
+import { NationalInmateIndexItem, PnapUser, UserRole } from '../types/pnap';
 import { NATIONAL_INMATE_INDEX, PROVINCES_DATA } from '../data/mockPnapData';
 import { pnapStore } from '../services/pnapStore';
 import { fetchNationalIndexViaApi } from '../services/apiClient';
@@ -11,6 +11,7 @@ import {
   type SearchCategory
 } from '../utils/inmateSearch';
 import { getFurStatusMetadata } from '../utils/furStateMachine';
+import { getRoleWorkspacePolicy, isIndexItemInUserScope } from '../utils/scopePolicy';
 import { ModalBackButton } from './shared/ModalBackButton';
 import {
   Search,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-react';
 
 interface NationalInmateSearchProps {
+  currentUser?: PnapUser;
   currentUserRole: UserRole;
   currentUserProvince: string;
   apiActive?: boolean;
@@ -52,6 +54,7 @@ const SEARCH_CHIPS: Array<{ id: SearchCategory; label: string }> = [
 ];
 
 export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
+  currentUser,
   currentUserRole,
   currentUserProvince,
   apiActive = false,
@@ -108,6 +111,9 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
     };
   }, [apiActive, searchTerm, selectedFilterCategory]);
 
+  const effectiveRole = currentUser?.assignments.role || currentUserRole;
+  const rolePolicy = getRoleWorkspacePolicy(effectiveRole);
+
   // Motor de busca federado multi-critério (combina FURs em memória + Índice Nacional em modo demo)
   const localFiltered = useMemo(() => {
     const mergedById = new Map<string, NationalInmateIndexItem>();
@@ -125,18 +131,32 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
       mergedById.set(inm.inmateId, inmateToNationalIndexItem(inm, estName, provName));
     });
 
-    return filterAndRankNationalIndex(Array.from(mergedById.values()), {
+    let candidates = Array.from(mergedById.values());
+    if (currentUser && !rolePolicy.canAccessNationalIndexCrossProvince) {
+      candidates = candidates.filter((item) => isIndexItemInUserScope(currentUser, item));
+    }
+
+    return filterAndRankNationalIndex(candidates, {
       q: searchTerm,
       category: selectedFilterCategory,
       custodyScope: 'ALL',
       limit: 60
     }).results;
-  }, [apiActive, storeTick, searchTerm, selectedFilterCategory]);
+  }, [apiActive, storeTick, searchTerm, selectedFilterCategory, currentUser, rolePolicy.canAccessNationalIndexCrossProvince]);
 
-  const filteredInmates = apiActive && liveResults !== null ? liveResults : localFiltered;
+  const filteredInmates = useMemo(() => {
+    const base = apiActive && liveResults !== null ? liveResults : localFiltered;
+    if (currentUser && !rolePolicy.canAccessNationalIndexCrossProvince) {
+      return base.filter((item) => isIndexItemInUserScope(currentUser, item));
+    }
+    return base;
+  }, [apiActive, liveResults, localFiltered, currentUser, rolePolicy.canAccessNationalIndexCrossProvince]);
 
   // Checar se o utilizador tem jurisdição direta ou é consulta transversal
   const isDirectJurisdiction = (inmate: NationalInmateIndexItem) => {
+    if (currentUser) {
+      return isIndexItemInUserScope(currentUser, inmate);
+    }
     if (currentUserRole === 'CENTRAL_ADMIN') return true;
     if (currentUserRole === 'AUDITOR_INSPECTOR' && currentUserProvince === 'all') return true;
     return inmate.provinceId === currentUserProvince;

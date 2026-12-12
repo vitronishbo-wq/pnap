@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { ProvinceId, EstablishmentProfile } from '../types/pnap';
+import { ProvinceId, EstablishmentProfile, PnapUser } from '../types/pnap';
 import { PROVINCES_DATA } from '../data/mockPnapData';
 import { pnapStore } from '../services/pnapStore';
 import { ChevronRight, X, ArrowRight, Building2 } from 'lucide-react';
 import { ModalBackButton } from './shared/ModalBackButton';
 import { isTemporarilyAbsentInExternalConduction } from '../utils/externalConductionEngine';
+import { isInmateInUserScope } from '../utils/scopePolicy';
 
 interface ProvincialSummaryCardProps {
+  currentUser?: PnapUser;
   provinceId: ProvinceId;
   assignedEstablishmentId?: string;
   selectedEstablishmentId?: string | null;
@@ -15,6 +17,7 @@ interface ProvincialSummaryCardProps {
 }
 
 export const ProvincialSummaryCard: React.FC<ProvincialSummaryCardProps> = ({
+  currentUser,
   provinceId,
   assignedEstablishmentId,
   selectedEstablishmentId,
@@ -44,7 +47,9 @@ export const ProvincialSummaryCard: React.FC<ProvincialSummaryCardProps> = ({
   };
 
   const stats = pnapStore.getProvinceStats(provinceId);
-  const establishments: EstablishmentProfile[] = pnapStore.getEstablishments(provinceId);
+  const establishments: EstablishmentProfile[] = currentUser
+    ? pnapStore.getScopedEstablishments(currentUser, provinceId)
+    : pnapStore.getEstablishments(provinceId);
   const preventivePct =
     stats.activeInmates > 0
       ? Math.round((stats.preventiveCount / stats.activeInmates) * 100)
@@ -55,6 +60,7 @@ export const ProvincialSummaryCard: React.FC<ProvincialSummaryCardProps> = ({
     .filter(
       (i) =>
         i.provinceId === provinceId &&
+        (!currentUser || isInmateInUserScope(currentUser, i)) &&
         isTemporarilyAbsentInExternalConduction(i.custodyState)
     ).length;
 

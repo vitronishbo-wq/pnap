@@ -17,6 +17,7 @@ import type {
 } from '../types/pnap';
 import { calculateAgeYearsAtDate, computeSlaDaysDeadline } from './admissionWorkflow';
 import { resolveCustodyFromInmate } from './furStateMachine';
+import { isPhysicalLocationInUserScope } from './scopePolicy';
 
 export const REHAB_CRIME_BUCKET_LABELS: Record<RehabilitationCrimeFamilyBucket, string> = {
   PESSOAS: 'Pessoas -> Bloco A',
@@ -39,7 +40,8 @@ export function canUserScopeRehab(
   user: PnapUser,
   provinceId: ProvinceId | string,
   establishmentId?: string,
-  requestedProvinceId?: ProvinceId
+  requestedProvinceId?: ProvinceId,
+  subUnit?: { pavilionId?: string; blockId?: string; cellId?: string }
 ): boolean {
   const role = user.assignments.role;
   const isGlobal =
@@ -56,7 +58,16 @@ export function canUserScopeRehab(
     user.assignments.assignedEstablishmentId &&
     establishmentId
   ) {
-    return establishmentId === user.assignments.assignedEstablishmentId;
+    if (establishmentId !== user.assignments.assignedEstablishmentId) {
+      return false;
+    }
+  }
+  if (subUnit) {
+    return isPhysicalLocationInUserScope(user, {
+      provinceId,
+      establishmentId,
+      ...subUnit
+    });
   }
   return true;
 }

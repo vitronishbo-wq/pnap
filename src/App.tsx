@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
-import { UserCheck, LogIn, LogOut, AlertTriangle, RefreshCw } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { UserCheck, LogOut, AlertTriangle, RefreshCw, Lock, KeyRound, Shield } from 'lucide-react';
 import { onAuthStateChanged, type User as FirebaseAuthUser } from 'firebase/auth';
-import { ProvinceId, Inmate, NationalInmateIndexItem, OperationalEvent } from './types/pnap';
+import { ProvinceId, Inmate, NationalInmateIndexItem, OperationalEvent, PnapUser } from './types/pnap';
 import {
   MOCK_USERS,
   PROVINCES_DATA,
@@ -16,11 +16,13 @@ import { pnapStore } from './services/pnapStore';
 import {
   auth,
   signInWithGoogle,
+  signInWithFirebaseCustomToken,
   signOutFirebase,
   fetchAuthenticatedPnapUser,
   formatFirebaseAuthError
 } from './firebase';
 import {
+  ApiClientError,
   fetchAdminOverviewViaApi,
   fetchApiProvinceStats,
   fetchCurrentApiUser,
@@ -28,7 +30,10 @@ import {
   fetchProvinceEstablishmentsViaApi,
   fetchProvinceInmatesViaApi,
   isApiConfigured,
+  setupOperationalPinViaApi,
   subscribeApiUnauthorized,
+  unlockSessionWithPinViaApi,
+  verifyOperationalPinViaApi,
   type AdminOverviewResponse
 } from './services/apiClient';
 import {
@@ -38,6 +43,26 @@ import {
   type PrimaryOperationalId,
   type SecondaryOperationalId
 } from './navigation/pnapNavigation';
+import {
+  formatScopeBreadcrumb,
+  getDefaultOperationalViewForRole,
+  getRoleWorkspacePolicy,
+  isInmateInUserScope,
+  isRoleAllowedInPrimaryArea,
+  isRoleAllowedInSecondaryModule,
+  resolveScopeEnvelope,
+  sanitizePnapUserForClient
+} from './utils/scopePolicy';
+import {
+  buildBoundProfileFromPnapUser,
+  clearBoundOfficerProfile,
+  hashPinForOfflineVault,
+  loadBoundOfficerProfile,
+  saveBoundOfficerProfile,
+  verifyPinAgainstOfflineVault,
+  type BoundOfficerVaultProfile
+} from './utils/pinClientVault';
+import { PnapLoginPortal, type LoginPortalMode } from './components/auth/PnapLoginPortal';
 import { PnapHeader, type WorkspaceArea } from './components/layout/PnapHeader';
 import { MobileBottomBar } from './components/layout/MobileBottomBar';
 import { DesktopSidebar } from './components/layout/DesktopSidebar';
@@ -137,6 +162,59 @@ export default function App() {
   const [adminOverviewLoading, setAdminOverviewLoading] = useState(false);
   const [adminOverviewError, setAdminOverviewError] = useState<string | null>(null);
 
+  const [sessionStage, setSessionStage] = useState<
+    'BOOTING' | 'LOGIN_PORTAL' | 'PIN_SETUP' | 'PIN_LOCKED' | 'PROVISIONING_DENIED' | 'AUTHENTICATED'
+  >('BOOTING');
+  const [boundProfile, setBoundProfile] = useState<BoundOfficerVaultProfile | null>(() =>
+    loadBoundOfficerProfile()
+  );
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authInfo, setAuthInfo] = useState<string | null>(null);
+  const [googleReauthSuggested, setGoogleReauthSuggested] = useState(false);
+  const [isChangingExistingPin, setIsChangingExistingPin] = useState(false);
+  const sessionUnlockedUidRef = useRef<string | null>(null);
+  const justSignedInViaGoogleRef = useRef<boolean>(false);
+
+  const applyRoleDirectLanding = (user: PnapUser) => {
+    const policy = getRoleWorkspacePolicy(user.assignments.role);
+    const defaultView = getDefaultOperationalViewForRole(user.assignments.role);
+
+    setActiveArea('operational');
+    setSelectedInmateForDossier(null);
+    setDossierInitialTab('profile');
+    setInitialDisciplinaryCaseId(undefined);
+    setInitialRehabContext(undefined);
+    setInitialPenalContext(undefined);
+    setModalReturnTo(null);
+    setTransferTargetInmate(null);
+    setEntradaSaidaExitModality(undefined);
+    setMovimentacaoInitialPanel('ledger');
+
+    if (
+      user.assignments.role !== 'CENTRAL_ADMIN' &&
+      user.assignments.assignedProvinceId !== 'all'
+    ) {
+      setSelectedProvinceId(user.assignments.assignedProvinceId as ProvinceId);
+    } else if (user.assignments.assignedProvinceId === 'all') {
+      setSelectedProvinceId((prev) => prev || 'luanda');
+    }
+
+    setOperationalView(defaultView);
+    if (defaultView === 'movimentacao') {
+      setActiveModal('movimentacao');
+    } else if (defaultView === 'visitas') {
+      setActiveModal('visitantes');
+    } else if (defaultView === 'ocorrencias') {
+      setActiveModal('ocorrencias');
+    } else {
+      setActiveModal(null);
+    }
+
+    if (!policy.canAccessAdminGate) {
+      setVerifiedAdminSession(null);
+    }
+  };
+
   useEffect(() => {
     return pnapStore.subscribe(() => setStoreTick((t) => t + 1));
   }, []);
@@ -144,6 +222,12 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (sessionStage !== 'AUTHENTICATED') return;
+      const rolePolicy = getRoleWorkspacePolicy(currentUser.assignments.role);
+      const fallbackView = rolePolicy.canAccessOperationalHome
+        ? 'home'
+        : getDefaultOperationalViewForRole(currentUser.assignments.role);
+
       if (selectedInmateForDossier) {
         setSelectedInmateForDossier(null);
         setDossierInitialTab('profile');
@@ -170,13 +254,13 @@ export default function App() {
           activeModal === 'visitantes' ||
           activeModal === 'ocorrencias'
         ) {
-          setOperationalView('home');
+          setOperationalView(fallbackView);
         }
         setActiveModal(null);
         return;
       }
-      if (operationalView !== 'home') {
-        setOperationalView('home');
+      if (operationalView !== fallbackView) {
+        setOperationalView(fallbackView);
         return;
       }
       if (activeArea === 'admin') {
@@ -185,14 +269,107 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedInmateForDossier, activeModal, modalReturnTo, operationalView, activeArea]);
+  }, [
+    sessionStage,
+    currentUser.assignments.role,
+    selectedInmateForDossier,
+    activeModal,
+    modalReturnTo,
+    operationalView,
+    activeArea
+  ]);
 
   useEffect(() => {
     return subscribeApiUnauthorized((msg) => {
       setIsOfficialSession(false);
+      sessionUnlockedUidRef.current = null;
       setSessionAlert(msg);
+      const saved = loadBoundOfficerProfile();
+      setBoundProfile(saved);
+      setSessionStage(saved && !saved.isDemoBinding ? 'PIN_LOCKED' : 'LOGIN_PORTAL');
     });
   }, []);
+
+  const syncFirebaseUserSession = async (user: FirebaseAuthUser) => {
+    try {
+      const officialRaw = isApiConfigured()
+        ? await fetchCurrentApiUser().catch((err) => {
+            if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
+              throw err;
+            }
+            return fetchAuthenticatedPnapUser(user.uid);
+          })
+        : await fetchAuthenticatedPnapUser(user.uid);
+
+      if (!officialRaw) {
+        setIsOfficialSession(false);
+        setAuthError(
+          'Esta conta Google ainda não possui perfil provisionado na matriz PNAP (pnap_users). Partilhe o UID com a Direcção Geral Central.'
+        );
+        setSessionStage('PROVISIONING_DENIED');
+        return;
+      }
+
+      const officialUser = sanitizePnapUserForClient(officialRaw);
+      if (officialUser.profile?.status !== 'active') {
+        setIsOfficialSession(false);
+        setAuthError('Esta conta institucional encontra-se suspensa ou inativa na PNAP.');
+        setSessionStage('PROVISIONING_DENIED');
+        return;
+      }
+
+      setIsOfficialSession(true);
+      setSessionAlert(null);
+      setAuthError(null);
+      setCurrentUser(officialUser);
+      if (!canEnterAdminPanel(officialUser.assignments.role)) {
+        setVerifiedAdminSession(null);
+        setActiveArea('operational');
+      }
+
+      const stored = loadBoundOfficerProfile();
+      const sameBound = stored && stored.uid === officialUser.uid ? stored : null;
+      const updatedBound = buildBoundProfileFromPnapUser(officialUser, { isDemoBinding: false });
+      saveBoundOfficerProfile(updatedBound);
+      setBoundProfile(updatedBound);
+
+      const hasPinOnServer = Boolean(officialUser.pinStatus?.hasPinConfigured);
+      const hasOfflineVaultPin = Boolean(sameBound?.offlinePinHash && sameBound?.offlinePinSalt);
+      const hasPinConfigured = isApiConfigured()
+        ? hasPinOnServer || hasOfflineVaultPin
+        : hasOfflineVaultPin;
+
+      if (!hasPinConfigured) {
+        setIsChangingExistingPin(false);
+        setSessionStage('PIN_SETUP');
+        return;
+      }
+
+      if (
+        sessionUnlockedUidRef.current === officialUser.uid ||
+        justSignedInViaGoogleRef.current
+      ) {
+        justSignedInViaGoogleRef.current = false;
+        sessionUnlockedUidRef.current = officialUser.uid;
+        applyRoleDirectLanding(officialUser);
+        setSessionStage('AUTHENTICATED');
+      } else {
+        setSessionStage('PIN_LOCKED');
+      }
+    } catch (err) {
+      setIsOfficialSession(false);
+      const msg =
+        err instanceof ApiClientError && err.code === 'USER_NOT_PROVISIONED_IN_PNAP'
+          ? 'Conta Google sem perfil ativo provisionado em pnap_users. Solicite ativação à Direcção Geral.'
+          : err instanceof ApiClientError && err.code === 'ACCOUNT_SUSPENDED'
+          ? 'Conta institucional suspensa. Contacte a Direcção Geral.'
+          : err instanceof Error
+          ? err.message
+          : 'Não foi possível validar o perfil oficial da sessão.';
+      setAuthError(msg);
+      setSessionStage('PROVISIONING_DENIED');
+    }
+  };
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -203,14 +380,18 @@ export default function App() {
         setAdminOverview(null);
         setSyncError(null);
         setActiveArea('operational');
+        sessionUnlockedUidRef.current = null;
         pnapStore.restoreDemoStats();
-        setCurrentUser((prev) =>
-          prev.assignments.role === 'CENTRAL_ADMIN'
-            ? buildProvincialCommandUser(selectedProvinceId)
-            : prev
-        );
+        const saved = loadBoundOfficerProfile();
+        setBoundProfile(saved);
+        if (saved && !saved.isDemoBinding) {
+          setSessionStage('PIN_LOCKED');
+        } else {
+          setSessionStage('LOGIN_PORTAL');
+        }
         return;
       }
+
       setVerifiedAdminSession((prev) => {
         if (prev && prev.uid !== user.uid) {
           setActiveArea('operational');
@@ -219,41 +400,14 @@ export default function App() {
         }
         return prev;
       });
-      try {
-        const officialUser = isApiConfigured()
-          ? await fetchCurrentApiUser().catch(() => fetchAuthenticatedPnapUser(user.uid))
-          : await fetchAuthenticatedPnapUser(user.uid);
-        if (officialUser) {
-          setIsOfficialSession(true);
-          setSessionAlert(null);
-          setCurrentUser(officialUser);
-          if (!canEnterAdminPanel(officialUser.assignments.role)) {
-            setVerifiedAdminSession(null);
-            setActiveArea('operational');
-          }
-          if (
-            officialUser.assignments.role !== 'CENTRAL_ADMIN' &&
-            officialUser.assignments.assignedProvinceId !== 'all'
-          ) {
-            setSelectedProvinceId(officialUser.assignments.assignedProvinceId as ProvinceId);
-          }
-        } else {
-          setIsOfficialSession(false);
-          setSessionAlert(
-            'Conta Google autenticada sem perfil oficial ativo em pnap_users. A operar em modo de demonstração.'
-          );
-        }
-      } catch {
-        setIsOfficialSession(false);
-        setSessionAlert(
-          'Não foi possível validar o perfil oficial da sessão. A operar em modo de demonstração.'
-        );
-      }
+      await syncFirebaseUserSession(user);
     });
     return () => unsubscribe();
   }, []);
 
-  const apiActive = Boolean(isApiConfigured() && firebaseUser);
+  const apiActive = Boolean(
+    isApiConfigured() && firebaseUser && isOfficialSession && sessionStage === 'AUTHENTICATED'
+  );
 
   useEffect(() => {
     if (!apiActive) {
@@ -315,31 +469,231 @@ export default function App() {
 
   const handleFirebaseSignIn = async () => {
     setAuthBusy(true);
+    setAuthError(null);
+    setAuthInfo(null);
+    setGoogleReauthSuggested(false);
     try {
+      justSignedInViaGoogleRef.current = true;
       const signed = await signInWithGoogle();
       setSessionAlert(null);
-      setBannerNotice(`Sessão Firebase ativa: ${signed.email || signed.uid}`);
+      setBannerNotice(`Sessão institucional autenticada: ${signed.email || signed.uid}`);
     } catch (err) {
-      setBannerNotice(formatFirebaseAuthError(err));
+      justSignedInViaGoogleRef.current = false;
+      const msg = formatFirebaseAuthError(err);
+      setAuthError(msg);
+      setBannerNotice(msg);
     } finally {
       setAuthBusy(false);
     }
   };
 
-  const handleFirebaseSignOut = async () => {
+  const handleFirebaseSignOut = async (clearDeviceBinding = true) => {
     setAuthBusy(true);
+    setAuthError(null);
+    setAuthInfo(null);
+    setGoogleReauthSuggested(false);
+    sessionUnlockedUidRef.current = null;
+    justSignedInViaGoogleRef.current = false;
     try {
-      await signOutFirebase();
+      if (clearDeviceBinding) {
+        clearBoundOfficerProfile();
+        setBoundProfile(null);
+      }
+      if (auth.currentUser) {
+        await signOutFirebase();
+      }
       setVerifiedAdminSession(null);
       setAdminOverview(null);
       setSessionAlert(null);
       setSyncError(null);
       setActiveArea('operational');
+      setActiveModal(null);
       pnapStore.restoreDemoStats();
-      setBannerNotice('Sessão Firebase terminada.');
+      setSessionStage(clearDeviceBinding ? 'LOGIN_PORTAL' : 'PIN_LOCKED');
+      setBannerNotice('Sessão terminada com segurança.');
     } finally {
       setAuthBusy(false);
     }
+  };
+
+  const handleLockTerminal = () => {
+    setActiveModal(null);
+    setSelectedInmateForDossier(null);
+    setVerifiedAdminSession(null);
+    setAdminOverview(null);
+    setActiveArea('operational');
+    setAuthError(null);
+    setAuthInfo('Terminal bloqueado. Introduza o seu PIN numérico para retomar.');
+    setGoogleReauthSuggested(false);
+    sessionUnlockedUidRef.current = null;
+
+    if (isOfficialSession) {
+      const updated = buildBoundProfileFromPnapUser(currentUser, { isDemoBinding: false });
+      saveBoundOfficerProfile(updated);
+      setBoundProfile(updated);
+    }
+    if (boundProfile || isOfficialSession) {
+      setSessionStage('PIN_LOCKED');
+    } else {
+      setSessionStage('LOGIN_PORTAL');
+    }
+  };
+
+  const handleSubmitPinSetup = async (newPin: string, currentPin?: string) => {
+    setAuthBusy(true);
+    setAuthError(null);
+    setAuthInfo(null);
+    try {
+      let updatedUser = currentUser;
+      const vaultHash = await hashPinForOfflineVault(currentUser.uid, newPin);
+
+      if (isApiConfigured() && auth.currentUser) {
+        const res = await setupOperationalPinViaApi({
+          pin: newPin,
+          ...(currentPin ? { currentPin } : {})
+        });
+        updatedUser = sanitizePnapUserForClient(res.user);
+      } else {
+        updatedUser = {
+          ...currentUser,
+          pinStatus: {
+            hasPinConfigured: true,
+            pinLength: vaultHash.pinLength,
+            pinUpdatedAt: new Date().toISOString()
+          }
+        };
+      }
+
+      setCurrentUser(updatedUser);
+      const updatedBound = buildBoundProfileFromPnapUser(updatedUser, {
+        pinLength: vaultHash.pinLength,
+        offlinePinHash: vaultHash.hash,
+        offlinePinSalt: vaultHash.salt,
+        isDemoBinding: !isOfficialSession
+      });
+      saveBoundOfficerProfile(updatedBound);
+      setBoundProfile(updatedBound);
+
+      sessionUnlockedUidRef.current = updatedUser.uid;
+      if (!isChangingExistingPin) {
+        applyRoleDirectLanding(updatedUser);
+      }
+      setIsChangingExistingPin(false);
+      setSessionStage('AUTHENTICATED');
+      setBannerNotice(
+        isChangingExistingPin
+          ? 'PIN operacional atualizado com sucesso.'
+          : 'PIN operacional configurado. Nos próximos acessos utilize apenas este PIN.'
+      );
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Não foi possível guardar o PIN operacional.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSubmitPinUnlock = async (pin: string) => {
+    setAuthBusy(true);
+    setAuthError(null);
+    setAuthInfo(null);
+    setGoogleReauthSuggested(false);
+    try {
+      if (isApiConfigured() && auth.currentUser) {
+        const res = await verifyOperationalPinViaApi(pin);
+        const verifiedUser = sanitizePnapUserForClient(res.user);
+        setCurrentUser(verifiedUser);
+        setIsOfficialSession(true);
+        const updatedBound = buildBoundProfileFromPnapUser(verifiedUser, { isDemoBinding: false });
+        saveBoundOfficerProfile(updatedBound);
+        setBoundProfile(updatedBound);
+        sessionUnlockedUidRef.current = verifiedUser.uid;
+        applyRoleDirectLanding(verifiedUser);
+        setSessionStage('AUTHENTICATED');
+        return;
+      }
+
+      if (isApiConfigured() && boundProfile && !boundProfile.isDemoBinding) {
+        try {
+          const res = await unlockSessionWithPinViaApi(boundProfile.uid, pin);
+          if (res.customToken) {
+            const verifiedUser = sanitizePnapUserForClient(res.user);
+            sessionUnlockedUidRef.current = verifiedUser.uid;
+            await signInWithFirebaseCustomToken(res.customToken);
+            setCurrentUser(verifiedUser);
+            setIsOfficialSession(true);
+            const updatedBound = buildBoundProfileFromPnapUser(verifiedUser, {
+              isDemoBinding: false
+            });
+            saveBoundOfficerProfile(updatedBound);
+            setBoundProfile(updatedBound);
+            applyRoleDirectLanding(verifiedUser);
+            setSessionStage('AUTHENTICATED');
+            return;
+          }
+        } catch (err) {
+          if (
+            err instanceof ApiClientError &&
+            err.code === 'GOOGLE_REAUTH_REQUIRED_FOR_PIN'
+          ) {
+            setGoogleReauthSuggested(true);
+            setAuthInfo(err.message);
+            return;
+          }
+          throw err;
+        }
+      }
+
+      if (boundProfile?.offlinePinHash && boundProfile?.offlinePinSalt) {
+        const offlineRes = await verifyPinAgainstOfflineVault(boundProfile, pin);
+        setBoundProfile(loadBoundOfficerProfile());
+        if (!offlineRes.verified) {
+          setAuthError(offlineRes.error || 'PIN incorreto.');
+          return;
+        }
+        if (auth.currentUser && isOfficialSession) {
+          sessionUnlockedUidRef.current = currentUser.uid;
+          applyRoleDirectLanding(currentUser);
+          setSessionStage('AUTHENTICATED');
+          return;
+        }
+        if (isDevLabEnvironment()) {
+          const demoMatch =
+            MOCK_USERS.find((u) => u.uid === boundProfile.uid) || currentUser;
+          setCurrentUser(demoMatch);
+          setIsOfficialSession(false);
+          sessionUnlockedUidRef.current = demoMatch.uid;
+          applyRoleDirectLanding(demoMatch);
+          setSessionStage('AUTHENTICATED');
+          return;
+        }
+        setGoogleReauthSuggested(true);
+        setAuthInfo('PIN local válido. Confirme rapidamente a sua conta Google institucional.');
+        return;
+      }
+
+      setGoogleReauthSuggested(true);
+      setAuthError('Sessão expirada neste terminal. Confirme com a sua conta Google.');
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Não foi possível validar o PIN operacional.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleEnterDevDemoUser = (demoUser: PnapUser) => {
+    if (!isDevLabEnvironment()) return;
+    setIsOfficialSession(false);
+    setAuthError(null);
+    setAuthInfo(null);
+    setCurrentUser(demoUser);
+    sessionUnlockedUidRef.current = demoUser.uid;
+    applyRoleDirectLanding(demoUser);
+    setSessionStage('AUTHENTICATED');
+    setBannerNotice(`Modo DEV: ${demoUser.profile.fullName} (${demoUser.assignments.role}).`);
   };
 
   const loadAdminOverview = async () => {
@@ -365,6 +719,10 @@ export default function App() {
   };
 
   const handleRequestAdminAccess = () => {
+    if (!canEnterAdminPanel(currentUser.assignments.role)) {
+      setBannerNotice('Acesso restrito exclusivamente à Direcção Geral Central (CENTRAL_ADMIN).');
+      return;
+    }
     setActiveModal(null);
     const sessionValid =
       verifiedAdminSession &&
@@ -398,11 +756,12 @@ export default function App() {
   };
 
   const handleSelectProvincialScope = (provId: ProvinceId) => {
+    if (isOfficialSession || !isDevLabEnvironment()) return;
     const provUser = buildProvincialCommandUser(provId);
     setCurrentUser(provUser);
     setSelectedProvinceId(provId);
     setVerifiedAdminSession(null);
-    setActiveArea('operational');
+    applyRoleDirectLanding(provUser);
     setActiveModal(null);
     setBannerNotice(
       `Zona Operacional ativa: ${PROVINCES_DATA[provId]?.name || provId.toUpperCase()}.`
@@ -410,12 +769,13 @@ export default function App() {
   };
 
   const handleRoleChange = (userId: string) => {
+    if (isOfficialSession || !isDevLabEnvironment()) return;
     const user = MOCK_USERS.find((u) => u.uid === userId && u.assignments.role !== 'CENTRAL_ADMIN');
     if (!user) return;
 
     setCurrentUser(user);
     setVerifiedAdminSession(null);
-    setActiveArea('operational');
+    applyRoleDirectLanding(user);
 
     if (user.assignments.role === 'AUDITOR_INSPECTOR' && user.assignments.assignedProvinceId === 'all') {
       setBannerNotice(`Perfil alterado para: ${user.profile.rank} (Auditoria Nacional).`);
@@ -436,9 +796,9 @@ export default function App() {
     setDossierInitialTab(initialTab);
     const found = pnapStore.getInmates().find((inm) => inm.inmateId === inmateId);
     if (found && !apiActive) {
-      if (!pnapStore.canOperateProvince(currentUser, found.provinceId)) {
+      if (!isInmateInUserScope(currentUser, found)) {
         setBannerNotice(
-          `Jurisdição bloqueada: dossier confidencial pertence a ${found.provinceId.toUpperCase()}.`
+          `Jurisdição bloqueada: dossier confidencial fora do seu envelope hierárquico (${found.provinceId.toUpperCase()}).`
         );
         return;
       }
@@ -452,13 +812,13 @@ export default function App() {
         pnapStore.upsertLiveInmate(res.inmate);
         setSelectedInmateForDossier(res.inmate);
       } catch (err) {
-        if (found && pnapStore.canOperateProvince(currentUser, found.provinceId)) {
+        if (found && isInmateInUserScope(currentUser, found)) {
           setSelectedInmateForDossier(found);
         } else {
           setBannerNotice(
             err instanceof Error
               ? err.message
-              : 'Dossier confidencial localizado em servidor provincial remoto.'
+              : 'Dossier confidencial localizado fora do seu âmbito ou em servidor remoto.'
           );
         }
       }
@@ -469,6 +829,10 @@ export default function App() {
   };
 
   const handleRequestTransferFromSearch = (inmate: NationalInmateIndexItem) => {
+    if (!getRoleWorkspacePolicy(currentUser.assignments.role).canAccessNationalIndexCrossProvince) {
+      setBannerNotice('Perfil sem permissão para guias interprovinciais.');
+      return;
+    }
     setModalReturnTo(activeModal === 'consultar' ? 'consultar' : null);
     setTransferTargetInmate(inmate);
     setEntradaSaidaInitialTab('new_exit');
@@ -476,7 +840,23 @@ export default function App() {
     setActiveModal('entrada_saida');
   };
 
+  const handleSelectHome = () => {
+    const policy = getRoleWorkspacePolicy(currentUser.assignments.role);
+    if (!policy.canAccessOperationalHome) {
+      const fallback = getDefaultOperationalViewForRole(currentUser.assignments.role);
+      setOperationalView(fallback);
+      return;
+    }
+    setActiveArea('operational');
+    setActiveModal(null);
+    setOperationalView('home');
+  };
+
   const handleSelectPrimary = (id: PrimaryOperationalId) => {
+    if (!isRoleAllowedInPrimaryArea(currentUser.assignments.role, id)) {
+      setBannerNotice('Acesso restrito: módulo operacional fora das atribuições do seu perfil.');
+      return;
+    }
     setActiveArea('operational');
     setOperationalView(id);
     setModalReturnTo(null);
@@ -489,16 +869,19 @@ export default function App() {
   };
 
   const handleNavigateAgendaSource = (event: OperationalEvent) => {
+    const role = currentUser.assignments.role;
     setModalReturnTo(null);
     setTransferTargetInmate(null);
     setEntradaSaidaExitModality(undefined);
 
     if (event.sourceModule === 'VISITAS') {
+      if (!isRoleAllowedInPrimaryArea(role, 'visitas')) return;
       setActiveModal('visitantes');
       return;
     }
 
     if (event.sourceModule === 'DISCIPLINA') {
+      if (!isRoleAllowedInSecondaryModule(role, 'disciplina')) return;
       setInitialDisciplinaryCaseId(event.sourceRecordId);
       setActiveArea('operational');
       setOperationalView('disciplina');
@@ -507,6 +890,7 @@ export default function App() {
     }
 
     if (event.sourceModule === 'REABILITACAO') {
+      if (!isRoleAllowedInSecondaryModule(role, 'reabilitacao')) return;
       const eventParts = event.id.split(':');
       const evType = eventParts[2] || '';
       const tab =
@@ -531,6 +915,7 @@ export default function App() {
     }
 
     if (event.sourceModule === 'CONTROLO_PENAL') {
+      if (!isRoleAllowedInSecondaryModule(role, 'controlo_penal')) return;
       const evParts = event.id.split(':');
       const evType = evParts[2] || '';
       const tab =
@@ -552,7 +937,7 @@ export default function App() {
 
     if (event.sourceModule === 'SAUDE') {
       if (
-        currentUser.assignments.role === 'HEALTH_SPECIALIST' &&
+        role === 'HEALTH_SPECIALIST' &&
         !event.id.startsWith('cond:') &&
         !event.id.startsWith('cond_health_req:')
       ) {
@@ -567,7 +952,7 @@ export default function App() {
           setOperationalView('saude');
           setActiveModal(null);
         }
-      } else {
+      } else if (isRoleAllowedInPrimaryArea(role, 'movimentacao')) {
         setMovimentacaoInitialPanel('external_escort');
         setActiveModal('movimentacao');
       }
@@ -575,6 +960,7 @@ export default function App() {
     }
 
     // MOVIMENTACAO
+    if (!isRoleAllowedInPrimaryArea(role, 'movimentacao')) return;
     if (event.category === 'LICENCAS') {
       setEntradaSaidaInitialTab('passes');
       setActiveModal('entrada_saida');
@@ -596,6 +982,10 @@ export default function App() {
   };
 
   const handleSelectSecondary = (id: SecondaryOperationalId) => {
+    if (!isRoleAllowedInSecondaryModule(currentUser.assignments.role, id)) {
+      setBannerNotice('Acesso restrito: módulo especializado fora do seu perfil institucional.');
+      return;
+    }
     setActiveArea('operational');
     if (id !== 'disciplina') setInitialDisciplinaryCaseId(undefined);
     if (id !== 'reabilitacao') setInitialRehabContext(undefined);
@@ -603,6 +993,69 @@ export default function App() {
     setModalReturnTo(null);
     setActiveModal(null);
   };
+
+  const rolePolicy = getRoleWorkspacePolicy(currentUser.assignments.role);
+  const scopeEnvelope = resolveScopeEnvelope(currentUser);
+  const provinceEstablishments = pnapStore.getScopedEstablishments(currentUser, selectedProvinceId);
+  const currentEstablishment =
+    provinceEstablishments.find(
+      (e) => e.establishmentId === currentUser.assignments.assignedEstablishmentId
+    ) ||
+    provinceEstablishments[0] ||
+    null;
+
+  if (sessionStage !== 'AUTHENTICATED') {
+    const portalMode: LoginPortalMode =
+      sessionStage === 'BOOTING'
+        ? 'BOOTING'
+        : sessionStage === 'PIN_SETUP'
+        ? 'PIN_SETUP'
+        : sessionStage === 'PIN_LOCKED'
+        ? 'PIN_LOCKED'
+        : sessionStage === 'PROVISIONING_DENIED'
+        ? 'PROVISIONING_DENIED'
+        : 'GOOGLE_FIRST';
+
+    return (
+      <PnapLoginPortal
+        mode={portalMode}
+        busy={authBusy}
+        errorMessage={authError}
+        infoMessage={authInfo}
+        googleReauthSuggested={googleReauthSuggested}
+        boundProfile={boundProfile}
+        authenticatedUser={isOfficialSession ? currentUser : null}
+        firebaseEmail={firebaseUser?.email}
+        firebaseUid={firebaseUser?.uid}
+        isChangingExistingPin={isChangingExistingPin}
+        onSignInWithGoogle={handleFirebaseSignIn}
+        onSubmitPinUnlock={handleSubmitPinUnlock}
+        onSubmitPinSetup={handleSubmitPinSetup}
+        onCancelPinChange={
+          isChangingExistingPin
+            ? () => {
+                setIsChangingExistingPin(false);
+                setAuthError(null);
+                setSessionStage('AUTHENTICATED');
+              }
+            : undefined
+        }
+        onSwitchAccount={() => handleFirebaseSignOut(true)}
+        onRetryProvisioning={
+          firebaseUser ? () => syncFirebaseUserSession(firebaseUser) : undefined
+        }
+        onReturnToPinLock={
+          boundProfile && !boundProfile.isDemoBinding
+            ? () => {
+                setAuthError(null);
+                setSessionStage('PIN_LOCKED');
+              }
+            : undefined
+        }
+        onEnterDevDemoUser={handleEnterDevDemoUser}
+      />
+    );
+  }
 
   const activeMobilePrimary: PrimaryOperationalId | 'mais' | null =
     activeModal === 'mais_menu'
@@ -630,6 +1083,13 @@ export default function App() {
     operationalView !== 'visitas' &&
     operationalView !== 'ocorrencias';
 
+  const fallbackPostModalView = rolePolicy.canAccessOperationalHome
+    ? 'home'
+    : getDefaultOperationalViewForRole(currentUser.assignments.role);
+
+  const provinceName =
+    PROVINCES_DATA[selectedProvinceId]?.name || selectedProvinceId.toUpperCase();
+
   return (
     <div className="h-[100dvh] max-h-[100dvh] w-screen bg-slate-950 text-slate-100 flex items-center justify-center font-sans overflow-hidden p-0 sm:p-2 md:p-3 lg:p-4 selection:bg-blue-600 selection:text-white">
       {/* Container Responsivo: Mobile single-screen limpo | Desktop com Sidebar esquerda */}
@@ -637,18 +1097,20 @@ export default function App() {
         <PnapHeader
           currentUser={currentUser}
           selectedProvinceId={selectedProvinceId}
+          currentEstablishment={currentEstablishment}
           activeArea={activeArea}
           adminVerified={Boolean(verifiedAdminSession)}
           isOfficialSession={isOfficialSession}
           onRequestAdminAccess={handleRequestAdminAccess}
           onExitAdmin={() => setActiveArea('operational')}
           onLockAdminSession={handleLockAdminSession}
+          onLockTerminal={handleLockTerminal}
           onToggleRoleSwitcher={() =>
             setActiveModal(activeModal === 'role_switcher' ? null : 'role_switcher')
           }
         />
 
-        {/* Modal Flutuante de Sessão Operacional & Seleção de Zona Provincial */}
+        {/* Painel Flutuante de Sessão, Âmbito Hierárquico e Segurança do Terminal */}
         {activeModal === 'role_switcher' && (
           <>
             <div
@@ -657,136 +1119,146 @@ export default function App() {
               aria-hidden="true"
             />
             <div className="absolute top-12 right-2.5 left-2.5 sm:left-auto sm:w-[440px] z-40 p-3.5 bg-[#10233f] border border-blue-700/80 rounded-2xl shadow-2xl max-h-[82vh] overflow-y-auto space-y-3">
-            <div className="flex items-center justify-between border-b border-blue-800/80 pb-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-blue-300 flex items-center gap-1.5">
-                <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
-                Sessão e Zona Operacional
-              </span>
-              <button
-                type="button"
-                onClick={() => setActiveModal(null)}
-                className="text-slate-400 hover:text-white text-xs bg-slate-800 px-2 py-0.5 rounded-md cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
+              <div className="flex items-center justify-between border-b border-blue-800/80 pb-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-blue-300 flex items-center gap-1.5">
+                  <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  Passaporte de Sessão e Isolamento
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveModal(null)}
+                  className="text-slate-400 hover:text-white text-xs bg-slate-800 px-2 py-0.5 rounded-md cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
 
-            {/* Autenticação Institucional Firebase */}
-            <div className="p-2.5 rounded-xl bg-[#0b192c] border border-blue-900/60 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  Conta Institucional
+              <div className="p-3 rounded-xl bg-[#0b192c] border border-blue-900/60 text-xs space-y-1.5">
+                <div className="font-bold text-white truncate">{currentUser.profile.fullName}</div>
+                <div className="text-[11px] text-emerald-300 truncate">
+                  {currentUser.profile.rank} · {rolePolicy.roleTitle}
                 </div>
-                <div className="text-[11px] text-slate-200 truncate">
-                  {firebaseUser ? firebaseUser.email || firebaseUser.uid : 'Sessão local de demonstração'}
+                <div className="text-[11px] text-blue-300 truncate">
+                  {formatScopeBreadcrumb(currentUser, provinceName, currentEstablishment)}
+                </div>
+                <div className="text-[10px] text-slate-400 pt-1 border-t border-blue-950/80 flex items-center justify-between gap-2">
+                  <span>{scopeEnvelope.levelLabel}</span>
+                  <span>
+                    {scopeEnvelope.inheritanceMode === 'EXPLICIT_ONLY'
+                      ? 'Confinamento estrito'
+                      : 'Herda subestruturas'}
+                  </span>
                 </div>
               </div>
-              {firebaseUser ? (
+
+              {/* Controlos de Bloqueio por PIN e Troca de Conta */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModal(null);
+                    handleLockTerminal();
+                  }}
+                  className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-[#152e55] border border-blue-800/70 text-slate-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                  <span>Bloquear (PIN)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModal(null);
+                    setAuthError(null);
+                    setAuthInfo(null);
+                    setIsChangingExistingPin(true);
+                    setSessionStage('PIN_SETUP');
+                  }}
+                  className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-[#152e55] border border-blue-800/70 text-slate-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Alterar PIN</span>
+                </button>
+
                 <button
                   type="button"
                   disabled={authBusy}
-                  onClick={handleFirebaseSignOut}
-                  className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  onClick={() => void handleFirebaseSignOut(true)}
+                  className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-rose-950/60 border border-blue-900/60 hover:border-rose-700/60 text-slate-300 hover:text-rose-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
-                  <LogOut className="w-3 h-3" />
-                  <span>Sair</span>
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  <span>Trocar Conta</span>
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={authBusy}
-                  onClick={handleFirebaseSignIn}
-                  className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  <LogIn className="w-3 h-3" />
-                  <span>Entrar Google</span>
-                </button>
+              </div>
+
+              {!isOfficialSession && isDevLabEnvironment() && (
+                <>
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                      Simulador DEV · Nível Provincial (21 Províncias)
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                      {Object.values(PROVINCES_DATA).map((prov) => {
+                        const isActiveProv =
+                          currentUser.assignments.role === 'PROVINCIAL_COMMAND' &&
+                          selectedProvinceId === prov.id;
+                        return (
+                          <button
+                            key={prov.id}
+                            type="button"
+                            onClick={() => handleSelectProvincialScope(prov.id as ProvinceId)}
+                            className={`px-2 py-1.5 rounded-lg text-left text-[11px] border transition-colors cursor-pointer truncate ${
+                              isActiveProv
+                                ? 'bg-blue-600 text-white border-blue-400 font-bold'
+                                : 'bg-[#0b192c] text-slate-300 border-blue-900/50 hover:bg-[#152e55] hover:text-white'
+                            }`}
+                          >
+                            {prov.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                      Simulador DEV · Perfis Especializados
+                    </div>
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
+                      {MOCK_USERS.filter(
+                        (u) =>
+                          u.assignments.role !== 'CENTRAL_ADMIN' &&
+                          u.assignments.role !== 'PROVINCIAL_COMMAND'
+                      ).map((user) => {
+                        const isCurrent = currentUser.uid === user.uid;
+                        return (
+                          <button
+                            key={user.uid}
+                            type="button"
+                            onClick={() => handleRoleChange(user.uid)}
+                            className={`w-full text-left p-2 rounded-xl text-xs border transition-all cursor-pointer ${
+                              isCurrent
+                                ? 'bg-blue-600 text-white border-blue-400 font-semibold'
+                                : 'bg-[#0b192c] text-slate-300 border-blue-900/60 hover:bg-[#152e55]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold truncate">{user.profile.fullName}</span>
+                              <span className="text-[10px] text-blue-200 shrink-0">
+                                {user.assignments.role}
+                              </span>
+                            </div>
+                            <div className="text-[10px] opacity-80 truncate">
+                              {user.profile.rank} ·{' '}
+                              <span className="capitalize">{user.assignments.assignedProvinceId}</span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
               )}
-            </div>
-
-            {isOfficialSession ? (
-              <div className="p-3 rounded-xl bg-[#0b192c] border border-emerald-700/50 text-xs space-y-1">
-                <div className="font-bold text-white">{currentUser.profile.fullName}</div>
-                <div className="text-[11px] text-emerald-300">
-                  {currentUser.profile.rank} · {currentUser.assignments.role}
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  Jurisdição atribuída: <strong className="text-slate-200 capitalize">{currentUser.assignments.assignedProvinceId}</strong>
-                  {currentUser.assignments.assignedEstablishmentId
-                    ? ` · ${currentUser.assignments.assignedEstablishmentId}`
-                    : ''}
-                </div>
-              </div>
-            ) : (
-              <>
-                {/* Comandos Provinciais Isolados (21 Províncias RDPA 2024) */}
-                <div>
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                    Nível Provincial (21 Províncias · Mapa e Cadeias Isoladas)
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
-                    {Object.values(PROVINCES_DATA).map((prov) => {
-                      const isActiveProv =
-                        currentUser.assignments.role === 'PROVINCIAL_COMMAND' &&
-                        selectedProvinceId === prov.id;
-                      return (
-                        <button
-                          key={prov.id}
-                          type="button"
-                          onClick={() => handleSelectProvincialScope(prov.id as ProvinceId)}
-                          className={`px-2 py-1.5 rounded-lg text-left text-[11px] border transition-colors cursor-pointer truncate ${
-                            isActiveProv
-                              ? 'bg-blue-600 text-white border-blue-400 font-bold'
-                              : 'bg-[#0b192c] text-slate-300 border-blue-900/50 hover:bg-[#152e55] hover:text-white'
-                          }`}
-                        >
-                          {prov.name}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Perfis Operacionais Especializados de Unidade */}
-                <div>
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                    Perfis de Unidade e Inspeção
-                  </div>
-                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
-                    {MOCK_USERS.filter(
-                      (u) =>
-                        u.assignments.role !== 'CENTRAL_ADMIN' &&
-                        u.assignments.role !== 'PROVINCIAL_COMMAND'
-                    ).map((user) => {
-                      const isCurrent = currentUser.uid === user.uid;
-                      return (
-                        <button
-                          key={user.uid}
-                          type="button"
-                          onClick={() => handleRoleChange(user.uid)}
-                          className={`w-full text-left p-2 rounded-xl text-xs border transition-all cursor-pointer ${
-                            isCurrent
-                              ? 'bg-blue-600 text-white border-blue-400 font-semibold'
-                              : 'bg-[#0b192c] text-slate-300 border-blue-900/60 hover:bg-[#152e55]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-bold truncate">{user.profile.fullName}</span>
-                            <span className="text-[10px] text-blue-200 shrink-0">
-                              {user.assignments.role}
-                            </span>
-                          </div>
-                          <div className="text-[10px] opacity-80 truncate">
-                            {user.profile.rank} ·{' '}
-                            <span className="capitalize">{user.assignments.assignedProvinceId}</span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </>
-            )}
             </div>
           </>
         )}
@@ -814,8 +1286,9 @@ export default function App() {
           <div className="flex-1 min-h-0 my-2 flex flex-col lg:flex-row gap-3 overflow-hidden">
             {/* Sidebar Desktop Operacional */}
             <DesktopSidebar
+              currentUser={currentUser}
               activeView={operationalView}
-              onSelectHome={() => setOperationalView('home')}
+              onSelectHome={handleSelectHome}
               onSelectPrimary={handleSelectPrimary}
               onSelectSecondary={handleSelectSecondary}
             />
@@ -840,35 +1313,15 @@ export default function App() {
                         <span>Tentar</span>
                       </button>
                     )}
-                    {!firebaseUser && (
-                      <button
-                        type="button"
-                        disabled={authBusy}
-                        onClick={() => void handleFirebaseSignIn()}
-                        className="bg-blue-600 hover:bg-blue-500 text-white px-2 py-0.5 rounded-md font-semibold cursor-pointer disabled:opacity-50"
-                      >
-                        Entrar
-                      </button>
-                    )}
                   </div>
                 </div>
               )}
 
-              {!sessionAlert && !syncError && (!isOfficialSession || !apiActive) && (
+              {!sessionAlert && !syncError && !isOfficialSession && isDevLabEnvironment() && (
                 <div className="bg-amber-950/55 border border-amber-600/40 text-amber-200 px-3 py-1.5 rounded-xl text-[10px] sm:text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0">
                   <span className="whitespace-normal leading-snug min-w-0 flex-1">
-                    Modo de demonstração local — os números exibidos são ilustrativos até autenticação oficial.
+                    Simulador DEV local — dados em memória para testes de interface.
                   </span>
-                  {!firebaseUser && (
-                    <button
-                      type="button"
-                      disabled={authBusy}
-                      onClick={() => void handleFirebaseSignIn()}
-                      className="shrink-0 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-100 px-2 py-0.5 rounded-md font-semibold cursor-pointer disabled:opacity-50"
-                    >
-                      Autenticar
-                    </button>
-                  )}
                 </div>
               )}
 
@@ -897,7 +1350,7 @@ export default function App() {
                 >
                   <DevArchiveLabView
                     currentUser={currentUser}
-                    onBackHome={() => setOperationalView('home')}
+                    onBackHome={handleSelectHome}
                   />
                 </React.Suspense>
               ) : isSecondaryView ? (
@@ -909,17 +1362,18 @@ export default function App() {
                   initialDisciplinaryCaseId={initialDisciplinaryCaseId}
                   initialRehabContext={initialRehabContext}
                   initialPenalContext={initialPenalContext}
+                  canAccessHome={rolePolicy.canAccessOperationalHome}
                   onBackHome={() => {
                     setInitialDisciplinaryCaseId(undefined);
                     setInitialRehabContext(undefined);
                     setInitialPenalContext(undefined);
-                    setOperationalView('home');
+                    handleSelectHome();
                   }}
                   onOpenConsultar={() => handleOpenFullSearch('')}
                   onNavigateAgendaSource={handleNavigateAgendaSource}
                   onOpenInmateDossierTab={(inmId, tab) => void handleOpenInmateDossier(inmId, tab)}
                 />
-              ) : (
+              ) : rolePolicy.canAccessOperationalHome ? (
                 <OperationalHome
                   currentUser={currentUser}
                   selectedProvinceId={selectedProvinceId}
@@ -932,20 +1386,56 @@ export default function App() {
                   onRequestTransfer={handleRequestTransferFromSearch}
                   onOpenFullSearch={handleOpenFullSearch}
                 />
+              ) : (
+                <div className="flex-1 min-h-0 bg-[#0b192c] border border-blue-900/50 rounded-2xl p-6 flex flex-col items-center justify-center text-center space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-blue-600/15 border border-blue-500/40 flex items-center justify-center text-blue-400">
+                    <Shield className="w-6 h-6" />
+                  </div>
+                  <div className="max-w-md space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-widest text-blue-300">
+                      Estação Operacional Isolada
+                    </div>
+                    <h2 className="text-lg font-extrabold text-white">{rolePolicy.roleTitle}</h2>
+                    <p className="text-xs text-slate-400">
+                      {formatScopeBreadcrumb(currentUser, provinceName, currentEstablishment)}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {rolePolicy.allowedPrimaryAreas
+                      .filter((a): a is PrimaryOperationalId => a !== 'home' && a !== 'more')
+                      .map((primaryId) => (
+                        <button
+                          key={primaryId}
+                          type="button"
+                          onClick={() => handleSelectPrimary(primaryId)}
+                          className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold capitalize cursor-pointer transition-colors"
+                        >
+                          Abrir {primaryId === 'visitas' ? 'Portaria & Visitas' : primaryId === 'movimentacao' ? 'Movimentação' : 'Ocorrências'}
+                        </button>
+                      ))}
+                    {rolePolicy.allowedSecondaryModules.map((secId) => (
+                      <button
+                        key={secId}
+                        type="button"
+                        onClick={() => handleSelectSecondary(secId)}
+                        className="px-4 py-2 rounded-xl bg-[#10233f] hover:bg-[#173259] border border-blue-800/70 text-slate-200 text-xs font-semibold capitalize cursor-pointer transition-colors"
+                      >
+                        Abrir {secId === 'saude' ? 'Saúde' : secId === 'agenda' ? 'Agenda' : secId}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
             </main>
           </div>
         )}
 
-        {/* BARRA FIXA INFERIOR MOBILE (Mapa + 3 Operacionais Primários + Mais) */}
+        {/* BARRA FIXA INFERIOR MOBILE (Apenas áreas permitidas ao perfil) */}
         {activeArea === 'operational' && (
           <MobileBottomBar
+            currentUser={currentUser}
             activePrimary={activeMobilePrimary}
-            onSelectHome={() => {
-              setActiveModal(null);
-              setModalReturnTo(null);
-              setOperationalView('home');
-            }}
+            onSelectHome={handleSelectHome}
             onSelectPrimary={handleSelectPrimary}
             onOpenMais={() => setActiveModal('mais_menu')}
           />
@@ -955,6 +1445,7 @@ export default function App() {
       {/* MENU MAIS OPERACIONAL (+) */}
       {activeModal === 'mais_menu' && (
         <OperationalMoreMenu
+          currentUser={currentUser}
           onSelectModule={handleSelectSecondary}
           onClose={() => setActiveModal(null)}
         />
@@ -972,6 +1463,7 @@ export default function App() {
           className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 md:p-6 bg-black/80 backdrop-blur-sm overflow-hidden"
         >
           <NationalInmateSearch
+            currentUser={currentUser}
             currentUserRole={currentUser.assignments.role}
             currentUserProvince={currentUser.assignments.assignedProvinceId}
             apiActive={apiActive}
@@ -997,7 +1489,7 @@ export default function App() {
             setModalReturnTo(null);
             setMovimentacaoInitialPanel('ledger');
             setActiveModal(null);
-            if (operationalView === 'movimentacao') setOperationalView('home');
+            if (operationalView === 'movimentacao') setOperationalView(fallbackPostModalView);
           }}
           onOpenEntradaSaida={(tab, exitModality) => {
             setModalReturnTo('movimentacao');
@@ -1050,7 +1542,7 @@ export default function App() {
             setTransferTargetInmate(null);
             setEntradaSaidaExitModality(undefined);
             setActiveModal(null);
-            if (operationalView === 'movimentacao') setOperationalView('home');
+            if (operationalView === 'movimentacao') setOperationalView(fallbackPostModalView);
           }}
         />
       )}
@@ -1074,7 +1566,7 @@ export default function App() {
           onClose={() => {
             setModalReturnTo(null);
             setActiveModal(null);
-            if (operationalView === 'movimentacao') setOperationalView('home');
+            if (operationalView === 'movimentacao') setOperationalView(fallbackPostModalView);
           }}
         />
       )}
@@ -1087,7 +1579,7 @@ export default function App() {
           apiActive={apiActive}
           onClose={() => {
             setActiveModal(null);
-            if (operationalView === 'visitas') setOperationalView('home');
+            if (operationalView === 'visitas') setOperationalView(fallbackPostModalView);
           }}
         />
       )}
@@ -1100,12 +1592,13 @@ export default function App() {
           apiActive={apiActive}
           onClose={() => {
             setActiveModal(null);
-            if (operationalView === 'ocorrencias') setOperationalView('home');
+            if (operationalView === 'ocorrencias') setOperationalView(fallbackPostModalView);
           }}
           onOpenInmateDossierTab={(inmateId, tab) => {
             void handleOpenInmateDossier(inmateId, tab);
           }}
           onOpenDisciplinaryCase={(caseId) => {
+            if (!isRoleAllowedInSecondaryModule(currentUser.assignments.role, 'disciplina')) return;
             setActiveModal(null);
             setActiveArea('operational');
             setInitialDisciplinaryCaseId(caseId);
@@ -1123,6 +1616,7 @@ export default function App() {
           initialTab={dossierInitialTab}
           onInmateUpdated={(updated) => setSelectedInmateForDossier(updated)}
           onOpenDisciplinaryModule={(caseId) => {
+            if (!isRoleAllowedInSecondaryModule(currentUser.assignments.role, 'disciplina')) return;
             setSelectedInmateForDossier(null);
             setDossierInitialTab('profile');
             setActiveModal(null);
@@ -1138,7 +1632,7 @@ export default function App() {
       )}
 
       {/* MODAL 6: PROVISIONAMENTO ESTRUTURAL (Acesso exclusivo via Painel Administrativo) */}
-      {activeModal === 'provisionamento' && verifiedAdminSession && (
+      {activeModal === 'provisionamento' && verifiedAdminSession && canEnterAdminPanel(currentUser.assignments.role) && (
         <ProvisionamentoModal
           currentUser={currentUser}
           apiActive={apiActive}
@@ -1153,7 +1647,7 @@ export default function App() {
       )}
 
       {/* MODAL 7: PORTA DE ENTRADA ADMINISTRATIVA (Gmail Institucional + 2.ª Verificação Individual) */}
-      {activeModal === 'admin_auth_gate' && (
+      {activeModal === 'admin_auth_gate' && canEnterAdminPanel(currentUser.assignments.role) && (
         <AdminAuthGateModal
           firebaseUser={firebaseUser}
           onVerified={handleAdminSessionVerified}

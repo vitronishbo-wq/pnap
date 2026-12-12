@@ -12,6 +12,7 @@ import {
   type SearchCustodyScope
 } from '../../utils/inmateSearch';
 import { getFurStatusMetadata } from '../../utils/furStateMachine';
+import { getRoleWorkspacePolicy, isIndexItemInUserScope } from '../../utils/scopePolicy';
 import {
   Search,
   UserCheck,
@@ -199,10 +200,11 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
     });
 
     let candidates = Array.from(mergedById.values());
-    if (restrictToOperableJurisdiction) {
-      candidates = candidates.filter((item) =>
-        pnapStore.canOperateProvince(currentUser, item.provinceId)
-      );
+    const rolePolicy = getRoleWorkspacePolicy(currentUser.assignments.role);
+    const enforceStrictScope =
+      restrictToOperableJurisdiction || !rolePolicy.canAccessNationalIndexCrossProvince;
+    if (enforceStrictScope) {
+      candidates = candidates.filter((item) => isIndexItemInUserScope(currentUser, item));
     }
 
     return filterAndRankNationalIndex(candidates, {
@@ -226,8 +228,11 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
 
   const visibleResults = useMemo(() => {
     const base = apiActive && apiResults !== null ? apiResults : localResults;
-    const scoped = restrictToOperableJurisdiction
-      ? base.filter((item) => pnapStore.canOperateProvince(currentUser, item.provinceId))
+    const rolePolicy = getRoleWorkspacePolicy(currentUser.assignments.role);
+    const enforceStrictScope =
+      restrictToOperableJurisdiction || !rolePolicy.canAccessNationalIndexCrossProvince;
+    const scoped = enforceStrictScope
+      ? base.filter((item) => isIndexItemInUserScope(currentUser, item))
       : base;
     return scoped.slice(0, maxResults);
   }, [apiActive, apiResults, localResults, restrictToOperableJurisdiction, currentUser, maxResults]);
@@ -288,16 +293,8 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
     );
   }
 
-  const hasDirectJurisdiction = (item: NationalInmateIndexItem) => {
-    if (currentUser.assignments.role === 'CENTRAL_ADMIN') return true;
-    if (
-      currentUser.assignments.role === 'AUDITOR_INSPECTOR' &&
-      currentUser.assignments.assignedProvinceId === 'all'
-    ) {
-      return true;
-    }
-    return item.provinceId === currentUser.assignments.assignedProvinceId;
-  };
+  const hasDirectJurisdiction = (item: NationalInmateIndexItem) =>
+    isIndexItemInUserScope(currentUser, item);
 
   const showFloatingPanel =
     !floatingDropdown || isFocused || query.trim().length > 0 || category !== 'all';

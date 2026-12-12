@@ -6,6 +6,7 @@ import type {
   ProvinceId
 } from '../../types/pnap';
 import { pnapStore } from '../../services/pnapStore';
+import { getRoleWorkspacePolicy, isIndexItemInUserScope } from '../../utils/scopePolicy';
 import { AngolaMap } from '../AngolaMap';
 import { ProvincialSummaryCard } from '../ProvincialSummaryCard';
 import { InmateSmartFinder } from '../shared/InmateSmartFinder';
@@ -38,7 +39,8 @@ export const OperationalHome: React.FC<OperationalHomeProps> = ({
   const [selectedEst, setSelectedEst] = useState<EstablishmentProfile | null>(null);
   const universalSearchInputRef = useRef<HTMLInputElement | null>(null);
   const stats = pnapStore.getProvinceStats(selectedProvinceId);
-  const establishments = pnapStore.getEstablishments(selectedProvinceId);
+  const establishments = pnapStore.getScopedEstablishments(currentUser, selectedProvinceId);
+  const rolePolicy = getRoleWorkspacePolicy(currentUser.assignments.role);
 
   useEffect(() => {
     if (userAssignedEstablishmentId) {
@@ -52,17 +54,13 @@ export const OperationalHome: React.FC<OperationalHomeProps> = ({
   }, [selectedProvinceId, userAssignedEstablishmentId, establishments.length]);
 
   const handleSelectUniversalResult = (item: NationalInmateIndexItem) => {
-    const canOpenDirect =
-      currentUser.assignments.role === 'CENTRAL_ADMIN' ||
-      (currentUser.assignments.role === 'AUDITOR_INSPECTOR' &&
-        currentUser.assignments.assignedProvinceId === 'all') ||
-      item.provinceId === currentUser.assignments.assignedProvinceId;
-
-    if (canOpenDirect) {
+    if (isIndexItemInUserScope(currentUser, item)) {
       onOpenInmateDossier(item.inmateId);
       return;
     }
-    onOpenFullSearch(item.matricula || item.fullName);
+    if (rolePolicy.canAccessNationalIndexCrossProvince) {
+      onOpenFullSearch(item.matricula || item.fullName);
+    }
   };
 
   return (
@@ -76,16 +74,26 @@ export const OperationalHome: React.FC<OperationalHomeProps> = ({
             apiActive={apiActive}
             floatingDropdown={true}
             showJurisdictionStatus={true}
+            restrictToOperableJurisdiction={!rolePolicy.canAccessNationalIndexCrossProvince}
             inputRef={universalSearchInputRef}
             onSelect={handleSelectUniversalResult}
-            onRequestTransfer={onRequestTransfer}
-            onExpandFullSearch={(q) => onOpenFullSearch(q)}
-            placeholder="Pesquisa Universal FUR (nome, matrícula, BI, processo, visitante, cela ou província)..."
+            onRequestTransfer={rolePolicy.canAccessNationalIndexCrossProvince ? onRequestTransfer : undefined}
+            onExpandFullSearch={
+              rolePolicy.canAccessNationalIndexCrossProvince
+                ? (q) => onOpenFullSearch(q)
+                : undefined
+            }
+            placeholder={
+              rolePolicy.canAccessNationalIndexCrossProvince
+                ? 'Pesquisa Universal FUR (nome, matrícula, BI, processo, visitante, cela ou província)...'
+                : 'Pesquisar FUR dentro da sua área atribuída (nome, matrícula, cela)...'
+            }
             maxResults={14}
           />
         </div>
 
         <AngolaMap
+          currentUser={currentUser}
           selectedProvinceId={selectedProvinceId}
           onSelectProvince={onSelectProvince}
           userRole={userRole}
@@ -146,6 +154,7 @@ export const OperationalHome: React.FC<OperationalHomeProps> = ({
       {/* Coluna Direita Desktop: Resumo e Estabelecimentos da Zona (Sidebar esquerda já mantém os acessos operacionais) */}
       <div className="hidden lg:flex flex-col gap-3 min-h-0 overflow-y-auto pr-0.5">
         <ProvincialSummaryCard
+          currentUser={currentUser}
           provinceId={selectedProvinceId}
           assignedEstablishmentId={userAssignedEstablishmentId}
           selectedEstablishmentId={selectedEst?.establishmentId || null}

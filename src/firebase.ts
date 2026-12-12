@@ -4,6 +4,7 @@ import {
   GoogleAuthProvider,
   multiFactor,
   reauthenticateWithPopup,
+  signInWithCustomToken,
   signInWithPopup,
   signOut,
   type User
@@ -15,7 +16,8 @@ import {
   getFirestore
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import type { PnapUser } from './types/pnap';
+import type { PnapUser, UserSecurityRecord } from './types/pnap';
+import { sanitizePnapUserForClient } from './utils/scopePolicy';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -103,6 +105,11 @@ export async function reauthenticateWithGoogle(): Promise<User> {
   return result.user;
 }
 
+export async function signInWithFirebaseCustomToken(customToken: string): Promise<User> {
+  const result = await signInWithCustomToken(auth, customToken);
+  return result.user;
+}
+
 export function formatFirebaseAuthError(err: unknown): string {
   const code =
     typeof err === 'object' && err !== null && 'code' in err
@@ -168,7 +175,9 @@ export async function fetchAuthenticatedPnapUser(uid: string): Promise<PnapUser 
   try {
     const snap = await getDoc(doc(db, 'pnap_users', uid));
     if (!snap.exists()) return null;
-    return snap.data() as PnapUser;
+    return sanitizePnapUserForClient(
+      snap.data() as PnapUser & { security?: UserSecurityRecord }
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }

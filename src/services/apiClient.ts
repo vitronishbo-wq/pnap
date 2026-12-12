@@ -84,6 +84,7 @@ import type {
   ReleaseRecord,
   SanitaryInspectionChecklist,
   SanitaryInspectionRecord,
+  ScopeInheritanceMode,
   SentenceLiquidationRecalculation,
   SolicitacaoSaidaMedica,
   TipoAtendimentoClinico,
@@ -244,6 +245,34 @@ export async function fetchCurrentApiUser(): Promise<PnapUser> {
   return res.user;
 }
 
+export async function setupOperationalPinViaApi(payload: {
+  pin: string;
+  currentPin?: string;
+}) {
+  return apiRequest<{ success: boolean; user: PnapUser }>('/api/pnap/auth/pin/setup', {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function verifyOperationalPinViaApi(pin: string) {
+  return apiRequest<{ verified: boolean; user: PnapUser }>('/api/pnap/auth/pin/verify', {
+    method: 'POST',
+    body: { pin }
+  });
+}
+
+export async function unlockSessionWithPinViaApi(uid: string, pin: string) {
+  return apiRequest<{ verified: boolean; customToken?: string; user: PnapUser }>(
+    '/api/pnap/auth/pin/unlock-session',
+    {
+      method: 'POST',
+      requireAuth: false,
+      body: { uid, pin }
+    }
+  );
+}
+
 export async function fetchApiProvinceStats() {
   return apiRequest<{ scope: string; stats: Record<string, ProvinceStatistics> }>(
     '/api/pnap/provinces/stats'
@@ -322,8 +351,15 @@ export async function fetchInmateByIdViaApi(
   }>(`/api/pnap/inmates/${encodeURIComponent(inmateId)}${qs}`);
 }
 
+export interface OfficerBindingPayload {
+  uid: string;
+  level: 'ESTABLISHMENT' | 'PAVILION' | 'BLOCK' | 'CELL';
+  targetIds?: string[];
+  scopeInheritanceMode?: ScopeInheritanceMode;
+}
+
 export async function saveDraftEstablishmentViaApi(
-  establishment: Partial<EstablishmentProfile>
+  establishment: Partial<EstablishmentProfile> & { officerBindings?: OfficerBindingPayload[] }
 ) {
   return apiRequest<{ success: boolean; message: string; establishment: EstablishmentProfile }>(
     '/api/pnap/establishments/draft',
@@ -334,7 +370,8 @@ export async function saveDraftEstablishmentViaApi(
 export async function homologateEstablishmentViaApi(
   provinceId: ProvinceId,
   establishmentId: string,
-  decreeNumber: string
+  decreeNumber: string,
+  officerBindings?: OfficerBindingPayload[]
 ) {
   return apiRequest<{
     success: boolean;
@@ -343,7 +380,10 @@ export async function homologateEstablishmentViaApi(
     provinceStats: ProvinceStatistics;
   }>(`/api/pnap/establishments/${provinceId}/${establishmentId}/homologate`, {
     method: 'POST',
-    body: { decreeNumber }
+    body: {
+      decreeNumber,
+      ...(officerBindings && officerBindings.length > 0 ? { officerBindings } : {})
+    }
   });
 }
 
@@ -2070,6 +2110,10 @@ export async function upsertAdminUserViaApi(payload: {
   role: PnapUser['assignments']['role'];
   assignedProvinceId: string;
   assignedEstablishmentId?: string;
+  assignedPavilionIds?: string[];
+  assignedBlockIds?: string[];
+  assignedCellIds?: string[];
+  scopeInheritanceMode?: ScopeInheritanceMode;
 }) {
   return apiRequest<{ success: boolean; user: PnapUser }>('/api/pnap/admin/users', {
     method: 'POST',

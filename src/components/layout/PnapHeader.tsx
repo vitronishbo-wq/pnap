@@ -8,20 +8,24 @@ import {
   ShieldCheck,
   UserCheck
 } from 'lucide-react';
-import type { PnapUser, ProvinceId } from '../../types/pnap';
+import type { EstablishmentProfile, PnapUser, ProvinceId } from '../../types/pnap';
 import { PROVINCES_DATA } from '../../data/mockPnapData';
+import { canEnterAdminPanel } from '../../navigation/pnapNavigation';
+import { formatScopeBreadcrumb } from '../../utils/scopePolicy';
 
 export type WorkspaceArea = 'operational' | 'admin';
 
 interface PnapHeaderProps {
   currentUser: PnapUser;
   selectedProvinceId: ProvinceId;
+  currentEstablishment?: EstablishmentProfile | null;
   activeArea: WorkspaceArea;
   adminVerified: boolean;
   isOfficialSession: boolean;
   onRequestAdminAccess: () => void;
   onExitAdmin: () => void;
   onLockAdminSession: () => void;
+  onLockTerminal?: () => void;
   onToggleRoleSwitcher: () => void;
 }
 
@@ -53,12 +57,14 @@ function getOperationalRoleLabel(user: PnapUser, provinceName: string): string {
 export const PnapHeader: React.FC<PnapHeaderProps> = ({
   currentUser,
   selectedProvinceId,
+  currentEstablishment = null,
   activeArea,
   adminVerified,
   isOfficialSession,
   onRequestAdminAccess,
   onExitAdmin,
   onLockAdminSession,
+  onLockTerminal,
   onToggleRoleSwitcher
 }) => {
   const provinceName =
@@ -67,6 +73,13 @@ export const PnapHeader: React.FC<PnapHeaderProps> = ({
     currentUser.assignments.assignedProvinceId === 'all'
       ? `Nacional · ${provinceName}`
       : provinceName;
+
+  const hierarchyBreadcrumb = formatScopeBreadcrumb(
+    currentUser,
+    provinceName,
+    currentEstablishment
+  );
+  const canSeeAdminButton = canEnterAdminPanel(currentUser.assignments.role);
 
   const operationalButtonLabel = isOfficialSession
     ? `${currentUser.profile.fullName.split(' ')[0]} · ${provinceName}`
@@ -102,26 +115,21 @@ export const PnapHeader: React.FC<PnapHeaderProps> = ({
             <span className="truncate font-medium text-slate-300">
               {activeArea === 'admin'
                 ? 'RDPA 2024 · 21 Províncias'
-                : currentUser.profile.rank}
+                : `${currentUser.profile.rank} · ${hierarchyBreadcrumb}`}
             </span>
-            {currentUser.assignments.assignedEstablishmentId && activeArea === 'operational' && (
-              <span className="hidden md:inline text-slate-500 truncate">
-                · {currentUser.assignments.assignedEstablishmentId}
-              </span>
-            )}
           </div>
         </div>
       </div>
 
-      {/* Área de Sessão Operacional e Entrada Administrativa Discreta */}
+      {/* Área de Sessão Operacional e Bloqueio Rápido / Entrada Administrativa Restrita */}
       <div className="flex items-center gap-1.5 shrink-0">
         {activeArea === 'operational' ? (
           <>
             <button
               type="button"
               onClick={onToggleRoleSwitcher}
-              title="Sessão e Nível de Responsabilidade Operacional"
-              aria-label="Sessão e Nível de Responsabilidade"
+              title="Sessão, Âmbito Hierárquico e Segurança do Terminal"
+              aria-label="Sessão e Âmbito Hierárquico"
               className="h-8 px-2.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700/80 flex items-center gap-1.5 transition-colors cursor-pointer text-[11px]"
             >
               {isOfficialSession ? (
@@ -134,24 +142,39 @@ export const PnapHeader: React.FC<PnapHeaderProps> = ({
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={onRequestAdminAccess}
-              title="Entrada Restrita · Painel Administrativo Central (Direcção Geral)"
-              aria-label="Admin"
-              className={`h-8 px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                adminVerified
-                  ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/35'
-                  : 'bg-transparent hover:bg-slate-800/70 text-slate-500 hover:text-slate-300 border-slate-800'
-              }`}
-            >
-              {adminVerified ? (
-                <ShieldCheck className="w-3 h-3 text-amber-400 shrink-0" />
-              ) : (
+            {onLockTerminal && (
+              <button
+                type="button"
+                onClick={onLockTerminal}
+                title="Bloquear Terminal (Desbloqueio por PIN)"
+                aria-label="Bloquear Terminal"
+                className="h-8 px-2 rounded-lg bg-slate-800/70 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 flex items-center gap-1 transition-colors cursor-pointer text-[11px]"
+              >
                 <Lock className="w-3 h-3 shrink-0" />
-              )}
-              <span className="hidden sm:inline">Admin</span>
-            </button>
+                <span className="hidden md:inline">Bloquear</span>
+              </button>
+            )}
+
+            {canSeeAdminButton && (
+              <button
+                type="button"
+                onClick={onRequestAdminAccess}
+                title="Entrada Restrita · Painel Administrativo Central (Direcção Geral)"
+                aria-label="Admin"
+                className={`h-8 px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                  adminVerified
+                    ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/35'
+                    : 'bg-transparent hover:bg-slate-800/70 text-slate-400 hover:text-slate-200 border-slate-800'
+                }`}
+              >
+                {adminVerified ? (
+                  <ShieldCheck className="w-3 h-3 text-amber-400 shrink-0" />
+                ) : (
+                  <Lock className="w-3 h-3 shrink-0" />
+                )}
+                <span className="hidden sm:inline">Admin</span>
+              </button>
+            )}
           </>
         ) : (
           <>

@@ -37,10 +37,12 @@ import type {
   RegistoTrabalhoOficina,
   ReleaseRecord,
   SanitaryInspectionRecord,
+  ScopeInheritanceMode,
   SolicitacaoSaidaMedica,
   TransferModality,
   TransferRecord,
   TriagemEntradaSaude,
+  UserSecurityRecord,
   VisitRecord,
   VisitorRecord
 } from './src/types/pnap';
@@ -49,6 +51,23 @@ import {
   filterAndMaskEventsForRole,
   filterEventsByTimeWindow
 } from './src/utils/operationalAgendaEngine';
+import {
+  cleanScopeIdArray,
+  filterEstablishmentSubtreeForUser,
+  getRoleWorkspacePolicy,
+  isIndexItemInUserScope,
+  isInmateInUserScope,
+  resolveScopeEnvelope,
+  sanitizePnapUserForClient,
+  validatePinFormat
+} from './src/utils/scopePolicy';
+import {
+  PIN_LOCKOUT_DURATION_MS,
+  PIN_MAX_FAILED_ATTEMPTS,
+  hashOperationalPin,
+  isPinCurrentlyLocked,
+  verifyOperationalPin
+} from './server/pinAuth';
 import {
   checkFirestoreConnection,
   getFirebaseAdminEnvStatus,
@@ -254,6 +273,7 @@ export interface ServerDependencies {
   getMasterAdminEmails?: () => string[];
   revokeUserRefreshTokens?: (uid: string) => Promise<void>;
   lookupAuthUidByEmail?: (email: string) => Promise<string | null>;
+  mintCustomToken?: (uid: string) => Promise<string>;
 }
 
 export function parseAllowedOrigins(rawFrontendUrl = process.env.FRONTEND_URL): string[] {
@@ -277,10 +297,10 @@ function getDefaultDependencies(): ServerDependencies {
   const getDb = () => getFirebaseAdminServices().db;
   const getVerifier = () => getFirebaseAdminServices().auth;
   const getUserDirectory = (): UserDirectoryReader => ({
-    async getPnapUserByUid(uid: string): Promise<PnapUser | null> {
+    async getPnapUserByUid(uid: string): Promise<(PnapUser & { security?: UserSecurityRecord }) | null> {
       const snap = await getDb().collection('pnap_users').doc(uid).get();
       if (!snap.exists) return null;
-      return snap.data() as PnapUser;
+      return snap.data() as PnapUser & { security?: UserSecurityRecord };
     }
   });
 
@@ -303,6 +323,9 @@ function getDefaultDependencies(): ServerDependencies {
       } catch {
         return null;
       }
+    },
+    mintCustomToken: async (uid: string) => {
+      return getFirebaseAdminServices().auth.createCustomToken(uid);
     }
   };
 }
@@ -463,6 +486,321 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     res.status(200).json({
       user: req.pnapUser
     });
+  });
+
+  // --- AUTENTICAÇÃO OPERACIONAL POR PIN NUMÉRICO (4–6 DÍGITOS APÓS 1.ª AUTENTICAÇÃO GOOGLE) ---
+  app.post('/api/pnap/auth/pin/setup', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    const decoded = req.authToken!;
+    const rawPin = String(req.body?.pin || '');
+    const currentPin = req.body?.currentPin !== undefined ? String(req.body.currentPin) : '';
+
+    const check = validatePinFormat(rawPin);
+    if (!check.valid) {
+      res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: check.message });
+      return;
+    }
+
+    try {
+      const db = deps.getDb();
+      const userRef = db.collection('pnap_users').doc(user.uid);
+      const snap = await userRef.get();
+      if (!snap.exists) {
+        res.status(404).json({ error: 'USER_NOT_PROVISIONED_IN_PNAP', message: 'Perfil PNAP não encontrado.' });
+        return;
+      }
+      const existingRaw = snap.data() as PnapUser & { security?: UserSecurityRecord };
+
+      if (existingRaw.security?.pinHash) {
+        const recentGoogle = isRecentAuthentication(decoded, 15 * 60);
+        const matchesCurrent = currentPin ? verifyOperationalPin(currentPin, existingRaw.security) : false;
+        if (!recentGoogle && !matchesCurrent) {
+          res.status(403).json({
+            error: 'CURRENT_PIN_OR_REAUTH_REQUIRED',
+            message: 'Informe o PIN atual ou confirme a sessão Google para redefinir o PIN operacional.'
+          });
+          return;
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const security = hashOperationalPin(check.normalized, nowIso);
+      await userRef.set({ security }, { merge: true });
+
+      const updatedSanitized = sanitizePnapUserForClient({
+        ...existingRaw,
+        security
+      });
+
+      await deps
+        .writeAuditLog({
+          userId: user.uid,
+          userName: user.profile.fullName,
+          userRole: user.assignments.role,
+          userScopeProvince:
+            user.assignments.role === 'CENTRAL_ADMIN' ? 'CENTRAL_GLOBAL' : user.assignments.assignedProvinceId,
+          action: 'PIN_OPERATIONAL_CONFIGURED',
+          targetResource: `pnap/users/${user.uid}/pin`,
+          details: `PIN operacional (${security.pinLength} dígitos) configurado/atualizado para ${user.profile.email}.`,
+          ipAddress: extractClientIp(req),
+          jurisdictionStatus: 'AUTHORIZED'
+        })
+        .catch(() => undefined);
+
+      res.status(200).json({
+        success: true,
+        user: updatedSanitized
+      });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao configurar PIN operacional.');
+    }
+  });
+
+  app.post('/api/pnap/auth/pin/verify', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    const rawPin = String(req.body?.pin || '');
+    const check = validatePinFormat(rawPin);
+    if (!check.valid) {
+      res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: check.message });
+      return;
+    }
+
+    try {
+      const db = deps.getDb();
+      const userRef = db.collection('pnap_users').doc(user.uid);
+      const snap = await userRef.get();
+      if (!snap.exists) {
+        res.status(404).json({ error: 'USER_NOT_PROVISIONED_IN_PNAP', message: 'Perfil PNAP não encontrado.' });
+        return;
+      }
+      const rawDoc = snap.data() as PnapUser & { security?: UserSecurityRecord };
+      const sec = rawDoc.security;
+      if (!sec?.pinHash) {
+        res.status(409).json({
+          error: 'PIN_NOT_CONFIGURED',
+          message: 'PIN operacional ainda não configurado. Defina o PIN de acesso.'
+        });
+        return;
+      }
+
+      const lockState = isPinCurrentlyLocked(sec);
+      if (lockState.locked) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_PIN_ATTEMPT',
+          `pnap/users/${user.uid}/pin`,
+          `Terminal bloqueado temporariamente por excesso de tentativas até ${lockState.lockedUntil}.`
+        );
+        res.status(423).json({
+          error: 'PIN_LOCKED',
+          lockedUntil: lockState.lockedUntil,
+          remainingSeconds: lockState.remainingSeconds,
+          message: 'Terminal temporariamente bloqueado por excesso de tentativas incorretas. Confirme com Google ou aguarde.'
+        });
+        return;
+      }
+
+      if (!verifyOperationalPin(check.normalized, sec)) {
+        const nextFailed = (sec.failedAttempts || 0) + 1;
+        const shouldLock = nextFailed >= PIN_MAX_FAILED_ATTEMPTS;
+        const lockedUntil = shouldLock ? new Date(Date.now() + PIN_LOCKOUT_DURATION_MS).toISOString() : undefined;
+        const nextSec: UserSecurityRecord = {
+          ...sec,
+          failedAttempts: nextFailed,
+          ...(lockedUntil ? { lockedUntil } : {})
+        };
+        await userRef.set({ security: nextSec }, { merge: true });
+
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_PIN_ATTEMPT',
+          `pnap/users/${user.uid}/pin`,
+          `PIN operacional incorreto (tentativa ${nextFailed}/${PIN_MAX_FAILED_ATTEMPTS}).`
+        );
+
+        res.status(shouldLock ? 423 : 401).json({
+          error: shouldLock ? 'PIN_LOCKED' : 'INVALID_PIN',
+          attemptsRemaining: Math.max(0, PIN_MAX_FAILED_ATTEMPTS - nextFailed),
+          ...(lockedUntil ? { lockedUntil } : {}),
+          message: shouldLock
+            ? 'Limite de 5 tentativas excedido. Acesso por PIN bloqueado por 15 minutos.'
+            : `PIN incorreto. Restam ${Math.max(0, PIN_MAX_FAILED_ATTEMPTS - nextFailed)} tentativa(s).`
+        });
+        return;
+      }
+
+      const clearedSec: UserSecurityRecord = {
+        pinHash: sec.pinHash,
+        pinSalt: sec.pinSalt,
+        pinLength: sec.pinLength,
+        pinUpdatedAt: sec.pinUpdatedAt,
+        failedAttempts: 0
+      };
+      await userRef.set({ security: clearedSec }, { merge: true });
+
+      await deps
+        .writeAuditLog({
+          userId: user.uid,
+          userName: user.profile.fullName,
+          userRole: user.assignments.role,
+          userScopeProvince:
+            user.assignments.role === 'CENTRAL_ADMIN' ? 'CENTRAL_GLOBAL' : user.assignments.assignedProvinceId,
+          action: 'PIN_SESSION_UNLOCKED',
+          targetResource: `pnap/users/${user.uid}/pin`,
+          details: `Terminal operacional desbloqueado via PIN numérico.`,
+          ipAddress: extractClientIp(req),
+          jurisdictionStatus: 'AUTHORIZED'
+        })
+        .catch(() => undefined);
+
+      res.status(200).json({
+        verified: true,
+        user: sanitizePnapUserForClient({ ...rawDoc, security: clearedSec })
+      });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao validar PIN operacional.');
+    }
+  });
+
+  app.post('/api/pnap/auth/pin/unlock-session', async (req: Request, res: Response) => {
+    const uid = String(req.body?.uid || '').trim();
+    const rawPin = String(req.body?.pin || '');
+    if (!uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
+      res.status(400).json({ error: 'INVALID_UID', message: 'Identificador de utilizador inválido.' });
+      return;
+    }
+    const check = validatePinFormat(rawPin);
+    if (!check.valid) {
+      res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: check.message });
+      return;
+    }
+
+    try {
+      const db = deps.getDb();
+      const userRef = db.collection('pnap_users').doc(uid);
+      const snap = await userRef.get();
+      if (!snap.exists) {
+        res.status(404).json({ error: 'USER_NOT_PROVISIONED_IN_PNAP', message: 'Conta não provisionada.' });
+        return;
+      }
+      const rawDoc = snap.data() as PnapUser & { security?: UserSecurityRecord };
+      if (rawDoc.profile?.status !== 'active') {
+        res.status(403).json({ error: 'ACCOUNT_SUSPENDED', message: 'Conta PNAP suspensa ou inativa.' });
+        return;
+      }
+      const sec = rawDoc.security;
+      if (!sec?.pinHash) {
+        res.status(409).json({
+          error: 'PIN_NOT_CONFIGURED',
+          message: 'PIN operacional ainda não configurado. Autentique-se com Google.'
+        });
+        return;
+      }
+
+      const lockState = isPinCurrentlyLocked(sec);
+      if (lockState.locked) {
+        res.status(423).json({
+          error: 'PIN_LOCKED',
+          lockedUntil: lockState.lockedUntil,
+          remainingSeconds: lockState.remainingSeconds,
+          message: 'Terminal bloqueado por excesso de tentativas incorretas. Confirme com Google.'
+        });
+        return;
+      }
+
+      if (!verifyOperationalPin(check.normalized, sec)) {
+        const nextFailed = (sec.failedAttempts || 0) + 1;
+        const shouldLock = nextFailed >= PIN_MAX_FAILED_ATTEMPTS;
+        const lockedUntil = shouldLock ? new Date(Date.now() + PIN_LOCKOUT_DURATION_MS).toISOString() : undefined;
+        await userRef.set(
+          {
+            security: {
+              ...sec,
+              failedAttempts: nextFailed,
+              ...(lockedUntil ? { lockedUntil } : {})
+            }
+          },
+          { merge: true }
+        );
+        await deps
+          .writeAuditLog({
+            userId: rawDoc.uid,
+            userName: rawDoc.profile.fullName,
+            userRole: rawDoc.assignments.role,
+            userScopeProvince: rawDoc.assignments.assignedProvinceId,
+            action: 'BLOCKED_PIN_ATTEMPT',
+            targetResource: `pnap/users/${uid}/pin`,
+            details: `Tentativa falhada de desbloqueio por PIN (${nextFailed}/${PIN_MAX_FAILED_ATTEMPTS}).`,
+            ipAddress: extractClientIp(req),
+            jurisdictionStatus: 'BLOCKED_ATTEMPT'
+          })
+          .catch(() => undefined);
+
+        res.status(shouldLock ? 423 : 401).json({
+          error: shouldLock ? 'PIN_LOCKED' : 'INVALID_PIN',
+          attemptsRemaining: Math.max(0, PIN_MAX_FAILED_ATTEMPTS - nextFailed),
+          ...(lockedUntil ? { lockedUntil } : {}),
+          message: shouldLock
+            ? 'Limite de 5 tentativas excedido. Autentique-se com Google ou aguarde 15 minutos.'
+            : `PIN incorreto. Restam ${Math.max(0, PIN_MAX_FAILED_ATTEMPTS - nextFailed)} tentativa(s).`
+        });
+        return;
+      }
+
+      const clearedSec: UserSecurityRecord = {
+        pinHash: sec.pinHash,
+        pinSalt: sec.pinSalt,
+        pinLength: sec.pinLength,
+        pinUpdatedAt: sec.pinUpdatedAt,
+        failedAttempts: 0
+      };
+      await userRef.set({ security: clearedSec }, { merge: true });
+
+      const sanitized = sanitizePnapUserForClient({ ...rawDoc, security: clearedSec });
+
+      await deps
+        .writeAuditLog({
+          userId: sanitized.uid,
+          userName: sanitized.profile.fullName,
+          userRole: sanitized.assignments.role,
+          userScopeProvince:
+            sanitized.assignments.role === 'CENTRAL_ADMIN'
+              ? 'CENTRAL_GLOBAL'
+              : sanitized.assignments.assignedProvinceId,
+          action: 'PIN_SESSION_UNLOCKED',
+          targetResource: `pnap/users/${uid}/pin`,
+          details: `Sessão restaurada via PIN operacional (${clearedSec.pinLength} dígitos).`,
+          ipAddress: extractClientIp(req),
+          jurisdictionStatus: 'AUTHORIZED'
+        })
+        .catch(() => undefined);
+
+      if (!deps.mintCustomToken) {
+        res.status(409).json({
+          error: 'GOOGLE_REAUTH_REQUIRED_FOR_PIN',
+          message: 'PIN válido. Confirme rapidamente a sua conta Google para renovar a chave deste terminal.'
+        });
+        return;
+      }
+
+      try {
+        const customToken = await deps.mintCustomToken(uid);
+        res.status(200).json({
+          verified: true,
+          customToken,
+          user: sanitized
+        });
+      } catch {
+        res.status(409).json({
+          error: 'GOOGLE_REAUTH_REQUIRED_FOR_PIN',
+          message: 'PIN válido. Confirme rapidamente a sua conta Google para renovar a chave deste terminal.'
+        });
+      }
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao desbloquear sessão por PIN.');
+    }
   });
 
   app.get('/api/pnap/health/firestore', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
@@ -702,7 +1040,9 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       const establishments = estSnap.docs.map((d) => d.data() as EstablishmentProfile);
       const homologatedCount = establishments.filter((e) => e.provisioningStatus === 'HOMOLOGATED').length;
       const draftCount = establishments.filter((e) => e.provisioningStatus !== 'HOMOLOGATED').length;
-      const users = usersSnap.docs.map((d) => d.data() as PnapUser);
+      const users = usersSnap.docs.map((d) =>
+        sanitizePnapUserForClient(d.data() as PnapUser & { security?: UserSecurityRecord })
+      );
       const admins = adminsSnap.docs.map((d) => d.data() as Record<string, unknown>);
       const recentAuditLogs = auditSnap.docs
         .map((d) => d.data() as AuditLogEvent)
@@ -782,6 +1122,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       const role = req.body?.role;
       const assignedProvinceId = String(req.body?.assignedProvinceId || '').trim();
       const assignedEstablishmentId = String(req.body?.assignedEstablishmentId || '').trim();
+      const assignedPavilionIds = cleanScopeIdArray(req.body?.assignedPavilionIds);
+      const assignedBlockIds = cleanScopeIdArray(req.body?.assignedBlockIds);
+      const assignedCellIds = cleanScopeIdArray(req.body?.assignedCellIds);
+      const rawInheritance = req.body?.scopeInheritanceMode;
+      const scopeInheritanceMode: ScopeInheritanceMode | undefined =
+        rawInheritance === 'INHERIT_NEW_CHILDREN' || rawInheritance === 'EXPLICIT_ONLY'
+          ? rawInheritance
+          : undefined;
 
       if (!fullName || !email) {
         res.status(400).json({ error: 'INVALID_USER_PAYLOAD', message: 'Nome completo e e-mail são obrigatórios.' });
@@ -805,6 +1153,16 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         });
         return;
       }
+      if (
+        (assignedPavilionIds.length > 0 || assignedBlockIds.length > 0 || assignedCellIds.length > 0) &&
+        (!assignedEstablishmentId || assignedProvinceId === 'all')
+      ) {
+        res.status(400).json({
+          error: 'INVALID_HIERARCHICAL_PARENT',
+          message: 'Atribuição de Pavilhão (Neto), Bloco (Bisneto) ou Cela (Trineto) exige Província e Estabelecimento pai definidos.'
+        });
+        return;
+      }
 
       let targetUid = String(req.body?.uid || '').trim();
       if (!targetUid && deps.lookupAuthUidByEmail) {
@@ -818,7 +1176,12 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         return;
       }
 
-      const pnapUserDoc: PnapUser = {
+      const existingUserSnap = await db.collection('pnap_users').doc(targetUid).get();
+      const existingRaw = existingUserSnap.exists
+        ? (existingUserSnap.data() as PnapUser & { security?: UserSecurityRecord })
+        : null;
+
+      const pnapUserDoc: PnapUser & { security?: UserSecurityRecord } = {
         uid: targetUid,
         profile: {
           uid: targetUid,
@@ -827,17 +1190,24 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           rank,
           phone,
           email,
-          status: 'active'
+          status: existingRaw?.profile?.status === 'suspended' ? 'suspended' : 'active'
         },
         assignments: {
           role,
           assignedProvinceId,
           ...(assignedEstablishmentId ? { assignedEstablishmentId } : {}),
+          ...(assignedPavilionIds.length > 0 ? { assignedPavilionIds } : {}),
+          ...(assignedBlockIds.length > 0 ? { assignedBlockIds } : {}),
+          ...(assignedCellIds.length > 0 ? { assignedCellIds } : {}),
+          ...(scopeInheritanceMode ? { scopeInheritanceMode } : {}),
           permissions: Array.isArray(req.body?.permissions) ? req.body.permissions : []
-        }
+        },
+        ...(existingRaw?.security ? { security: existingRaw.security } : {})
       };
 
       await db.collection('pnap_users').doc(targetUid).set(pnapUserDoc);
+
+      const sanitizedSaved = sanitizePnapUserForClient(pnapUserDoc);
 
       await deps.writeAuditLog({
         userId: user.uid,
@@ -846,12 +1216,12 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         userScopeProvince: 'CENTRAL_GLOBAL',
         action: 'ADMIN_USER_PROVISIONED',
         targetResource: `pnap/users/${targetUid}`,
-        details: `Utilizador ${fullName} (${email}) atribuído com perfil ${role} · ${assignedProvinceId}.`,
+        details: `Utilizador ${fullName} (${email}) atribuído com perfil ${role} · ${assignedProvinceId}${assignedEstablishmentId ? ` · ${assignedEstablishmentId}` : ''}${assignedPavilionIds.length ? ` · ${assignedPavilionIds.length} pav.` : ''}${assignedBlockIds.length ? ` · ${assignedBlockIds.length} bl.` : ''}${assignedCellIds.length ? ` · ${assignedCellIds.length} cela(s)` : ''}.`,
         ipAddress: extractClientIp(req),
         jurisdictionStatus: 'AUTHORIZED'
       });
 
-      res.status(200).json({ success: true, user: pnapUserDoc });
+      res.status(200).json({ success: true, user: sanitizedSaved });
     } catch (err) {
       handleServerError(err, res, 'Erro ao guardar conta de utilizador PNAP.');
     }
@@ -1063,17 +1433,9 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           .where('provinceId', '==', provinceId)
           .get();
 
-        let establishments = snap.docs.map((doc) => doc.data() as EstablishmentProfile);
-        if (
-          user.assignments.role !== 'CENTRAL_ADMIN' &&
-          user.assignments.role !== 'PROVINCIAL_COMMAND' &&
-          user.assignments.role !== 'AUDITOR_INSPECTOR' &&
-          user.assignments.assignedEstablishmentId
-        ) {
-          establishments = establishments.filter(
-            (e) => e.establishmentId === user.assignments.assignedEstablishmentId
-          );
-        }
+        const establishments = snap.docs
+          .map((doc) => filterEstablishmentSubtreeForUser(user, doc.data() as EstablishmentProfile))
+          .filter((est): est is EstablishmentProfile => est !== null);
 
         res.status(200).json({ provinceId, establishments });
       } catch (err) {
@@ -1082,9 +1444,90 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     }
   );
 
+  interface OfficerBindingInput {
+    uid: string;
+    level: 'ESTABLISHMENT' | 'PAVILION' | 'BLOCK' | 'CELL';
+    targetIds?: string[];
+    scopeInheritanceMode?: ScopeInheritanceMode;
+  }
+
+  async function applyOfficerBindingsForEstablishment(
+    db: Firestore,
+    actor: PnapUser,
+    establishment: EstablishmentProfile,
+    bindingsRaw: unknown,
+    ipAddress: string
+  ) {
+    if (!Array.isArray(bindingsRaw) || bindingsRaw.length === 0) return;
+    for (const raw of bindingsRaw as OfficerBindingInput[]) {
+      const targetUid = String(raw?.uid || '').trim();
+      if (!targetUid) continue;
+      const uRef = db.collection('pnap_users').doc(targetUid);
+      const uSnap = await uRef.get();
+      if (!uSnap.exists) continue;
+      const existing = uSnap.data() as PnapUser & { security?: UserSecurityRecord };
+      if (existing.assignments.role === 'CENTRAL_ADMIN') continue;
+
+      const targetIds = cleanScopeIdArray(raw.targetIds);
+      const nextAssignments = {
+        ...existing.assignments,
+        assignedProvinceId: establishment.provinceId,
+        assignedEstablishmentId: establishment.establishmentId
+      };
+
+      if (raw.level === 'ESTABLISHMENT') {
+        delete nextAssignments.assignedPavilionIds;
+        delete nextAssignments.assignedBlockIds;
+        delete nextAssignments.assignedCellIds;
+        nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'INHERIT_NEW_CHILDREN';
+      } else if (raw.level === 'PAVILION' && targetIds.length > 0) {
+        nextAssignments.assignedPavilionIds = cleanScopeIdArray([
+          ...(existing.assignments.assignedEstablishmentId === establishment.establishmentId
+            ? existing.assignments.assignedPavilionIds || []
+            : []),
+          ...targetIds
+        ]);
+        nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'EXPLICIT_ONLY';
+      } else if (raw.level === 'BLOCK' && targetIds.length > 0) {
+        nextAssignments.assignedBlockIds = cleanScopeIdArray([
+          ...(existing.assignments.assignedEstablishmentId === establishment.establishmentId
+            ? existing.assignments.assignedBlockIds || []
+            : []),
+          ...targetIds
+        ]);
+        nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'EXPLICIT_ONLY';
+      } else if (raw.level === 'CELL' && targetIds.length > 0) {
+        nextAssignments.assignedCellIds = cleanScopeIdArray([
+          ...(existing.assignments.assignedEstablishmentId === establishment.establishmentId
+            ? existing.assignments.assignedCellIds || []
+            : []),
+          ...targetIds
+        ]);
+        nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'EXPLICIT_ONLY';
+      }
+
+      await uRef.set({ assignments: nextAssignments }, { merge: true });
+      await deps
+        .writeAuditLog({
+          userId: actor.uid,
+          userName: actor.profile.fullName,
+          userRole: actor.assignments.role,
+          userScopeProvince: 'CENTRAL_GLOBAL',
+          action: 'ADMIN_USER_SCOPE_BOUND',
+          targetResource: `pnap/users/${targetUid}`,
+          details: `Vinculação automática (${raw.level}) no estabelecimento ${establishment.name} (${establishment.establishmentId}).`,
+          ipAddress,
+          jurisdictionStatus: 'AUTHORIZED'
+        })
+        .catch(() => undefined);
+    }
+  }
+
   app.post('/api/pnap/establishments/draft', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.pnapUser!;
-    const body = req.body as Partial<EstablishmentProfile> | undefined;
+    const body = req.body as
+      | (Partial<EstablishmentProfile> & { officerBindings?: OfficerBindingInput[] })
+      | undefined;
     const provinceId = body?.provinceId;
 
     if (!canProvision(user)) {
@@ -1129,6 +1572,13 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
 
       const db = deps.getDb();
       await db.collection('pnap_establishments').doc(establishmentId).set(draftProfile);
+      await applyOfficerBindingsForEstablishment(
+        db,
+        user,
+        draftProfile,
+        body?.officerBindings,
+        extractClientIp(req)
+      );
 
       await deps.writeAuditLog({
         userId: user.uid,
@@ -1221,6 +1671,13 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         };
 
         await estRef.set(homologated);
+        await applyOfficerBindingsForEstablishment(
+          db,
+          user,
+          homologated,
+          req.body?.officerBindings,
+          extractClientIp(req)
+        );
 
         // Recalcular estatísticas provinciais a partir de todos os estabelecimentos homologados da província
         const provEstSnap = await db
@@ -1300,16 +1757,25 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           ? user.assignments.assignedProvinceId
           : undefined;
 
+      const env = resolveScopeEnvelope(user);
+      const policy = getRoleWorkspacePolicy(user.assignments.role);
+      const mustConfineIndex = env.hasSubEstablishmentConfinement || !policy.canAccessNationalIndexCrossProvince;
+
       const searched = await searchNationalIndexInFirestore(db, {
         q,
         category,
         custodyScope,
-        provinceId: (queryProvince || '') as ProvinceId | '' | 'all',
+        provinceId: mustConfineIndex && preferredProvinceId ? preferredProvinceId : ((queryProvince || '') as ProvinceId | '' | 'all'),
         preferredProvinceId,
         limit
       });
 
+      const filteredResults = mustConfineIndex
+        ? searched.results.filter((item) => isIndexItemInUserScope(user, item))
+        : searched.results;
+
       const isCrossProvince =
+        !mustConfineIndex &&
         user.assignments.role !== 'CENTRAL_ADMIN' &&
         (!queryProvince || queryProvince !== user.assignments.assignedProvinceId);
 
@@ -1331,9 +1797,9 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
 
       res.status(200).json({
         query: q,
-        total: searched.total,
-        results: searched.results,
-        items: searched.results
+        total: filteredResults.length,
+        results: filteredResults,
+        items: filteredResults
       });
     } catch (err) {
       handleServerError(err, res, 'Erro ao consultar o Índice Nacional de Reclusos.');
@@ -1496,7 +1962,11 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         const canRead =
           user.assignments.role === 'AUDITOR_INSPECTOR'
             ? canOperateProvince(user, inmate.provinceId)
-            : canOperateEstablishment(user, inmate.provinceId, inmate.establishmentId);
+            : canOperateEstablishment(user, inmate.provinceId, inmate.establishmentId, {
+                pavilionId: inmate.pavilionId,
+                blockId: inmate.blockId,
+                cellId: inmate.cellId
+              });
 
         if (!canRead) {
           await logBlockedAttempt(
@@ -1556,17 +2026,13 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           .where('provinceId', '==', provinceId)
           .get();
 
-        let inmates = snap.docs.map((d) => d.data() as Inmate);
-        if (
-          user.assignments.role !== 'CENTRAL_ADMIN' &&
-          user.assignments.role !== 'PROVINCIAL_COMMAND' &&
-          user.assignments.role !== 'AUDITOR_INSPECTOR' &&
-          user.assignments.assignedEstablishmentId
-        ) {
-          inmates = inmates.filter(
-            (inm) => inm.establishmentId === user.assignments.assignedEstablishmentId
+        let inmates = snap.docs
+          .map((d) => d.data() as Inmate)
+          .filter((inm) =>
+            user.assignments.role === 'AUDITOR_INSPECTOR'
+              ? true
+              : isInmateInUserScope(user, inm)
           );
-        }
 
         inmates = inmates.map((inm) => redactInmateClinicalData(inm, user.assignments.role));
         res.status(200).json({ provinceId, inmates });
@@ -1663,6 +2129,19 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         admissions = admissions.filter(
           (a) => a.establishmentId === user.assignments.assignedEstablishmentId
         );
+      }
+      if (resolveScopeEnvelope(user).hasSubEstablishmentConfinement) {
+        const inmateSnap = await db
+          .collection('pnap_inmates')
+          .where('provinceId', '==', user.assignments.assignedProvinceId)
+          .get();
+        const allowedIds = new Set(
+          inmateSnap.docs
+            .map((d) => d.data() as Inmate)
+            .filter((inm) => isInmateInUserScope(user, inm))
+            .map((inm) => inm.inmateId)
+        );
+        admissions = admissions.filter((a) => allowedIds.has(a.inmateId));
       }
 
       admissions.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
@@ -2104,6 +2583,19 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         releases = releases.filter(
           (r) => r.establishmentId === user.assignments.assignedEstablishmentId
         );
+      }
+      if (resolveScopeEnvelope(user).hasSubEstablishmentConfinement) {
+        const inmateSnap = await db
+          .collection('pnap_inmates')
+          .where('provinceId', '==', user.assignments.assignedProvinceId)
+          .get();
+        const allowedIds = new Set(
+          inmateSnap.docs
+            .map((d) => d.data() as Inmate)
+            .filter((inm) => isInmateInUserScope(user, inm))
+            .map((inm) => inm.inmateId)
+        );
+        releases = releases.filter((r) => allowedIds.has(r.inmateId));
       }
 
       releases.sort((a, b) => (b.registeredAt || '').localeCompare(a.registeredAt || ''));
@@ -3948,8 +4440,16 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
         const inmate = inmateSnap.data() as Inmate;
         if (
-          !canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId) &&
-          !canManageRehabilitation(user, inmate.provinceId, inmate.establishmentId)
+          !canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId, {
+            pavilionId: inmate.pavilionId,
+            blockId: inmate.blockId,
+            cellId: inmate.cellId
+          }) &&
+          !canManageRehabilitation(user, inmate.provinceId, inmate.establishmentId, {
+            pavilionId: inmate.pavilionId,
+            blockId: inmate.blockId,
+            cellId: inmate.cellId
+          })
         ) {
           await logBlockedAttempt(
             req,
@@ -4922,7 +5422,13 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canAccessClinicalRecords(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canAccessClinicalRecords(user, inmate.provinceId, inmate.establishmentId, {
+            pavilionId: inmate.pavilionId,
+            blockId: inmate.blockId,
+            cellId: inmate.cellId
+          })
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -4963,7 +5469,13 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canAccessClinicalRecords(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canAccessClinicalRecords(user, inmate.provinceId, inmate.establishmentId, {
+            pavilionId: inmate.pavilionId,
+            blockId: inmate.blockId,
+            cellId: inmate.cellId
+          })
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -5594,7 +6106,13 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canManageRehabilitation(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canManageRehabilitation(user, inmate.provinceId, inmate.establishmentId, {
+            pavilionId: inmate.pavilionId,
+            blockId: inmate.blockId,
+            cellId: inmate.cellId
+          })
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -5963,11 +6481,27 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         user.assignments.role !== 'AUDITOR_INSPECTOR' &&
         Boolean(assignedEst);
 
+      const hasSubUnitConfinement = resolveScopeEnvelope(user).hasSubEstablishmentConfinement;
+      let allowedInmateIds: Set<string> | null = null;
+      if (hasSubUnitConfinement) {
+        const inmSnap = await db
+          .collection('pnap_inmates')
+          .where('provinceId', '==', user.assignments.assignedProvinceId)
+          .get();
+        allowedInmateIds = new Set(
+          inmSnap.docs
+            .map((d) => d.data() as Inmate)
+            .filter((inm) => isInmateInUserScope(user, inm))
+            .map((inm) => inm.inmateId)
+        );
+      }
+
       const cases = snap.docs
         .map((d) => d.data() as ProcessoDisciplinar)
         .filter((c) => {
           if (!isGlobal && c.provinceId !== user.assignments.assignedProvinceId) return false;
           if (isUnitScoped && c.estabelecimentoId !== assignedEst) return false;
+          if (allowedInmateIds && !allowedInmateIds.has(c.furId)) return false;
           return true;
         })
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -5989,7 +6523,13 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         return;
       }
       const inmate = inmateSnap.data() as Inmate;
-      if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+      if (
+        !canManagePenalControl(user, inmate.provinceId, inmate.establishmentId, {
+          pavilionId: inmate.pavilionId,
+          blockId: inmate.blockId,
+          cellId: inmate.cellId
+        })
+      ) {
         await logBlockedAttempt(
           req,
           user,
@@ -6353,7 +6893,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     return {
       inmateId: inmateId || undefined,
       provinceId: isGlobal ? undefined : user.assignments.assignedProvinceId,
-      establishmentId: establishmentScoped
+      establishmentId: establishmentScoped,
+      user
     };
   }
 

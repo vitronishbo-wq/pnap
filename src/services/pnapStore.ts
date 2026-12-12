@@ -344,6 +344,12 @@ import {
   evaluateFurTransition,
   toCanonicalFurStatus
 } from '../utils/furStateMachine';
+import {
+  filterEstablishmentSubtreeForUser,
+  isInmateInUserScope,
+  isPhysicalLocationInUserScope,
+  type PhysicalLocationTarget
+} from '../utils/scopePolicy';
 
 function vacateCellOnlyOffline(
   est: EstablishmentProfile | undefined,
@@ -1320,6 +1326,18 @@ class PnapStoreService {
     return user.assignments.assignedProvinceId === provinceId;
   }
 
+  canOperatePhysicalLocation(
+    user: PnapUser,
+    target: PhysicalLocationTarget,
+    options?: { allowUnallocatedEstablishment?: boolean }
+  ): boolean {
+    return isPhysicalLocationInUserScope(user, target, options);
+  }
+
+  canOperateInmate(user: PnapUser, inmate: Inmate): boolean {
+    return isInmateInUserScope(user, inmate);
+  }
+
   canProvision(user: PnapUser): boolean {
     return user.assignments.role === 'CENTRAL_ADMIN';
   }
@@ -1443,6 +1461,12 @@ class PnapStoreService {
 
   getEstablishments(provinceId: string): EstablishmentProfile[] {
     return this.establishments[provinceId] || [];
+  }
+
+  getScopedEstablishments(user: PnapUser, provinceId: string): EstablishmentProfile[] {
+    return (this.establishments[provinceId] || [])
+      .map((est) => filterEstablishmentSubtreeForUser(user, est))
+      .filter((est): est is EstablishmentProfile => Boolean(est));
   }
 
   getAllEstablishments(): Record<string, EstablishmentProfile[]> {

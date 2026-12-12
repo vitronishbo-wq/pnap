@@ -35,6 +35,7 @@ interface ModuleWorkspaceShellProps {
     recordId?: string;
     furId?: string;
   };
+  canAccessHome?: boolean;
   onBackHome: () => void;
   onOpenConsultar: () => void;
   onNavigateAgendaSource?: (event: OperationalEvent) => void;
@@ -52,6 +53,7 @@ export const ModuleWorkspaceShell: React.FC<ModuleWorkspaceShellProps> = ({
   initialDisciplinaryCaseId,
   initialRehabContext,
   initialPenalContext,
+  canAccessHome = true,
   onBackHome,
   onOpenConsultar,
   onNavigateAgendaSource,
@@ -85,11 +87,13 @@ export const ModuleWorkspaceShell: React.FC<ModuleWorkspaceShellProps> = ({
             <p className="text-xs text-slate-400 mt-0.5">{meta.subtitle}</p>
           </div>
 
-          <ModalBackButton
-            onClick={onBackHome}
-            label="Voltar ao Mapa"
-            title="Regressar ao Mapa Operacional"
-          />
+          {canAccessHome && (
+            <ModalBackButton
+              onClick={onBackHome}
+              label="Voltar ao Mapa"
+              title="Regressar ao Mapa Operacional"
+            />
+          )}
         </div>
 
         {/* Restrição clínica objetiva */}

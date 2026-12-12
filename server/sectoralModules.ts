@@ -34,6 +34,7 @@ import type {
   PlanoIndividualReabilitacao,
   PlanoIndividualVersao,
   PnapCatalog,
+  PnapUser,
   Prescricao,
   PriorityClinicalFollowUp,
   PriorityClinicalFollowUpHistoryEntry,
@@ -112,6 +113,10 @@ import {
   DEFAULT_LC_OPERATIONAL_PREP_DAYS,
   evaluateInmatePenalDeadlinesSummary
 } from '../src/utils/penalDeadlinesEngine';
+import {
+  isInmateInUserScope,
+  resolveScopeEnvelope
+} from '../src/utils/scopePolicy';
 import {
   canAccessClinicalRecords,
   canManagePenalControl,
@@ -1082,17 +1087,20 @@ async function locateInmateIdForVisitor(
 
 export async function listVisitorsFromFurs(
   db: Firestore,
-  scope: { provinceId?: string; establishmentId?: string; inmateId?: string } = {}
+  scope: { provinceId?: string; establishmentId?: string; inmateId?: string; user?: PnapUser } = {}
 ): Promise<VisitorRecord[]> {
   const byId = new Map<string, VisitorRecord>();
+  const hasSubUnitConfinement = Boolean(scope.user && resolveScopeEnvelope(scope.user).hasSubEstablishmentConfinement);
 
   if (scope.inmateId) {
     const inmateSnap = await db.collection('pnap_inmates').doc(scope.inmateId).get();
     if (inmateSnap.exists) {
       const inmate = inmateSnap.data() as Inmate;
-      (inmate.visitors || []).forEach((v) => {
-        byId.set(v.visitorId, toVisitorRecord(v, inmate));
-      });
+      if (!scope.user || isInmateInUserScope(scope.user, inmate)) {
+        (inmate.visitors || []).forEach((v) => {
+          byId.set(v.visitorId, toVisitorRecord(v, inmate));
+        });
+      }
     }
   } else {
     const snap = scope.provinceId
@@ -1101,43 +1109,49 @@ export async function listVisitorsFromFurs(
     snap.docs.forEach((doc) => {
       const inmate = doc.data() as Inmate;
       if (scope.establishmentId && inmate.establishmentId !== scope.establishmentId) return;
+      if (scope.user && !isInmateInUserScope(scope.user, inmate)) return;
       (inmate.visitors || []).forEach((v) => {
         byId.set(v.visitorId, toVisitorRecord(v, inmate));
       });
     });
   }
 
-  // Fallback de leitura para registos legados pré-migração (sem sobrescrever FUR)
-  const legacySnap = scope.inmateId
-    ? await db.collection('pnap_visitors').where('inmateId', '==', scope.inmateId).get()
-    : scope.provinceId
-    ? await db.collection('pnap_visitors').where('provinceId', '==', scope.provinceId).get()
-    : await db.collection('pnap_visitors').get();
+  if (!hasSubUnitConfinement) {
+    // Fallback de leitura para registos legados pré-migração (sem sobrescrever FUR)
+    const legacySnap = scope.inmateId
+      ? await db.collection('pnap_visitors').where('inmateId', '==', scope.inmateId).get()
+      : scope.provinceId
+      ? await db.collection('pnap_visitors').where('provinceId', '==', scope.provinceId).get()
+      : await db.collection('pnap_visitors').get();
 
-  legacySnap.docs.forEach((doc) => {
-    const leg = doc.data() as VisitorRecord;
-    if (scope.establishmentId && leg.establishmentId !== scope.establishmentId) return;
-    if (!byId.has(leg.visitorId)) {
-      byId.set(leg.visitorId, leg);
-    }
-  });
+    legacySnap.docs.forEach((doc) => {
+      const leg = doc.data() as VisitorRecord;
+      if (scope.establishmentId && leg.establishmentId !== scope.establishmentId) return;
+      if (!byId.has(leg.visitorId)) {
+        byId.set(leg.visitorId, leg);
+      }
+    });
+  }
 
   return Array.from(byId.values());
 }
 
 export async function listVisitsFromFurs(
   db: Firestore,
-  scope: { provinceId?: string; establishmentId?: string; inmateId?: string } = {}
+  scope: { provinceId?: string; establishmentId?: string; inmateId?: string; user?: PnapUser } = {}
 ): Promise<VisitRecord[]> {
   const byId = new Map<string, VisitRecord>();
+  const hasSubUnitConfinement = Boolean(scope.user && resolveScopeEnvelope(scope.user).hasSubEstablishmentConfinement);
 
   if (scope.inmateId) {
     const inmateSnap = await db.collection('pnap_inmates').doc(scope.inmateId).get();
     if (inmateSnap.exists) {
       const inmate = inmateSnap.data() as Inmate;
-      (inmate.visits || []).forEach((vst) => {
-        byId.set(vst.visitId, toVisitRecord(vst, inmate));
-      });
+      if (!scope.user || isInmateInUserScope(scope.user, inmate)) {
+        (inmate.visits || []).forEach((vst) => {
+          byId.set(vst.visitId, toVisitRecord(vst, inmate));
+        });
+      }
     }
   } else {
     const snap = scope.provinceId
@@ -1146,25 +1160,28 @@ export async function listVisitsFromFurs(
     snap.docs.forEach((doc) => {
       const inmate = doc.data() as Inmate;
       if (scope.establishmentId && inmate.establishmentId !== scope.establishmentId) return;
+      if (scope.user && !isInmateInUserScope(scope.user, inmate)) return;
       (inmate.visits || []).forEach((vst) => {
         byId.set(vst.visitId, toVisitRecord(vst, inmate));
       });
     });
   }
 
-  const legacySnap = scope.inmateId
-    ? await db.collection('pnap_visits').where('inmateId', '==', scope.inmateId).get()
-    : scope.provinceId
-    ? await db.collection('pnap_visits').where('provinceId', '==', scope.provinceId).get()
-    : await db.collection('pnap_visits').get();
+  if (!hasSubUnitConfinement) {
+    const legacySnap = scope.inmateId
+      ? await db.collection('pnap_visits').where('inmateId', '==', scope.inmateId).get()
+      : scope.provinceId
+      ? await db.collection('pnap_visits').where('provinceId', '==', scope.provinceId).get()
+      : await db.collection('pnap_visits').get();
 
-  legacySnap.docs.forEach((doc) => {
-    const leg = doc.data() as VisitRecord;
-    if (scope.establishmentId && leg.establishmentId !== scope.establishmentId) return;
-    if (!byId.has(leg.visitId)) {
-      byId.set(leg.visitId, leg);
-    }
-  });
+    legacySnap.docs.forEach((doc) => {
+      const leg = doc.data() as VisitRecord;
+      if (scope.establishmentId && leg.establishmentId !== scope.establishmentId) return;
+      if (!byId.has(leg.visitId)) {
+        byId.set(leg.visitId, leg);
+      }
+    });
+  }
 
   return Array.from(byId.values()).sort((a, b) =>
     (b.enteredAt || b.date).localeCompare(a.enteredAt || a.date)
@@ -3384,10 +3401,19 @@ export async function getHealthWorkspaceDataQuery(
       : db.collection('pnap_establishments').get()
   ]);
 
+  const env = resolveScopeEnvelope(user);
   const inmates = inmatesSnap.docs.map((d) => d.data() as Inmate);
   const scopedInmates = inmates.filter((i) =>
-    canUserScopeHealthRecord(user, i.provinceId, i.establishmentId, filterProvinceId)
+    canUserScopeHealthRecord(user, i.provinceId, i.establishmentId, filterProvinceId, {
+      pavilionId: i.pavilionId,
+      blockId: i.blockId,
+      cellId: i.cellId
+    })
   );
+  const scopedInmateIds = new Set(scopedInmates.map((i) => i.inmateId));
+  const matchesSubUnit = (furId?: string) =>
+    !env.hasSubEstablishmentConfinement || (Boolean(furId) && scopedInmateIds.has(furId!));
+
   const inmateMap = new Map(inmates.map((i) => [i.inmateId, i]));
   const admissions = admSnap.docs.map((d) => d.data() as AdmissionRecord);
   const storedTriages = triagesSnap.docs.map((d) => d.data() as TriagemEntradaSaude);
@@ -3405,27 +3431,47 @@ export async function getHealthWorkspaceDataQuery(
   }
 
   const triagens72h = combinedTriages
-    .filter((t) => canUserScopeHealthRecord(user, t.provinceId, t.estabelecimentoId, filterProvinceId))
+    .filter(
+      (t) =>
+        canUserScopeHealthRecord(user, t.provinceId, t.estabelecimentoId, filterProvinceId) &&
+        matchesSubUnit(t.furId)
+    )
     .sort((a, b) => a.prazo72hAt.localeCompare(b.prazo72hAt));
 
   const isolationTasks = tasksSnap.docs
     .map((d) => d.data() as IsolationHealthTask)
-    .filter((t) => canUserScopeHealthRecord(user, t.provinceId, t.estabelecimentoId, filterProvinceId))
+    .filter(
+      (t) =>
+        canUserScopeHealthRecord(user, t.provinceId, t.estabelecimentoId, filterProvinceId) &&
+        matchesSubUnit(t.furId)
+    )
     .sort((a, b) => a.dataPrevista.localeCompare(b.dataPrevista));
 
   const atendimentos = atendSnap.docs
     .map((d) => d.data() as AtendimentoClinico)
-    .filter((a) => canUserScopeHealthRecord(user, a.provinceId, a.estabelecimentoId, filterProvinceId))
+    .filter(
+      (a) =>
+        canUserScopeHealthRecord(user, a.provinceId, a.estabelecimentoId, filterProvinceId) &&
+        matchesSubUnit(a.furId)
+    )
     .sort((a, b) => b.atendimentoAt.localeCompare(a.atendimentoAt));
 
   const prescricoes = prescSnap.docs
     .map((d) => d.data() as Prescricao)
-    .filter((p) => canUserScopeHealthRecord(user, p.provinceId, p.estabelecimentoId, filterProvinceId))
+    .filter(
+      (p) =>
+        canUserScopeHealthRecord(user, p.provinceId, p.estabelecimentoId, filterProvinceId) &&
+        matchesSubUnit(p.furId)
+    )
     .sort((a, b) => b.prescritoEm.localeCompare(a.prescritoEm));
 
   const saidasMedicas = exitReqsSnap.docs
     .map((d) => d.data() as SolicitacaoSaidaMedica)
-    .filter((s) => canUserScopeHealthRecord(user, s.provinceId, s.estabelecimentoId, filterProvinceId))
+    .filter(
+      (s) =>
+        canUserScopeHealthRecord(user, s.provinceId, s.estabelecimentoId, filterProvinceId) &&
+        matchesSubUnit(s.furId)
+    )
     .sort((a, b) => b.solicitadoEm.localeCompare(a.solicitadoEm));
 
   const pendingDeaths = relSnap.docs
@@ -3434,15 +3480,24 @@ export async function getHealthWorkspaceDataQuery(
       (r) =>
         r.reason === 'OBITO' &&
         r.workflowStage === 'OBITO_ATESTADO_SAUDE_PENDENTE' &&
-        canUserScopeHealthRecord(user, r.provinceId, r.establishmentId, filterProvinceId)
+        canUserScopeHealthRecord(user, r.provinceId, r.establishmentId, filterProvinceId) &&
+        matchesSubUnit(r.inmateId)
     );
 
   const scopedWorks = worksSnap.docs
     .map((d) => d.data() as RegistoTrabalhoOficina)
-    .filter((w) => canUserScopeHealthRecord(user, w.provinceId, w.estabelecimentoId, filterProvinceId));
+    .filter(
+      (w) =>
+        canUserScopeHealthRecord(user, w.provinceId, w.estabelecimentoId, filterProvinceId) &&
+        matchesSubUnit(w.furId)
+    );
   const scopedPlans = plansSnap.docs
     .map((d) => d.data() as PlanoIndividualReabilitacao)
-    .filter((p) => canUserScopeHealthRecord(user, p.provinceId, p.estabelecimentoId, filterProvinceId));
+    .filter(
+      (p) =>
+        canUserScopeHealthRecord(user, p.provinceId, p.estabelecimentoId, filterProvinceId) &&
+        matchesSubUnit(p.furId)
+    );
 
   const workFitnessResult = computeWorkFitnessQueue({
     inmates: scopedInmates,
@@ -4197,23 +4252,44 @@ export async function getRehabilitationWorkspaceDataQuery(
       queryScoped<AdmissionRecord>('pnap_admissions')
     ]);
 
-  const plans = rawPlans.filter((p) =>
-    canUserScopeRehab(actor.user, p.provinceId, p.estabelecimentoId, requestedProvinceId)
-  );
-  const educations = rawEducations.filter((e) =>
-    canUserScopeRehab(actor.user, e.provinceId, e.estabelecimentoId, requestedProvinceId)
-  );
-  const works = rawWorks.filter((w) =>
-    canUserScopeRehab(actor.user, w.provinceId, w.estabelecimentoId, requestedProvinceId)
-  );
-  const opinions = rawOpinions.filter((o) =>
-    canUserScopeRehab(actor.user, o.provinceId, o.estabelecimentoId, requestedProvinceId)
-  );
+  const rehabEnv = resolveScopeEnvelope(actor.user);
   const inmates = rawInmates
-    .filter((i) => canUserScopeRehab(actor.user, i.provinceId, i.establishmentId, requestedProvinceId))
+    .filter((i) =>
+      canUserScopeRehab(actor.user, i.provinceId, i.establishmentId, requestedProvinceId, {
+        pavilionId: i.pavilionId,
+        blockId: i.blockId,
+        cellId: i.cellId
+      })
+    )
     .map((i) => redactInmateClinicalData(i, role));
-  const admissions = rawAdmissions.filter((a) =>
-    canUserScopeRehab(actor.user, a.provinceId, a.establishmentId, requestedProvinceId)
+  const scopedInmateIds = new Set(inmates.map((i) => i.inmateId));
+  const matchesSubUnit = (furId?: string) =>
+    !rehabEnv.hasSubEstablishmentConfinement || (Boolean(furId) && scopedInmateIds.has(furId!));
+
+  const plans = rawPlans.filter(
+    (p) =>
+      canUserScopeRehab(actor.user, p.provinceId, p.estabelecimentoId, requestedProvinceId) &&
+      matchesSubUnit(p.furId)
+  );
+  const educations = rawEducations.filter(
+    (e) =>
+      canUserScopeRehab(actor.user, e.provinceId, e.estabelecimentoId, requestedProvinceId) &&
+      matchesSubUnit(e.furId)
+  );
+  const works = rawWorks.filter(
+    (w) =>
+      canUserScopeRehab(actor.user, w.provinceId, w.estabelecimentoId, requestedProvinceId) &&
+      matchesSubUnit(w.furId)
+  );
+  const opinions = rawOpinions.filter(
+    (o) =>
+      canUserScopeRehab(actor.user, o.provinceId, o.estabelecimentoId, requestedProvinceId) &&
+      matchesSubUnit(o.furId)
+  );
+  const admissions = rawAdmissions.filter(
+    (a) =>
+      canUserScopeRehab(actor.user, a.provinceId, a.establishmentId, requestedProvinceId) &&
+      matchesSubUnit(a.inmateId)
   );
 
   const kpis = computeRehabWorkspaceKpis({
@@ -4964,7 +5040,12 @@ export async function getPenalControlWorkspaceDataQuery(
     ? requestedProvinceId
     : actor.user.assignments.assignedProvinceId;
 
-  const canScopeInmate = (provinceId: ProvinceId, establishmentId: string): boolean => {
+  const penalEnv = resolveScopeEnvelope(actor.user);
+  const canScopeInmate = (
+    provinceId: ProvinceId,
+    establishmentId: string,
+    subUnit?: { pavilionId?: string; blockId?: string; cellId?: string }
+  ): boolean => {
     if (role === 'AUDITOR_INSPECTOR') {
       return isGlobal
         ? requestedProvinceId
@@ -4973,7 +5054,7 @@ export async function getPenalControlWorkspaceDataQuery(
         : canOperateProvince(actor.user, provinceId);
     }
     if (isGlobal && requestedProvinceId && provinceId !== requestedProvinceId) return false;
-    return canOperateEstablishment(actor.user, provinceId, establishmentId);
+    return canOperateEstablishment(actor.user, provinceId, establishmentId, subUnit);
   };
 
   const [inmatesSnap, commsSnap, opinionsSnap] = await Promise.all([
@@ -4990,8 +5071,17 @@ export async function getPenalControlWorkspaceDataQuery(
 
   const scopedInmates = inmatesSnap.docs
     .map((d) => d.data() as Inmate)
-    .filter((i) => canScopeInmate(i.provinceId, i.establishmentId))
+    .filter((i) =>
+      canScopeInmate(i.provinceId, i.establishmentId, {
+        pavilionId: i.pavilionId,
+        blockId: i.blockId,
+        cellId: i.cellId
+      })
+    )
     .map((i) => redactInmateClinicalData(i, role));
+  const scopedInmateIds = new Set(scopedInmates.map((i) => i.inmateId));
+  const matchesSubUnit = (furId?: string) =>
+    !penalEnv.hasSubEstablishmentConfinement || (Boolean(furId) && scopedInmateIds.has(furId!));
 
   const procsEntries = await Promise.all(
     scopedInmates.map(async (inm) => {
@@ -5011,12 +5101,12 @@ export async function getPenalControlWorkspaceDataQuery(
 
   const communications = commsSnap.docs
     .map((d) => d.data() as JudicialCommunicationRecord)
-    .filter((c) => canScopeInmate(c.provinceId, c.establishmentId))
+    .filter((c) => canScopeInmate(c.provinceId, c.establishmentId) && matchesSubUnit(c.furId))
     .sort((a, b) => (b.issuedAt || '').localeCompare(a.issuedAt || ''));
 
   const rehabOpinions = opinionsSnap.docs
     .map((d) => d.data() as ParecerReabilitacao)
-    .filter((o) => canScopeInmate(o.provinceId, o.estabelecimentoId));
+    .filter((o) => canScopeInmate(o.provinceId, o.estabelecimentoId) && matchesSubUnit(o.furId));
 
   const todayIso = new Date().toISOString().split('T')[0];
 

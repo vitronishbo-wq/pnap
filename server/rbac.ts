@@ -1,6 +1,18 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import type { PnapUser, ProvinceId, UserRole } from '../src/types/pnap';
+import type {
+  Inmate,
+  PnapUser,
+  ProvinceId,
+  UserRole,
+  UserSecurityRecord
+} from '../src/types/pnap';
+import {
+  isInmateInUserScope,
+  isPhysicalLocationInUserScope,
+  sanitizePnapUserForClient,
+  type PhysicalLocationTarget
+} from '../src/utils/scopePolicy';
 
 export const RDPA_2024_PROVINCES: readonly ProvinceId[] = [
   'luanda',
@@ -59,10 +71,44 @@ export function canOperateProvince(user: PnapUser, provinceId: string): boolean 
   return user.assignments.assignedProvinceId === provinceId;
 }
 
+export interface SubUnitScopeTarget {
+  pavilionId?: string;
+  blockId?: string;
+  cellId?: string;
+}
+
+export function canOperatePhysicalLocation(
+  user: PnapUser,
+  target: PhysicalLocationTarget
+): boolean {
+  if (!isValidProvinceId(target.provinceId)) return false;
+  if (user.assignments.role === 'AUDITOR_INSPECTOR') {
+    return false;
+  }
+  return isPhysicalLocationInUserScope(user, target);
+}
+
+export function canReadPhysicalLocation(
+  user: PnapUser,
+  target: PhysicalLocationTarget
+): boolean {
+  if (!isValidProvinceId(target.provinceId)) return false;
+  return isPhysicalLocationInUserScope(user, target);
+}
+
+export function canAccessInmateRecord(
+  user: PnapUser,
+  inmate: Pick<Inmate, 'provinceId' | 'establishmentId' | 'pavilionId' | 'blockId' | 'cellId'>
+): boolean {
+  if (!isValidProvinceId(inmate.provinceId)) return false;
+  return isInmateInUserScope(user, inmate);
+}
+
 export function canOperateEstablishment(
   user: PnapUser,
   provinceId: string,
-  establishmentId: string
+  establishmentId: string,
+  subUnit?: SubUnitScopeTarget
 ): boolean {
   if (!canOperateProvince(user, provinceId)) return false;
   if (user.assignments.role === 'AUDITOR_INSPECTOR') {
@@ -71,28 +117,46 @@ export function canOperateEstablishment(
   if (user.assignments.role === 'CENTRAL_ADMIN' || user.assignments.role === 'PROVINCIAL_COMMAND') {
     return true;
   }
-  if (!user.assignments.assignedEstablishmentId) {
-    return true;
+  if (user.assignments.assignedEstablishmentId && user.assignments.assignedEstablishmentId !== establishmentId) {
+    return false;
   }
-  return user.assignments.assignedEstablishmentId === establishmentId;
+  if (subUnit) {
+    return isPhysicalLocationInUserScope(user, {
+      provinceId,
+      establishmentId,
+      ...subUnit
+    });
+  }
+  return true;
 }
 
 export function canAccessClinicalRecords(
   user: PnapUser,
   provinceId: string,
-  establishmentId: string
+  establishmentId: string,
+  subUnit?: SubUnitScopeTarget
 ): boolean {
   if (user.assignments.role !== 'HEALTH_SPECIALIST') return false;
   if (user.assignments.assignedProvinceId === 'all') return true;
   if (user.assignments.assignedProvinceId !== provinceId) return false;
-  if (!user.assignments.assignedEstablishmentId) return true;
-  return user.assignments.assignedEstablishmentId === establishmentId;
+  if (user.assignments.assignedEstablishmentId && user.assignments.assignedEstablishmentId !== establishmentId) {
+    return false;
+  }
+  if (subUnit) {
+    return isPhysicalLocationInUserScope(user, {
+      provinceId,
+      establishmentId,
+      ...subUnit
+    });
+  }
+  return true;
 }
 
 export function canManagePenalControl(
   user: PnapUser,
   provinceId: string,
-  establishmentId: string
+  establishmentId: string,
+  subUnit?: SubUnitScopeTarget
 ): boolean {
   const allowed: UserRole[] = [
     'CENTRAL_ADMIN',
@@ -102,13 +166,14 @@ export function canManagePenalControl(
     'PENAL_CONTROL'
   ];
   if (!allowed.includes(user.assignments.role)) return false;
-  return canOperateEstablishment(user, provinceId, establishmentId);
+  return canOperateEstablishment(user, provinceId, establishmentId, subUnit);
 }
 
 export function canDecideDisciplinaryProcess(
   user: PnapUser,
   provinceId: string,
-  establishmentId: string
+  establishmentId: string,
+  subUnit?: SubUnitScopeTarget
 ): boolean {
   const allowed: UserRole[] = [
     'CENTRAL_ADMIN',
@@ -116,13 +181,14 @@ export function canDecideDisciplinaryProcess(
     'ESTABLISHMENT_DIRECTOR'
   ];
   if (!allowed.includes(user.assignments.role)) return false;
-  return canOperateEstablishment(user, provinceId, establishmentId);
+  return canOperateEstablishment(user, provinceId, establishmentId, subUnit);
 }
 
 export function canManageRehabilitation(
   user: PnapUser,
   provinceId: string,
-  establishmentId: string
+  establishmentId: string,
+  subUnit?: SubUnitScopeTarget
 ): boolean {
   const allowed: UserRole[] = [
     'CENTRAL_ADMIN',
@@ -131,13 +197,14 @@ export function canManageRehabilitation(
     'REHABILITATION'
   ];
   if (!allowed.includes(user.assignments.role)) return false;
-  return canOperateEstablishment(user, provinceId, establishmentId);
+  return canOperateEstablishment(user, provinceId, establishmentId, subUnit);
 }
 
 export function canRegisterPhysicalMovement(
   user: PnapUser,
   provinceId: string,
-  establishmentId: string
+  establishmentId: string,
+  subUnit?: SubUnitScopeTarget
 ): boolean {
   const allowed: UserRole[] = [
     'CENTRAL_ADMIN',
@@ -148,7 +215,7 @@ export function canRegisterPhysicalMovement(
     'GATE_SECURITY'
   ];
   if (!allowed.includes(user.assignments.role)) return false;
-  return canOperateEstablishment(user, provinceId, establishmentId);
+  return canOperateEstablishment(user, provinceId, establishmentId, subUnit);
 }
 
 export function canAuthorizePhysicalTransfer(user: PnapUser, originProvinceId: string): boolean {
@@ -184,7 +251,7 @@ export interface AuthTokenVerifier {
 }
 
 export interface UserDirectoryReader {
-  getPnapUserByUid(uid: string): Promise<PnapUser | null>;
+  getPnapUserByUid(uid: string): Promise<(PnapUser & { security?: UserSecurityRecord }) | null>;
 }
 
 export type AuditLoggerFn = (entry: {
@@ -252,10 +319,10 @@ export function createRequirePnapAuth(deps: {
       return;
     }
 
-    let pnapUser: PnapUser | null = null;
+    let rawUser: (PnapUser & { security?: UserSecurityRecord }) | null = null;
     try {
       const directory = deps.getUserDirectory();
-      pnapUser = await directory.getPnapUserByUid(decoded.uid);
+      rawUser = await directory.getPnapUserByUid(decoded.uid);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'USER_LOOKUP_FAILED';
       if (message === 'FIREBASE_ADMIN_NOT_CONFIGURED') {
@@ -272,13 +339,15 @@ export function createRequirePnapAuth(deps: {
       return;
     }
 
-    if (!pnapUser || !pnapUser.assignments || !isValidUserRole(pnapUser.assignments.role)) {
+    if (!rawUser || !rawUser.assignments || !isValidUserRole(rawUser.assignments.role)) {
       res.status(403).json({
         error: 'USER_NOT_PROVISIONED_IN_PNAP',
         message: 'Utilizador autenticado não possui atribuição oficial ativa na estrutura PNAP.'
       });
       return;
     }
+
+    const pnapUser = sanitizePnapUserForClient(rawUser);
 
     if (pnapUser.profile?.status !== 'active') {
       await deps

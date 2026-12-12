@@ -24,6 +24,7 @@ import type {
   WorkFitnessQueueItem
 } from '../types/pnap';
 import { detectClinicalConfidentialityViolation } from './clinicalConfidentiality';
+import { isPhysicalLocationInUserScope, resolveScopeEnvelope } from './scopePolicy';
 
 export const CLINICAL_ALLOWED_ROLE = 'HEALTH_SPECIALIST' as const;
 
@@ -98,7 +99,8 @@ export function canUserScopeHealthRecord(
   user: PnapUser,
   provinceId: ProvinceId,
   establishmentId: string,
-  requestedProvinceId?: ProvinceId
+  requestedProvinceId?: ProvinceId,
+  subUnit?: { pavilionId?: string; blockId?: string; cellId?: string }
 ): boolean {
   const role = user.assignments.role;
   const isGlobal =
@@ -116,7 +118,16 @@ export function canUserScopeHealthRecord(
     role !== 'AUDITOR_INSPECTOR' &&
     user.assignments.assignedEstablishmentId
   ) {
-    return establishmentId === user.assignments.assignedEstablishmentId;
+    if (establishmentId !== user.assignments.assignedEstablishmentId) {
+      return false;
+    }
+  }
+  if (subUnit) {
+    return isPhysicalLocationInUserScope(user, {
+      provinceId,
+      establishmentId,
+      ...subUnit
+    });
   }
   return true;
 }
@@ -316,23 +327,36 @@ export function computeHealthOperationalCounters(params: {
   const { user, requestedProvinceId, inmates, triages, admissions, isolationTasks, conductions, exitRequests } = params;
   const nowIso = params.nowIso || new Date().toISOString();
   const todayIso = nowIso.slice(0, 10);
+  const env = resolveScopeEnvelope(user);
 
-  const scopedInmates = inmates.filter(
+  const subScopedInmates = inmates.filter((inm) =>
+    canUserScopeHealthRecord(user, inm.provinceId, inm.establishmentId, requestedProvinceId, {
+      pavilionId: inm.pavilionId,
+      blockId: inm.blockId,
+      cellId: inm.cellId
+    })
+  );
+  const subScopedInmateIds = new Set(subScopedInmates.map((i) => i.inmateId));
+
+  const scopedInmates = subScopedInmates.filter(
     (inm) =>
       inm.currentStatus !== 'LIBERTADO' &&
       inm.currentStatus !== 'FALECIDO' &&
       inm.custodyState !== 'LIBERTADO' &&
-      inm.custodyState !== 'FALECIDO' &&
-      canUserScopeHealthRecord(user, inm.provinceId, inm.establishmentId, requestedProvinceId)
+      inm.custodyState !== 'FALECIDO'
   );
   const activeInmateIds = new Set(scopedInmates.map((i) => i.inmateId));
+
+  const matchesSubUnit = (furId?: string) =>
+    !env.hasSubEstablishmentConfinement || (Boolean(furId) && subScopedInmateIds.has(furId!));
 
   // 1. Triagens 72h Pendentes (deduplica TriagemEntradaSaude + AdmissionRecord)
   const pendingAdmIds = new Set<string>();
   triages.forEach((tri) => {
     if (
       tri.status !== 'CONCLUIDA' &&
-      canUserScopeHealthRecord(user, tri.provinceId, tri.estabelecimentoId, requestedProvinceId)
+      canUserScopeHealthRecord(user, tri.provinceId, tri.estabelecimentoId, requestedProvinceId) &&
+      matchesSubUnit(tri.furId)
     ) {
       pendingAdmIds.add(tri.admissionId || tri.id);
     }
@@ -357,7 +381,8 @@ export function computeHealthOperationalCounters(params: {
     (t) =>
       t.status === 'PENDENTE' &&
       t.dataPrevista <= todayIso &&
-      canUserScopeHealthRecord(user, t.provinceId, t.estabelecimentoId, requestedProvinceId)
+      canUserScopeHealthRecord(user, t.provinceId, t.estabelecimentoId, requestedProvinceId) &&
+      matchesSubUnit(t.furId)
   );
 
   // 3. Internados Hospital Externo (condução em INTERNADO_HOSPITAL ou solicitação neste estado)
@@ -367,13 +392,16 @@ export function computeHealthOperationalCounters(params: {
       c.status === 'INTERNADO_HOSPITAL' &&
       canUserScopeHealthRecord(user, c.provinceId, c.establishmentId, requestedProvinceId)
     ) {
-      (c.furIds?.length ? c.furIds : [c.furId]).forEach((fid) => hospitalInmateIds.add(fid));
+      (c.furIds?.length ? c.furIds : [c.furId]).forEach((fid) => {
+        if (matchesSubUnit(fid)) hospitalInmateIds.add(fid);
+      });
     }
   });
   exitRequests.forEach((req) => {
     if (
       req.estado === 'INTERNADO_HOSPITAL' &&
-      canUserScopeHealthRecord(user, req.provinceId, req.estabelecimentoId, requestedProvinceId)
+      canUserScopeHealthRecord(user, req.provinceId, req.estabelecimentoId, requestedProvinceId) &&
+      matchesSubUnit(req.furId)
     ) {
       hospitalInmateIds.add(req.furId);
     }

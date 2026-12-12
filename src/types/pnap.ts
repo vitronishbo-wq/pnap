@@ -15,11 +15,42 @@ export type UserRole =
   | 'GATE_SECURITY'          // Oficial de Portaria / Escolta / Visitas e Movimentação Física
   | 'AUDITOR_INSPECTOR';     // Auditor / Inspector Nacional ou Provincial (Leitura & Auditoria)
 
+export type ScopeInheritanceMode = 'INHERIT_NEW_CHILDREN' | 'EXPLICIT_ONLY';
+
+export type HierarchyScopeLevel =
+  | 'AVO_NACIONAL'
+  | 'PAI_PROVINCIA'
+  | 'FILHO_ESTABELECIMENTO'
+  | 'NETO_PAVILHAO'
+  | 'BISNETO_BLOCO'
+  | 'TRINETO_CELA';
+
 export interface UserAssignment {
   role: UserRole;
-  assignedProvinceId: string; // ex: 'luanda' ou 'all'
-  assignedEstablishmentId?: string; // ex: 'comarca-viana'
+  assignedProvinceId: string; // ex: 'luanda' ou 'all' (Avô / Pai)
+  assignedEstablishmentId?: string; // ex: 'comarca-viana' (Filho)
+  assignedPavilionIds?: string[]; // ex: ['pav-1'] (Neto)
+  assignedBlockIds?: string[]; // ex: ['blk-a'] (Bisneto)
+  assignedCellIds?: string[]; // ex: ['cell-101'] (Trineto)
+  scopeInheritanceMode?: ScopeInheritanceMode;
   permissions: string[];
+}
+
+export interface UserPinStatus {
+  hasPinConfigured: boolean;
+  pinLength?: number;
+  pinUpdatedAt?: string;
+  lockedUntil?: string;
+  failedAttempts?: number;
+}
+
+export interface UserSecurityRecord {
+  pinHash: string;
+  pinSalt: string;
+  pinLength: number;
+  pinUpdatedAt: string;
+  failedAttempts: number;
+  lockedUntil?: string;
 }
 
 export interface UserProfile {
@@ -36,6 +67,7 @@ export interface PnapUser {
   uid: string;
   profile: UserProfile;
   assignments: UserAssignment;
+  pinStatus?: UserPinStatus;
 }
 
 // 21 Províncias segundo a Nova Divisão Político-Administrativa (RDPA 2024)
@@ -1856,7 +1888,10 @@ export interface NationalInmateIndexItem {
   provinceName: string;
   establishmentId: string;
   establishmentName: string;
+  pavilionId?: string;
   pavilionName: string;
+  blockId?: string;
+  cellId?: string;
   cellCode: string;
   processNumber?: string;
   legalStatus: Exclude<LegalStatus, 'EXTINTO'>;

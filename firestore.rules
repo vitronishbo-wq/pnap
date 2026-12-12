@@ -129,9 +129,13 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidScopeList(listVal) {
+      return listVal is list && listVal.size() <= 200;
+    }
+
     function isValidPnapUserDoc(data, uid) {
       return data.keys().hasAll(['uid', 'profile', 'assignments']) &&
-        data.keys().hasOnly(['uid', 'profile', 'assignments']) &&
+        data.keys().hasOnly(['uid', 'profile', 'assignments', 'security']) &&
         isValidId(data.uid) &&
         data.uid == uid &&
         data.profile is map &&
@@ -142,7 +146,12 @@ service cloud.firestore {
         data.assignments is map &&
         data.assignments.keys().hasAll(['role', 'assignedProvinceId']) &&
         isValidUserRoleString(data.assignments.role) &&
-        data.assignments.assignedProvinceId is string && data.assignments.assignedProvinceId.size() <= 40;
+        data.assignments.assignedProvinceId is string && data.assignments.assignedProvinceId.size() <= 40 &&
+        (!('assignedPavilionIds' in data.assignments) || isValidScopeList(data.assignments.assignedPavilionIds)) &&
+        (!('assignedBlockIds' in data.assignments) || isValidScopeList(data.assignments.assignedBlockIds)) &&
+        (!('assignedCellIds' in data.assignments) || isValidScopeList(data.assignments.assignedCellIds)) &&
+        (!('scopeInheritanceMode' in data.assignments) || data.assignments.scopeInheritanceMode in ['INHERIT_NEW_CHILDREN', 'EXPLICIT_ONLY']) &&
+        (!('security' in data) || data.security is map);
     }
 
     function isValidProvinceStats(data) {

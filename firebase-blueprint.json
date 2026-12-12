@@ -29,7 +29,7 @@
     },
     "PnapUser": {
       "title": "PnapUser",
-      "description": "Perfil operacional e matriz RBAC oficial do utilizador PNAP (9 perfis institucionais).",
+      "description": "Perfil operacional, segurança de PIN operacional e matriz RBAC hierárquica (Avô -> Pai -> Filho -> Neto -> Bisneto -> Trineto).",
       "type": "object",
       "properties": {
         "uid": {
@@ -44,7 +44,11 @@
         },
         "assignments": {
           "type": "object",
-          "description": "Atribuição de cargo (UserRole), província e estabelecimento."
+          "description": "Atribuição de cargo (UserRole), província, estabelecimento e arrays opcionais de confinamento (assignedPavilionIds, assignedBlockIds, assignedCellIds, scopeInheritanceMode)."
+        },
+        "security": {
+          "type": "object",
+          "description": "Metadados encriptados de PIN operacional (hash scrypt e bloqueio) escritos exclusivamente via Backend Admin SDK."
         }
       },
       "required": ["uid", "profile", "assignments"]

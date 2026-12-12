@@ -20,10 +20,12 @@ import {
   resolvePavilionTipo
 } from '../utils/internalMovementEngine';
 import {
+  fetchAdminOverviewViaApi,
   fetchApiProvinceStats,
   fetchProvinceEstablishmentsViaApi,
   homologateEstablishmentViaApi,
-  saveDraftEstablishmentViaApi
+  saveDraftEstablishmentViaApi,
+  type OfficerBindingPayload
 } from '../services/apiClient';
 import { ModalBackButton } from './shared/ModalBackButton';
 import {
@@ -93,6 +95,66 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
   const [targetEstForHomologation, setTargetEstForHomologation] = useState<EstablishmentProfile | null>(null);
   const [decreeNumber, setDecreeNumber] = useState('');
   const [busy, setBusy] = useState(false);
+
+  // Vinculação hierárquica imediata de responsáveis ao criar Cadeia/Pavilhão/Bloco/Cela
+  const [directoryUsers, setDirectoryUsers] = useState<PnapUser[]>([]);
+  const [estOfficerUid, setEstOfficerUid] = useState('');
+  const [pavilionOfficerMap, setPavilionOfficerMap] = useState<Record<string, string>>({});
+  const [blockOfficerMap, setBlockOfficerMap] = useState<Record<string, string>>({});
+  const [cellOfficerMap, setCellOfficerMap] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!apiActive || currentUser.assignments.role !== 'CENTRAL_ADMIN') return;
+    fetchAdminOverviewViaApi()
+      .then((res) => setDirectoryUsers(res.users || []))
+      .catch(() => setDirectoryUsers([]));
+  }, [apiActive, currentUser.assignments.role]);
+
+  const assignableOfficers = directoryUsers.filter(
+    (u) => u.profile?.status === 'active' && u.assignments.role !== 'CENTRAL_ADMIN'
+  );
+
+  const collectOfficerBindings = (): OfficerBindingPayload[] => {
+    const bindings: OfficerBindingPayload[] = [];
+    if (estOfficerUid) {
+      bindings.push({
+        uid: estOfficerUid,
+        level: 'ESTABLISHMENT',
+        scopeInheritanceMode: 'INHERIT_NEW_CHILDREN'
+      });
+    }
+    for (const [pavId, uid] of Object.entries(pavilionOfficerMap)) {
+      if (uid) {
+        bindings.push({
+          uid,
+          level: 'PAVILION',
+          targetIds: [pavId],
+          scopeInheritanceMode: 'EXPLICIT_ONLY'
+        });
+      }
+    }
+    for (const [blkId, uid] of Object.entries(blockOfficerMap)) {
+      if (uid) {
+        bindings.push({
+          uid,
+          level: 'BLOCK',
+          targetIds: [blkId],
+          scopeInheritanceMode: 'EXPLICIT_ONLY'
+        });
+      }
+    }
+    for (const [cellId, uid] of Object.entries(cellOfficerMap)) {
+      if (uid) {
+        bindings.push({
+          uid,
+          level: 'CELL',
+          targetIds: [cellId],
+          scopeInheritanceMode: 'EXPLICIT_ONLY'
+        });
+      }
+    }
+    return bindings;
+  };
 
   const getBlockCapacity = (blk: Block) =>
     blk.cells.reduce((sum, c) => sum + (Number(c.capacity) || 0), 0);
@@ -262,6 +324,7 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
           .join('')
       : 'RASC';
 
+    const officerBindings = collectOfficerBindings();
     return {
       establishmentId: estId,
       provinceId,
@@ -273,7 +336,8 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
       directorName: '',
       address: '',
       activeInmatesCount: 0,
-      pavilions
+      pavilions,
+      ...(officerBindings.length > 0 ? { officerBindings } : {})
     };
   };
 
@@ -405,10 +469,12 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
 
     setBusy(true);
     try {
+      const officerBindings = collectOfficerBindings();
       const res = await homologateEstablishmentViaApi(
         targetEstForHomologation.provinceId,
         targetEstForHomologation.establishmentId,
-        decreeNumber
+        decreeNumber,
+        officerBindings
       );
       const [listRes, statsRes] = await Promise.all([
         fetchProvinceEstablishmentsViaApi(targetEstForHomologation.provinceId),
@@ -419,6 +485,10 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
       setTargetEstForHomologation(null);
       setEditingEstId(null);
       setEstName('');
+      setEstOfficerUid('');
+      setPavilionOfficerMap({});
+      setBlockOfficerMap({});
+      setCellOfficerMap({});
       setPavilions([createEmptyPavilion()]);
       setFeedback({ type: 'ok', text: res.message });
       setActiveTab('list');
@@ -629,6 +699,25 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                     <option value="FEMININO">Sexo: Exclusivo Feminino</option>
                   </select>
                 </div>
+                {assignableOfficers.length > 0 && (
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1 border-t border-blue-900/40">
+                    <span className="text-[11px] text-slate-400 shrink-0">
+                      Responsável da Unidade (Filho):
+                    </span>
+                    <select
+                      value={estOfficerUid}
+                      onChange={(e) => setEstOfficerUid(e.target.value)}
+                      className="flex-1 bg-[#0b192c] border border-blue-900/80 rounded-lg px-2.5 py-1 text-[11px] text-slate-200 cursor-pointer"
+                    >
+                      <option value="">Sem vinculação automática ao gravar</option>
+                      {assignableOfficers.map((u) => (
+                        <option key={u.uid} value={u.uid}>
+                          {u.profile.fullName} ({u.assignments.role})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               {/* 2. PAVILHÕES -> 3. BLOCOS (A/B/C) -> 4. CELAS */}
@@ -788,6 +877,30 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                             <option value="CONDENADO">Estatuto: Condenados</option>
                           </select>
                         </div>
+                        {assignableOfficers.length > 0 && (
+                          <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1">
+                            <span className="text-[11px] text-slate-400 shrink-0">
+                              Confinar Responsável neste Pavilhão (Neto):
+                            </span>
+                            <select
+                              value={pavilionOfficerMap[pav.pavilionId] || ''}
+                              onChange={(e) =>
+                                setPavilionOfficerMap((prev) => ({
+                                  ...prev,
+                                  [pav.pavilionId]: e.target.value
+                                }))
+                              }
+                              className="flex-1 bg-[#0b192c] border border-blue-900/70 rounded-lg px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                            >
+                              <option value="">Herdar acesso do estabelecimento</option>
+                              {assignableOfficers.map((u) => (
+                                <option key={u.uid} value={u.uid}>
+                                  {u.profile.fullName} ({u.assignments.role})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                       </div>
 
                       {/* Blocos dentro do Pavilhão */}
@@ -861,6 +974,30 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                                   </button>
                                 )}
                               </div>
+                              {assignableOfficers.length > 0 && (
+                                <div className="flex flex-col sm:flex-row sm:items-center gap-1.5">
+                                  <span className="text-[10px] text-slate-400 shrink-0">
+                                    Confinar no Bloco (Bisneto):
+                                  </span>
+                                  <select
+                                    value={blockOfficerMap[blk.blockId] || ''}
+                                    onChange={(e) =>
+                                      setBlockOfficerMap((prev) => ({
+                                        ...prev,
+                                        [blk.blockId]: e.target.value
+                                      }))
+                                    }
+                                    className="flex-1 bg-[#10233f] border border-slate-700 rounded px-2 py-0.5 text-[10px] text-slate-200 cursor-pointer"
+                                  >
+                                    <option value="">Sem confinamento específico de bloco</option>
+                                    {assignableOfficers.map((u) => (
+                                      <option key={u.uid} value={u.uid}>
+                                        {u.profile.fullName} ({u.assignments.role})
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
 
                               {/* Celas individuais (Código + Segurança + Estatuto/Sexo/Idade + Capacidade própria) */}
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
@@ -991,6 +1128,26 @@ export const ProvisionamentoModal: React.FC<ProvisionamentoModalProps> = ({
                                         <option value="CONDENADO">Cond.</option>
                                       </select>
                                     </div>
+                                    {assignableOfficers.length > 0 && (
+                                      <select
+                                        value={cellOfficerMap[cell.cellId] || ''}
+                                        onChange={(e) =>
+                                          setCellOfficerMap((prev) => ({
+                                            ...prev,
+                                            [cell.cellId]: e.target.value
+                                          }))
+                                        }
+                                        aria-label="Confinar responsável nesta cela (Trineto)"
+                                        className="w-full bg-[#0b192c] border border-slate-800 rounded px-1.5 py-0.5 text-[10px] text-slate-300 cursor-pointer"
+                                      >
+                                        <option value="">Trineto · Sem confinamento de cela</option>
+                                        {assignableOfficers.map((u) => (
+                                          <option key={u.uid} value={u.uid}>
+                                            {u.profile.fullName} ({u.assignments.role})
+                                          </option>
+                                        ))}
+                                      </select>
+                                    )}
                                   </div>
                                 ))}
                               </div>

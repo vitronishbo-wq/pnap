@@ -23,8 +23,14 @@ import type {
   PnapCatalog,
   PnapUser,
   ProvinceId,
+  ScopeInheritanceMode,
   UserRole
 } from '../../types/pnap';
+import {
+  formatScopeBreadcrumb,
+  resolveScopeEnvelope,
+  resolveScopeInheritanceMode
+} from '../../utils/scopePolicy';
 import { PNAP_SYSTEM_DATA, PROVINCES_DATA } from '../../data/mockPnapData';
 import firebaseConfig from '../../../firebase-applet-config.json';
 import {
@@ -146,6 +152,11 @@ export const AdminSectionView: React.FC<AdminSectionViewProps> = ({
   const [newUserRole, setNewUserRole] = useState<UserRole>('OPERATIONAL_OFFICER');
   const [newUserProvince, setNewUserProvince] = useState<string>(selectedProvinceId);
   const [newUserEstId, setNewUserEstId] = useState('');
+  const [newUserPavilionIds, setNewUserPavilionIds] = useState<string[]>([]);
+  const [newUserBlockIds, setNewUserBlockIds] = useState<string[]>([]);
+  const [newUserCellIds, setNewUserCellIds] = useState<string[]>([]);
+  const [newUserInheritanceMode, setNewUserInheritanceMode] =
+    useState<ScopeInheritanceMode>('INHERIT_NEW_CHILDREN');
 
   // Estado do formulário de Catálogos
   const [newCatalogId, setNewCatalogId] = useState('CRIMES_DEFAULT');
@@ -457,6 +468,76 @@ export const AdminSectionView: React.FC<AdminSectionViewProps> = ({
   // 3. UTILIZADORES
   if (sectionId === 'utilizadores') {
     const usersList = overview?.users ?? [];
+    const provinceEstOptions = realEstablishments.filter(
+      (e) => e.provinceId === newUserProvince
+    );
+    const selectedEstObj = provinceEstOptions.find(
+      (e) => e.establishmentId === newUserEstId
+    );
+    const availablePavilions = selectedEstObj?.pavilions ?? [];
+    const availableBlocks = availablePavilions
+      .filter(
+        (pav) =>
+          newUserPavilionIds.length === 0 || newUserPavilionIds.includes(pav.pavilionId)
+      )
+      .flatMap((pav) =>
+        (pav.blocks || []).map((blk) => ({
+          ...blk,
+          pavilionName: pav.name,
+          pavilionId: pav.pavilionId
+        }))
+      );
+    const availableCells = availableBlocks
+      .filter(
+        (blk) =>
+          newUserBlockIds.length === 0 || newUserBlockIds.includes(blk.blockId)
+      )
+      .flatMap((blk) =>
+        (blk.cells || []).map((cel) => ({
+          ...cel,
+          blockName: blk.name,
+          pavilionName: blk.pavilionName
+        }))
+      );
+
+    const toggleIdInList = (
+      current: string[],
+      id: string,
+      setter: React.Dispatch<React.SetStateAction<string[]>>
+    ) => {
+      setter(current.includes(id) ? current.filter((x) => x !== id) : [...current, id]);
+    };
+
+    const resetUserForm = () => {
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserUid('');
+      setNewUserBadge('');
+      setNewUserEstId('');
+      setNewUserPavilionIds([]);
+      setNewUserBlockIds([]);
+      setNewUserCellIds([]);
+      setNewUserInheritanceMode('INHERIT_NEW_CHILDREN');
+    };
+
+    const handleEditExistingUser = (target: PnapUser) => {
+      setNewUserUid(target.uid);
+      setNewUserName(target.profile.fullName);
+      setNewUserEmail(target.profile.email);
+      setNewUserRank(target.profile.rank || 'Oficial Prisional');
+      setNewUserBadge(target.profile.badgeNumber || 'PNAP-CIP');
+      setNewUserRole(target.assignments.role);
+      setNewUserProvince(target.assignments.assignedProvinceId);
+      setNewUserEstId(target.assignments.assignedEstablishmentId || '');
+      setNewUserPavilionIds(target.assignments.assignedPavilionIds || []);
+      setNewUserBlockIds(target.assignments.assignedBlockIds || []);
+      setNewUserCellIds(target.assignments.assignedCellIds || []);
+      setNewUserInheritanceMode(resolveScopeInheritanceMode(target.assignments));
+      setActionNotice({
+        type: 'ok',
+        text: `Modo edição ativo para ${target.profile.fullName}. Ajuste a hierarquia e guarde.`
+      });
+    };
 
     const handleCreateUser = async (e: React.FormEvent) => {
       e.preventDefault();
@@ -469,6 +550,13 @@ export const AdminSectionView: React.FC<AdminSectionViewProps> = ({
       }
       setBusyAction(true);
       setActionNotice(null);
+      const hasSubNodes =
+        newUserPavilionIds.length > 0 ||
+        newUserBlockIds.length > 0 ||
+        newUserCellIds.length > 0;
+      const effectiveInheritance: ScopeInheritanceMode = hasSubNodes
+        ? newUserInheritanceMode
+        : 'INHERIT_NEW_CHILDREN';
       try {
         const res = await upsertAdminUserViaApi({
           uid: newUserUid.trim() || undefined,
@@ -478,16 +566,21 @@ export const AdminSectionView: React.FC<AdminSectionViewProps> = ({
           badgeNumber: newUserBadge.trim() || 'PNAP-CIP',
           role: newUserRole,
           assignedProvinceId: newUserProvince,
-          assignedEstablishmentId: newUserEstId.trim() || undefined
+          assignedEstablishmentId:
+            newUserProvince === 'all' ? undefined : newUserEstId.trim() || undefined,
+          assignedPavilionIds:
+            newUserProvince !== 'all' && newUserEstId.trim() ? newUserPavilionIds : [],
+          assignedBlockIds:
+            newUserProvince !== 'all' && newUserEstId.trim() ? newUserBlockIds : [],
+          assignedCellIds:
+            newUserProvince !== 'all' && newUserEstId.trim() ? newUserCellIds : [],
+          scopeInheritanceMode: effectiveInheritance
         });
         setActionNotice({
           type: 'ok',
-          text: `Conta ${res.user.profile.fullName} (${res.user.assignments.role}) gravada em pnap_users.`
+          text: `Conta ${res.user.profile.fullName} (${res.user.assignments.role}) gravada com isolamento hierárquico.`
         });
-        setNewUserName('');
-        setNewUserEmail('');
-        setNewUserUid('');
-        setNewUserBadge('');
+        resetUserForm();
         onRefreshOverview();
       } catch (err) {
         setActionNotice({
@@ -571,24 +664,162 @@ export const AdminSectionView: React.FC<AdminSectionViewProps> = ({
             </select>
             <select
               value={newUserProvince}
-              onChange={(e) => setNewUserProvince(e.target.value)}
+              onChange={(e) => {
+                setNewUserProvince(e.target.value);
+                setNewUserEstId('');
+                setNewUserPavilionIds([]);
+                setNewUserBlockIds([]);
+                setNewUserCellIds([]);
+              }}
               className="bg-[#081220] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
             >
-              <option value="all">all (Global — CENTRAL_ADMIN / AUDITOR)</option>
+              <option value="all">Avô · Nacional (CENTRAL_ADMIN / AUDITOR)</option>
               {allProvinces.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name}
+                  Pai · {p.name}
                 </option>
               ))}
             </select>
-            <input
-              type="text"
-              value={newUserEstId}
-              onChange={(e) => setNewUserEstId(e.target.value)}
-              placeholder="ID Estabelecimento (opcional)"
-              className="bg-[#081220] border border-slate-700 rounded-lg px-2.5 py-2 text-white placeholder:text-slate-500"
-            />
+            {newUserProvince !== 'all' ? (
+              <select
+                value={newUserEstId}
+                onChange={(e) => {
+                  setNewUserEstId(e.target.value);
+                  setNewUserPavilionIds([]);
+                  setNewUserBlockIds([]);
+                  setNewUserCellIds([]);
+                }}
+                className="bg-[#081220] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
+              >
+                <option value="">Filho · Toda a Província (Comando / Geral)</option>
+                {provinceEstOptions.map((est) => (
+                  <option key={est.establishmentId} value={est.establishmentId}>
+                    Filho · {est.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="bg-[#081220] border border-slate-800 rounded-lg px-2.5 py-2 text-slate-400">
+                Jurisdição Nacional (21 Províncias)
+              </div>
+            )}
           </div>
+
+          {newUserProvince !== 'all' && newUserEstId && (
+            <div className="p-3 rounded-lg bg-[#081220] border border-blue-900/50 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-slate-200">
+                  Confinamento Sub-Estabelecimento (Neto → Bisneto → Trineto)
+                </span>
+                <select
+                  value={newUserInheritanceMode}
+                  onChange={(e) =>
+                    setNewUserInheritanceMode(e.target.value as ScopeInheritanceMode)
+                  }
+                  className="bg-[#10233f] border border-slate-700 rounded-md px-2 py-1 text-[11px] text-slate-200"
+                >
+                  <option value="EXPLICIT_ONLY">
+                    Estruturas futuras isoladas (só vê o selecionado)
+                  </option>
+                  <option value="INHERIT_NEW_CHILDREN">
+                    Herdar novos filhos criados dentro do nível selecionado
+                  </option>
+                </select>
+              </div>
+
+              {availablePavilions.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-slate-400">
+                    Neto · Pavilhões específicos (deixe vazio para ver todo o estabelecimento):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {availablePavilions.map((pav) => {
+                      const active = newUserPavilionIds.includes(pav.pavilionId);
+                      return (
+                        <button
+                          key={pav.pavilionId}
+                          type="button"
+                          onClick={() => {
+                            toggleIdInList(newUserPavilionIds, pav.pavilionId, setNewUserPavilionIds);
+                            setNewUserBlockIds([]);
+                            setNewUserCellIds([]);
+                          }}
+                          className={`px-2 py-1 rounded text-[11px] border cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-amber-500/20 border-amber-500/70 text-amber-200 font-semibold'
+                              : 'bg-[#10233f] border-slate-700 text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          {pav.name || pav.pavilionId}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {availableBlocks.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-slate-400">
+                    Bisneto · Blocos específicos (opcional):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {availableBlocks.map((blk) => {
+                      const active = newUserBlockIds.includes(blk.blockId);
+                      return (
+                        <button
+                          key={blk.blockId}
+                          type="button"
+                          onClick={() => {
+                            toggleIdInList(newUserBlockIds, blk.blockId, setNewUserBlockIds);
+                            setNewUserCellIds([]);
+                          }}
+                          className={`px-2 py-1 rounded text-[11px] border cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-blue-500/20 border-blue-500/70 text-blue-200 font-semibold'
+                              : 'bg-[#10233f] border-slate-700 text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          {blk.pavilionName ? `${blk.pavilionName} · ` : ''}
+                          {blk.name || blk.blockId}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {availableCells.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-slate-400">
+                    Trineto · Celas específicas (opcional):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {availableCells.map((cel) => {
+                      const active = newUserCellIds.includes(cel.cellId);
+                      return (
+                        <button
+                          key={cel.cellId}
+                          type="button"
+                          onClick={() =>
+                            toggleIdInList(newUserCellIds, cel.cellId, setNewUserCellIds)
+                          }
+                          className={`px-2 py-1 rounded text-[11px] border font-mono cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-emerald-500/20 border-emerald-500/70 text-emerald-200 font-semibold'
+                              : 'bg-[#10233f] border-slate-700 text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          {cel.code || cel.cellId}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex gap-2">
               <input
@@ -606,13 +837,24 @@ export const AdminSectionView: React.FC<AdminSectionViewProps> = ({
                 className="bg-[#081220] border border-slate-700 rounded-lg px-2.5 py-1.5 text-white w-32"
               />
             </div>
-            <button
-              type="submit"
-              disabled={busyAction}
-              className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-4 py-1.5 rounded-lg cursor-pointer disabled:opacity-50"
-            >
-              {busyAction ? 'A gravar...' : 'Guardar Conta PNAP'}
-            </button>
+            <div className="flex items-center gap-2">
+              {newUserUid && (
+                <button
+                  type="button"
+                  onClick={resetUserForm}
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-lg cursor-pointer"
+                >
+                  Limpar
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={busyAction}
+                className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-4 py-1.5 rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                {busyAction ? 'A gravar...' : 'Guardar Conta PNAP'}
+              </button>
+            </div>
           </div>
         </form>
 
@@ -627,35 +869,53 @@ export const AdminSectionView: React.FC<AdminSectionViewProps> = ({
           ) : (
             usersList.map((u) => {
               const active = u.profile?.status === 'active';
+              const env = resolveScopeEnvelope(u);
+              const matchedEst = realEstablishments.find(
+                (e) => e.establishmentId === u.assignments.assignedEstablishmentId
+              );
+              const provLabel =
+                u.assignments.assignedProvinceId === 'all'
+                  ? 'Angola'
+                  : PROVINCES_DATA[u.assignments.assignedProvinceId as ProvinceId]?.name ||
+                    u.assignments.assignedProvinceId;
+              const breadcrumb = formatScopeBreadcrumb(u, provLabel, matchedEst);
               return (
                 <div
                   key={u.uid}
                   className="bg-[#10233f] p-3 rounded-xl border border-blue-900/50 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 space-y-0.5">
                     <div className="font-bold text-white truncate">
                       {u.profile?.fullName || u.uid}{' '}
-                      <span className="text-[10px] font-mono text-amber-300 ml-1">
+                      <span className="text-[11px] font-mono text-amber-300 ml-1">
                         {u.assignments.role}
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-400 truncate">
-                      {u.profile?.email} · Escopo: {u.assignments.assignedProvinceId}
-                      {u.assignments.assignedEstablishmentId
-                        ? ` · ${u.assignments.assignedEstablishmentId}`
-                        : ''}
+                      {u.profile?.email} · {env.levelLabel} · {breadcrumb}
+                    </div>
+                    <div className="text-[11px] text-slate-500 tabular-nums">
+                      {u.pinStatus?.hasPinConfigured
+                        ? `PIN operacional ativo (${u.pinStatus.pinLength || 6} dígitos)`
+                        : 'Aguarda 1.º login Google + definição de PIN'}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
                     <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                        active
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'bg-rose-500/20 text-rose-300'
+                      className={`text-[11px] font-semibold ${
+                        active ? 'text-emerald-400' : 'text-rose-400'
                       }`}
                     >
-                      {active ? 'ACTIVO' : 'SUSPENSO'}
+                      {active ? 'Ativo' : 'Suspenso'}
                     </span>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => handleEditExistingUser(u)}
+                      className="px-2.5 py-1 rounded-lg bg-[#081220] hover:bg-slate-800 text-blue-300 border border-blue-900/60 text-[11px] cursor-pointer"
+                    >
+                      Editar Escopo
+                    </button>
                     {u.uid !== currentUser.uid && (
                       <button
                         type="button"

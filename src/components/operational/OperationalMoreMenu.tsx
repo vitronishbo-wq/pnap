@@ -20,8 +20,11 @@ import {
   type SecondaryOperationalId
 } from '../../navigation/pnapNavigation';
 import { ModalBackButton } from '../shared/ModalBackButton';
+import type { PnapUser } from '../../types/pnap';
+import { isRoleAllowedInSecondaryModule } from '../../utils/scopePolicy';
 
 interface OperationalMoreMenuProps {
+  currentUser: PnapUser;
   onSelectModule: (id: SecondaryOperationalId) => void;
   onClose: () => void;
 }
@@ -46,9 +49,15 @@ const GROUP_ORDER: SecondaryGroupId[] = [
 ];
 
 export const OperationalMoreMenu: React.FC<OperationalMoreMenuProps> = ({
+  currentUser,
   onSelectModule,
   onClose
 }) => {
+  const role = currentUser.assignments.role;
+  const visibleModules = getVisibleSecondaryModules().filter((m) =>
+    isRoleAllowedInSecondaryModule(role, m.id)
+  );
+
   return (
     <div
       onClick={(e) => {
@@ -79,7 +88,8 @@ export const OperationalMoreMenu: React.FC<OperationalMoreMenuProps> = ({
 
         <div className="p-3.5 overflow-y-auto space-y-4">
           {GROUP_ORDER.map((groupId) => {
-            const items = getVisibleSecondaryModules().filter((m) => m.group === groupId);
+            const items = visibleModules.filter((m) => m.group === groupId);
+            if (items.length === 0) return null;
             return (
               <div key={groupId} className="space-y-1.5">
                 <div className="px-1 text-[10px] font-bold uppercase tracking-wider text-blue-300">
