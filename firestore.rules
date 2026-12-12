@@ -162,8 +162,9 @@ service cloud.firestore {
       return data.keys().hasAll(['establishmentId', 'provinceId', 'name', 'totalCapacity', 'activeInmatesCount', 'provisioningStatus']) &&
         data.keys().hasOnly([
           'establishmentId', 'provinceId', 'name', 'code', 'type', 'securityLevel',
-          'directorName', 'address', 'totalCapacity', 'activeInmatesCount', 'pavilions',
-          'provisioningStatus', 'homologatedAt', 'homologatedBy', 'homologationDecreeNumber'
+          'genderPolicy', 'directorName', 'address', 'totalCapacity', 'activeInmatesCount', 'pavilions',
+          'provisioningStatus', 'homologatedAt', 'homologatedBy', 'homologationDecreeNumber',
+          'sanitaryInspections'
         ]) &&
         isValidId(data.establishmentId) &&
         data.establishmentId == estId &&
@@ -180,9 +181,10 @@ service cloud.firestore {
           'clinicalDiagnosis', 'triageOutcome', 'recordedByUid', 'recordedAt'
         ]) &&
         data.keys().hasOnly([
-          'recordId', 'inmateId', 'provinceId', 'establishmentId', 'bloodType',
+          'recordId', 'inmateId', 'provinceId', 'establishmentId', 'recordKind', 'bloodType',
           'clinicalDiagnosis', 'chronicDiseases', 'prescribedMedication',
           'mentalHealthNotes', 'clinicalObservations', 'triageOutcome',
+          'workFitnessData', 'priorityFollowUpData',
           'recordedByUid', 'recordedByName', 'recordedAt'
         ]) &&
         isValidId(data.recordId) &&

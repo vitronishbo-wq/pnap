@@ -2558,13 +2558,19 @@ export const MOCK_VISITS: VisitRecord[] = [
     visitId: 'vst-001',
     visitorId: 'vis-02',
     visitorName: 'Joana da Conceição Gaspar',
+    visitorBi: '004910212LA033',
     inmateId: 'inm-la-002',
     inmateName: 'Domingos Sebastião Gaspar',
+    provinceId: 'luanda',
     establishmentId: 'comarca-viana',
     date: '2026-11-12',
     timeSlot: '10:00 - 11:30',
     inspectionPassed: true,
-    dutyOfficer: 'Subinspetor Prisional André Kiala'
+    dutyOfficer: 'Subinspetor Prisional André Kiala',
+    status: 'CONCLUIDA',
+    enteredAt: '2026-11-12T10:00:00Z',
+    exitAt: '2026-11-12T11:30:00Z',
+    exitRecordedByName: 'Subinspetor Prisional André Kiala'
   }
 ];
 

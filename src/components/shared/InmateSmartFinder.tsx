@@ -44,6 +44,7 @@ interface InmateSmartFinderProps {
   inputRef?: React.RefObject<HTMLInputElement | null>;
   onRequestTransfer?: (item: NationalInmateIndexItem) => void;
   onExpandFullSearch?: (currentQuery: string) => void;
+  onQueryChange?: (query: string) => void;
 }
 
 const FILTER_CHIPS: Array<{ id: SearchCategory; label: string }> = [
@@ -102,7 +103,8 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
   showJurisdictionStatus = false,
   inputRef,
   onRequestTransfer,
-  onExpandFullSearch
+  onExpandFullSearch,
+  onQueryChange
 }) => {
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<SearchCategory>('all');
@@ -272,7 +274,10 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
         {onClear && (
           <button
             type="button"
-            onClick={onClear}
+            onClick={() => {
+              onQueryChange?.('');
+              onClear();
+            }}
             className="text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-lg cursor-pointer shrink-0 flex items-center gap-1"
           >
             <X className="w-3 h-3" />
@@ -505,7 +510,9 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
             value={query}
             onFocus={() => setIsFocused(true)}
             onChange={(e) => {
-              setQuery(e.target.value);
+              const next = e.target.value;
+              setQuery(next);
+              onQueryChange?.(next);
               if (floatingDropdown) setIsFocused(true);
             }}
             placeholder={placeholder}
@@ -519,7 +526,10 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
           {query && (
             <button
               type="button"
-              onClick={() => setQuery('')}
+              onClick={() => {
+                setQuery('');
+                onQueryChange?.('');
+              }}
               className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 hover:text-white cursor-pointer"
             >
               Limpar

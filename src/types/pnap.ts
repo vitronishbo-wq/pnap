@@ -170,6 +170,8 @@ export interface EstablishmentProfile {
   homologatedAt?: string;
   homologatedBy?: string;
   homologationDecreeNumber?: string;
+  // Inspeções Sanitárias da Unidade (Art. 57.º/2 Lei n.º 8/08)
+  sanitaryInspections?: SanitaryInspectionRecord[];
 }
 
 // --- MOTOR DE ESTADOS DA FICHA ÚNICA DO RECLUSO (FUR) ---
@@ -658,6 +660,11 @@ export interface HealthAlertSummary {
   gestanteMes?: number;
   restricaoCela?: string;
   hospitalExternoAtivo?: boolean;
+  /**
+   * Projeção estritamente não-clínica da aptidão física/mental para trabalho prisional (Art. 57.º/1/c & 60.º).
+   * Expõe apenas conclusão, restrições funcionais sanitizadas e datas — nunca diagnósticos/medicação.
+   */
+  workFitness?: WorkFitnessProjection;
 }
 
 /**
@@ -669,6 +676,7 @@ export interface HealthRecord {
   inmateId: string;
   provinceId: ProvinceId;
   establishmentId: string;
+  recordKind?: 'CLINICAL_EVALUATION' | 'WORK_FITNESS' | 'PRIORITY_FOLLOWUP';
   bloodType?: string;
   clinicalDiagnosis: string;
   chronicDiseases: string[];
@@ -682,6 +690,8 @@ export interface HealthRecord {
   infectiousScreeningResult?: string;
   physicalMentalAnomalies?: string;
   pharmacyMedicationDeposited?: boolean;
+  workFitnessData?: WorkFitnessEvaluationRecord;
+  priorityFollowUpData?: PriorityClinicalFollowUp;
   recordedByUid: string;
   recordedByName: string;
   recordedAt: string;
@@ -1523,6 +1533,8 @@ export interface InmateVisitor {
   suspendedReason?: string;
 }
 
+export type VisitStatus = 'NO_INTERIOR' | 'CONCLUIDA' | 'CANCELADA';
+
 export interface InmateVisit {
   visitId: string;
   visitorId: string;
@@ -1533,6 +1545,13 @@ export interface InmateVisit {
   inspectionPassed: boolean;
   dutyOfficer: string;
   notes?: string;
+  status?: VisitStatus;
+  enteredAt?: string;
+  entryRecordedBy?: string;
+  exitAt?: string;
+  exitRecordedBy?: string;
+  exitRecordedByName?: string;
+  exitOperationId?: string;
 }
 
 export interface InmatePostInstitutional {
@@ -2299,6 +2318,7 @@ export interface VisitRecord {
   visitId: string;
   visitorId: string;
   visitorName: string;
+  visitorBi?: string;
   inmateId: string;
   inmateName: string;
   provinceId?: ProvinceId;
@@ -2307,6 +2327,14 @@ export interface VisitRecord {
   timeSlot: string;
   inspectionPassed: boolean;
   dutyOfficer: string;
+  notes?: string;
+  status?: VisitStatus;
+  enteredAt?: string;
+  entryRecordedBy?: string;
+  exitAt?: string;
+  exitRecordedBy?: string;
+  exitRecordedByName?: string;
+  exitOperationId?: string;
 }
 
 export interface AuditLogEvent {
@@ -2565,7 +2593,10 @@ export interface OperationalEvent {
     | 'INSISTENCIA_15D'
     | 'REVISAO_PLANO'
     | 'AVALIACAO_REAB'
-    | 'PARECER_PENDENTE';
+    | 'PARECER_PENDENTE'
+    | 'APTIDAO_TRABALHO'
+    | 'ACOMPANHAMENTO_PRIORITARIO'
+    | 'INSPECAO_SANITARIA';
   legalBasisLabel?: string;
 }
 
@@ -2906,6 +2937,166 @@ export interface HealthOperationalCounters {
   visitasIsolamentoPendentes: number;
   internadosHospitalExterno: number;
   alertasIsolamentoSanitario: number;
+}
+
+// --- COMPLEMENTO LEGAL SAÚDE (LEI N.º 8/08 ARTS. 57.º E 60.º; DEC. EXEC. 272/16 E 225/19) ---
+
+export type WorkFitnessConclusion =
+  | 'APTO'
+  | 'INAPTO_TEMPORARIO'
+  | 'APTO_COM_RESTRICOES';
+
+export interface WorkFitnessProjection {
+  status: WorkFitnessConclusion | 'PENDENTE';
+  functionalRestrictions?: string;
+  evaluatedAt?: string;
+  nextReviewAt?: string;
+  evaluatedByRole?: 'HEALTH_SPECIALIST';
+  updatedAt?: string;
+  historyCount?: number;
+}
+
+export interface WorkFitnessEvaluationRecord {
+  id: string;
+  furId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  evaluatedAt: string;
+  nextReviewAt: string;
+  conclusion: WorkFitnessConclusion;
+  functionalRestrictions?: string;
+  pregnancyPuerperiumProtection?: boolean;
+  clinicalJustification?: string;
+  recordedByUid: string;
+  recordedByName: string;
+  recordedAt: string;
+  version: number;
+  operationId?: string;
+}
+
+export interface WorkFitnessQueueItem {
+  furId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  workActivity: string;
+  workEntity?: string;
+  workState: 'ATIVO' | 'DESTINADO_PLANO';
+  currentConclusion: WorkFitnessConclusion | 'PENDENTE';
+  functionalRestrictions?: string;
+  evaluatedAt?: string;
+  nextReviewAt?: string;
+  queueReason: 'AVALIACAO_PENDENTE' | 'REVISAO_VENCIDA' | 'INAPTO_TEMPORARIO' | 'EM_DIA';
+  overdueDays?: number;
+}
+
+export type PriorityFollowUpCategory =
+  | 'GRAVIDA'
+  | 'PUERPERA'
+  | 'LACTANTE'
+  | 'PSIQUIATRICO'
+  | 'MENOR_JOVEM_ADULTO'
+  | 'OUTRA_VULNERABILIDADE';
+
+export type PriorityFollowUpLevel = 'MEDIA' | 'ALTA' | 'CRITICA';
+
+export type PriorityFollowUpStatus = 'ATIVO' | 'SUSPENSO' | 'ENCERRADO';
+
+export interface PriorityClinicalFollowUpHistoryEntry {
+  at: string;
+  status: PriorityFollowUpStatus;
+  priority: PriorityFollowUpLevel;
+  nextEvaluationAt: string;
+  referral?: string;
+  clinicalNotes?: string;
+  recordedByUid: string;
+  recordedByName: string;
+}
+
+export interface PriorityClinicalFollowUp {
+  id: string;
+  furId: string;
+  matricula: string;
+  inmateName: string;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  category: PriorityFollowUpCategory;
+  priority: PriorityFollowUpLevel;
+  nextEvaluationAt: string;
+  referral?: string;
+  status: PriorityFollowUpStatus;
+  clinicalNotes?: string;
+  distinctFromExternalHospitalization: true;
+  recordedByUid: string;
+  recordedByName: string;
+  recordedAt: string;
+  updatedAt: string;
+  version: number;
+  operationId?: string;
+  lastOperationId?: string;
+  processedOperationIds?: string[];
+  history: PriorityClinicalFollowUpHistoryEntry[];
+}
+
+export type SanitaryInspectionChecklistItemStatus = 'CONFORME' | 'PARCIAL' | 'NAO_CONFORME';
+
+export interface SanitaryInspectionChecklistEntry {
+  status: SanitaryInspectionChecklistItemStatus;
+  notes?: string;
+}
+
+export interface SanitaryInspectionChecklist {
+  alimentacao: SanitaryInspectionChecklistEntry;
+  higieneGeralPessoal: SanitaryInspectionChecklistEntry;
+  instalacoesSanitarias: SanitaryInspectionChecklistEntry;
+  iluminacaoVentilacao: SanitaryInspectionChecklistEntry;
+  educacaoFisica: SanitaryInspectionChecklistEntry;
+}
+
+export interface SanitaryInspectionRecord {
+  id: string;
+  reportNumber: string;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  establishmentName: string;
+  inspectedAt: string;
+  unitOrLocation: string;
+  inspectorUid: string;
+  inspectorName: string;
+  checklist: SanitaryInspectionChecklist;
+  constatacoes: string;
+  recomendacoesDiretor: string;
+  medidasCorretivas: string;
+  prazoCumprimento: string;
+  status: 'PENDENTE_RECOMENDACOES' | 'CONCLUIDA';
+  directorResponseNote?: string;
+  directorRespondedAt?: string;
+  directorRespondedByName?: string;
+  concludedAt?: string;
+  concludedByName?: string;
+  version: number;
+  operationId?: string;
+  processedOperationIds?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HealthWorkspaceInmateSummary {
+  inmateId: string;
+  matricula: string;
+  fullName: string;
+  gender: 'M' | 'F';
+  dateOfBirth: string;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  custodyState?: CustodyState;
+  currentStatus: LegacyCustodyStatus;
+  healthAlerts?: HealthAlertSummary;
+  jobAssignment?: string;
+  admissionDate?: string;
 }
 
 // --- MÓDULO REABILITAÇÃO (LEI N.º 8/08 ART. 59.º–62.º, 65.º–68.º, 73.º & DEC. EXEC. N.º 272/16 ART. 16.º–21.º) ---

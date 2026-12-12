@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import type {
   Inmate,
   InmateIncident,
@@ -9,16 +9,26 @@ import type {
   VisitRecord,
   VisitorRecord
 } from '../types/pnap';
+import { PROVINCES_DATA } from '../data/mockPnapData';
 import { pnapStore } from '../services/pnapStore';
 import {
   fetchInmateByIdViaApi,
   fetchVisitorsViaApi,
   fetchVisitsViaApi,
   registerIncidentViaApi,
+  registerInmateVisitExitViaApi,
   registerInmateVisitViaApi,
   registerInmateVisitorViaApi,
   updateInmateVisitorStatusViaApi
 } from '../services/apiClient';
+import {
+  doesVisitMatchVisitor,
+  formatLuandaTime,
+  formatVisitElapsed,
+  isVisitCompletedTodayLuanda,
+  isVisitInsideUnit,
+  normalizeVisitorBi
+} from '../utils/visitUtils';
 import { InmateSmartFinder } from './shared/InmateSmartFinder';
 import { ModalBackButton } from './shared/ModalBackButton';
 import {
@@ -33,7 +43,9 @@ import {
   AlertCircle,
   Ban,
   AlertTriangle,
-  ClipboardCheck
+  ClipboardCheck,
+  Clock,
+  LogOut
 } from 'lucide-react';
 
 interface VisitantesModalProps {
@@ -42,6 +54,8 @@ interface VisitantesModalProps {
   apiActive?: boolean;
   onClose: () => void;
 }
+
+type UnitHistoryFilter = 'INSIDE' | 'COMPLETED_TODAY' | 'ALL';
 
 export const VisitantesModal: React.FC<VisitantesModalProps> = ({
   currentUser,
@@ -54,13 +68,18 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
   const [selectedIndexItem, setSelectedIndexItem] = useState<NationalInmateIndexItem | null>(null);
   const [selectedInmate, setSelectedInmate] = useState<Inmate | null>(null);
   const [hydratingFur, setHydratingFur] = useState(false);
+  const [finderQuery, setFinderQuery] = useState('');
 
   // Listas agregadas diretamente das FURs para visão geral da unidade
   const [unitVisitors, setUnitVisitors] = useState<VisitorRecord[]>([]);
   const [unitVisits, setUnitVisits] = useState<VisitRecord[]>([]);
   const [unitSearch, setUnitSearch] = useState('');
+  const [unitHistoryFilter, setUnitHistoryFilter] = useState<UnitHistoryFilter>('ALL');
+  const [unitHistoryFilterTouched, setUnitHistoryFilterTouched] = useState(false);
 
   const [busy, setBusy] = useState(false);
+  const [exitBusyVisitId, setExitBusyVisitId] = useState<string | null>(null);
+  const exitOpIdsRef = useRef<Map<string, string>>(new Map());
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Sub-formulário inline: adicionar visitante na FUR
@@ -125,8 +144,77 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
     'PENAL_CONTROL'
   ].includes(role);
 
+  const activeEstablishmentId =
+    role !== 'CENTRAL_ADMIN' &&
+    role !== 'PROVINCIAL_COMMAND' &&
+    role !== 'AUDITOR_INSPECTOR'
+      ? currentUser.assignments.assignedEstablishmentId
+      : undefined;
+  const activeProvinceId =
+    role === 'CENTRAL_ADMIN' ||
+    (role === 'AUDITOR_INSPECTOR' && currentUser.assignments.assignedProvinceId === 'all')
+      ? provinceId
+      : currentUser.assignments.assignedProvinceId || provinceId;
+
+  const scopedUnitVisits = useMemo(() => {
+    return unitVisits.filter((v) => {
+      if (activeProvinceId && v.provinceId && v.provinceId !== activeProvinceId) return false;
+      if (activeEstablishmentId && v.establishmentId !== activeEstablishmentId) return false;
+      return true;
+    });
+  }, [unitVisits, activeProvinceId, activeEstablishmentId]);
+
+  const scopedUnitVisitors = useMemo(() => {
+    return unitVisitors.filter((v) => {
+      if (activeProvinceId && v.provinceId && v.provinceId !== activeProvinceId) return false;
+      if (activeEstablishmentId && v.establishmentId !== activeEstablishmentId) return false;
+      return true;
+    });
+  }, [unitVisitors, activeProvinceId, activeEstablishmentId]);
+
+  const visitorBiById = useMemo(() => {
+    const map = new Map<string, string>();
+    scopedUnitVisitors.forEach((v) => {
+      if (v.biNumber) map.set(v.visitorId, v.biNumber);
+    });
+    (selectedInmate?.visitors || []).forEach((v) => {
+      if (v.biNumber) map.set(v.visitorId, v.biNumber);
+    });
+    return map;
+  }, [scopedUnitVisitors, selectedInmate]);
+
+  const insideUnitVisits = useMemo(
+    () => scopedUnitVisits.filter((v) => isVisitInsideUnit(v)),
+    [scopedUnitVisits]
+  );
+
+  // Timer único no nível do modal (sem timers por linha)
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (insideUnitVisits.length === 0) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [insideUnitVisits.length]);
+
+  useEffect(() => {
+    if (!unitHistoryFilterTouched) {
+      setUnitHistoryFilter(insideUnitVisits.length > 0 ? 'INSIDE' : 'ALL');
+    }
+  }, [insideUnitVisits.length, unitHistoryFilterTouched]);
+
+  const getEstablishmentLabel = (provId?: ProvinceId, estId?: string): string => {
+    if (!estId) return 'Unidade Prisional';
+    const provList = provId ? pnapStore.getEstablishments(provId) : [];
+    const found = provList.find((e) => e.establishmentId === estId);
+    if (found) return found.name;
+    const provName = provId ? PROVINCES_DATA[provId]?.name : undefined;
+    return provName ? `${estId} (${provName})` : estId;
+  };
+
   const handleSelectFur = async (item: NationalInmateIndexItem) => {
     setSelectedIndexItem(item);
+    setFinderQuery('');
     setFeedback(null);
     setShowAddVisitor(false);
     setCheckInVisitor(null);
@@ -168,7 +256,7 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
           provinceId: local.provinceId,
           provinceName: local.provinceId.toUpperCase(),
           establishmentId: local.establishmentId,
-          establishmentName: local.establishmentId,
+          establishmentName: getEstablishmentLabel(local.provinceId, local.establishmentId),
           pavilionName: local.pavilionId,
           cellCode: local.cellId,
           legalStatus: local.legal.legalStatus,
@@ -333,6 +421,7 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
       });
       setSelectedInmate(res.inmate);
       pnapStore.upsertLiveInmate(res.inmate);
+      setUnitVisits((prev) => [res.visit, ...prev.filter((v) => v.visitId !== res.visit.visitId)]);
       refreshUnitAggregates();
       setCheckInVisitor(null);
       setCheckNotes('');
@@ -341,9 +430,65 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
         text: `Entrada na portaria gravada na FUR: ${res.visit.visitorName} ➔ ${res.visit.inmateName}.`
       });
     } catch (err) {
+      refreshUnitAggregates();
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Visita bloqueada na portaria.' });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleRegisterExit = async (vst: VisitRecord) => {
+    if (!canGateOperate || exitBusyVisitId) return;
+
+    let opId = exitOpIdsRef.current.get(vst.visitId);
+    if (!opId) {
+      opId = `exit-${vst.visitId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      exitOpIdsRef.current.set(vst.visitId, opId);
+    }
+
+    if (!apiActive) {
+      const res = pnapStore.registerVisitExitOnFurOffline(currentUser, vst.inmateId, vst.visitId, {
+        operationId: opId
+      });
+      setFeedback({ type: res.success ? 'ok' : 'err', text: res.message });
+      if (res.success) {
+        exitOpIdsRef.current.delete(vst.visitId);
+        if (res.inmate && selectedInmate?.inmateId === res.inmate.inmateId) {
+          setSelectedInmate({ ...res.inmate });
+        }
+        refreshUnitAggregates();
+      }
+      return;
+    }
+
+    setExitBusyVisitId(vst.visitId);
+    setFeedback(null);
+    try {
+      const res = await registerInmateVisitExitViaApi(vst.inmateId, vst.visitId, {
+        operationId: opId
+      });
+      exitOpIdsRef.current.delete(vst.visitId);
+      setUnitVisits((prev) => prev.map((item) => (item.visitId === vst.visitId ? res.visit : item)));
+      pnapStore.upsertLiveInmate(res.inmate);
+      if (selectedInmate?.inmateId === res.inmate.inmateId) {
+        setSelectedInmate(res.inmate);
+      }
+      refreshUnitAggregates();
+      setFeedback({
+        type: 'ok',
+        text: `Saída registada: ${res.visit.visitorName} (${res.visit.inmateName}) às ${formatLuandaTime(
+          res.visit.exitAt,
+          res.visit.date
+        )}.`
+      });
+    } catch (err) {
+      refreshUnitAggregates();
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao registar saída da visita.'
+      });
+    } finally {
+      setExitBusyVisitId(null);
     }
   };
 
@@ -427,24 +572,103 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
       !furVisitors.some((v) => v.fullName.toLowerCase() === emergency.name.toLowerCase())
   );
 
+  // Detetar visita ativa no interior para a FUR selecionada ou qualquer dos seus visitantes (mesmo noutra FUR)
+  const inmateActiveVisit = useMemo<VisitRecord | undefined>(() => {
+    if (!selectedInmate) return undefined;
+    const fromUnit = insideUnitVisits.find((vst) => vst.inmateId === selectedInmate.inmateId);
+    if (fromUnit) return fromUnit;
+    const fromFur = (selectedInmate.visits || []).find((vst) => isVisitInsideUnit(vst));
+    if (!fromFur) return undefined;
+    return {
+      visitId: fromFur.visitId,
+      visitorId: fromFur.visitorId,
+      visitorName: fromFur.visitorName,
+      visitorBi: fromFur.visitorBi || visitorBiById.get(fromFur.visitorId),
+      inmateId: selectedInmate.inmateId,
+      inmateName: selectedInmate.profile.fullName,
+      provinceId: selectedInmate.provinceId,
+      establishmentId: selectedInmate.establishmentId,
+      date: fromFur.date,
+      timeSlot: fromFur.timeSlot,
+      inspectionPassed: fromFur.inspectionPassed,
+      dutyOfficer: fromFur.dutyOfficer,
+      status: fromFur.status,
+      enteredAt: fromFur.enteredAt
+    };
+  }, [selectedInmate, insideUnitVisits, visitorBiById]);
+
+  const getVisitorActiveVisit = (v: InmateVisitor): VisitRecord | undefined => {
+    return insideUnitVisits.find((vst) => doesVisitMatchVisitor(vst, v, visitorBiById));
+  };
+
+  // Alertas de pesquisa em tempo real ("VISITA AINDA NO INTERIOR") mesmo antes de selecionar a FUR
+  const finderActiveVisits = useMemo(() => {
+    const raw = finderQuery.trim();
+    if (raw.length < 2) return [];
+    const qLower = raw.toLowerCase();
+    const qBi = normalizeVisitorBi(raw);
+    return insideUnitVisits.filter((vst) => {
+      const resolvedBi = vst.visitorBi || visitorBiById.get(vst.visitorId) || '';
+      return (
+        vst.visitorName.toLowerCase().includes(qLower) ||
+        vst.inmateName.toLowerCase().includes(qLower) ||
+        vst.inmateId.toLowerCase().includes(qLower) ||
+        (qBi.length >= 3 && normalizeVisitorBi(resolvedBi).includes(qBi))
+      );
+    });
+  }, [finderQuery, insideUnitVisits, visitorBiById]);
+
+  const alertActiveVisits = useMemo(() => {
+    const byId = new Map<string, VisitRecord>();
+    finderActiveVisits.forEach((vst) => byId.set(vst.visitId, vst));
+    if (inmateActiveVisit) {
+      byId.set(inmateActiveVisit.visitId, inmateActiveVisit);
+    }
+    if (selectedInmate) {
+      for (const v of selectedInmate.visitors || []) {
+        const match = insideUnitVisits.find((vst) => doesVisitMatchVisitor(vst, v, visitorBiById));
+        if (match) byId.set(match.visitId, match);
+      }
+    }
+    return Array.from(byId.values());
+  }, [finderActiveVisits, inmateActiveVisit, selectedInmate, insideUnitVisits, visitorBiById]);
+
+  const completedTodayCount = useMemo(
+    () => scopedUnitVisits.filter((v) => isVisitCompletedTodayLuanda(v, nowMs)).length,
+    [scopedUnitVisits, nowMs]
+  );
+
   const filteredUnitVisitors = useMemo(() => {
     const q = unitSearch.trim().toLowerCase();
-    if (!q) return unitVisitors;
-    return unitVisitors.filter(
+    if (!q) return scopedUnitVisitors;
+    return scopedUnitVisitors.filter(
       (v) =>
         v.fullName.toLowerCase().includes(q) ||
         v.biNumber.toLowerCase().includes(q) ||
         v.inmateName.toLowerCase().includes(q)
     );
-  }, [unitVisitors, unitSearch]);
+  }, [scopedUnitVisitors, unitSearch]);
 
   const filteredUnitVisits = useMemo(() => {
     const q = unitSearch.trim().toLowerCase();
-    if (!q) return unitVisits;
-    return unitVisits.filter(
-      (v) => v.visitorName.toLowerCase().includes(q) || v.inmateName.toLowerCase().includes(q)
-    );
-  }, [unitVisits, unitSearch]);
+    return scopedUnitVisits.filter((v) => {
+      if (unitHistoryFilter === 'INSIDE' && !isVisitInsideUnit(v)) return false;
+      if (unitHistoryFilter === 'COMPLETED_TODAY' && !isVisitCompletedTodayLuanda(v, nowMs)) {
+        return false;
+      }
+      if (!q) return true;
+      const bi = (v.visitorBi || visitorBiById.get(v.visitorId) || '').toLowerCase();
+      return (
+        v.visitorName.toLowerCase().includes(q) ||
+        v.inmateName.toLowerCase().includes(q) ||
+        v.inmateId.toLowerCase().includes(q) ||
+        bi.includes(q)
+      );
+    });
+  }, [scopedUnitVisits, unitHistoryFilter, unitSearch, nowMs, visitorBiById]);
+
+  const checkInConflict =
+    checkInVisitor ? inmateActiveVisit || getVisitorActiveVisit(checkInVisitor) : undefined;
 
   return (
     <div
@@ -465,7 +689,7 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
                 Visitas & Portaria (Integrado na FUR)
               </h2>
               <p className="text-[11px] text-slate-400 truncate">
-                Visitantes, entradas e incidentes são gravados diretamente na Ficha Única do Recluso
+                Visitantes, entradas, saídas e incidentes gravados na Ficha Única do Recluso
               </p>
             </div>
           </div>
@@ -482,8 +706,8 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
           </div>
         </div>
 
-        {/* Modos */}
-        <div className="flex bg-[#081220] p-2 border-b border-blue-900/60 gap-1.5 text-xs shrink-0">
+        {/* Modos + Contador de Lotação */}
+        <div className="flex flex-wrap items-center bg-[#081220] p-2 border-b border-blue-900/60 gap-1.5 text-xs shrink-0">
           <button
             type="button"
             onClick={() => setViewMode('fur')}
@@ -503,8 +727,16 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
               viewMode === 'unidade' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            Histórico da Unidade ({unitVisitors.length} vis. · {unitVisits.length} reg.)
+            Histórico da Unidade ({scopedUnitVisitors.length} vis. · {scopedUnitVisits.length} reg.)
           </button>
+          <span
+            data-testid="visitors-inside-badge"
+            className="ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-950/90 text-amber-300 border border-amber-600/60 shrink-0"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+            No Interior: {insideUnitVisits.length}{' '}
+            {insideUnitVisits.length === 1 ? 'visitante' : 'visitantes'}
+          </span>
         </div>
 
         {/* Feedback */}
@@ -538,7 +770,7 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
         <div className="p-3 sm:p-5 overflow-y-auto flex-1 text-xs space-y-3">
           {viewMode === 'fur' && (
             <>
-              {/* Pesquisa da FUR (procura recluso ou visitante já registado na FUR) */}
+              {/* Pesquisa da FUR */}
               <div className="bg-[#10233f] p-3.5 rounded-2xl border border-blue-900/50 space-y-2">
                 <div className="text-[11px] font-bold text-emerald-300 flex items-center gap-1.5">
                   <Search className="w-3.5 h-3.5" />
@@ -552,9 +784,11 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
                   restrictToOperableJurisdiction={true}
                   selectedItem={selectedIndexItem}
                   onSelect={handleSelectFur}
+                  onQueryChange={setFinderQuery}
                   onClear={() => {
                     setSelectedIndexItem(null);
                     setSelectedInmate(null);
+                    setFinderQuery('');
                     setShowAddVisitor(false);
                     setCheckInVisitor(null);
                     setIncidentVisitor(null);
@@ -563,6 +797,78 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
                   emptyHint="Nenhuma FUR encontrada nesta jurisdição."
                 />
               </div>
+
+              {/* Alerta imediato de visita ainda no interior (pesquisa, recluso selecionado ou visitante noutra FUR) */}
+              {alertActiveVisits.length > 0 && (
+                <div className="bg-amber-950/85 border border-amber-500/80 p-3 rounded-2xl space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="inline-flex items-center gap-1.5 font-extrabold text-amber-300 text-[11px] uppercase tracking-wide">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+                      VISITA AINDA NO INTERIOR
+                    </span>
+                    <span className="text-[10px] text-amber-200/80">
+                      Nova entrada bloqueada até registo de saída
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {alertActiveVisits.map((vst) => {
+                      const bi = vst.visitorBi || visitorBiById.get(vst.visitorId);
+                      const otherFur =
+                        selectedInmate && vst.inmateId !== selectedInmate.inmateId;
+                      return (
+                        <div
+                          key={vst.visitId}
+                          className="bg-[#0b192c]/90 border border-amber-700/60 rounded-xl p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <strong className="text-white">{vst.visitorName}</strong>
+                              {bi && (
+                                <span className="text-[10px] bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded font-mono">
+                                  BI {bi}
+                                </span>
+                              )}
+                              {otherFur && (
+                                <span className="text-[10px] bg-rose-950 text-rose-200 border border-rose-700/70 px-1.5 py-0.5 rounded font-semibold">
+                                  Noutra FUR
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-300 flex flex-wrap gap-x-2.5 gap-y-0.5">
+                              <span>
+                                Recluso/FUR: <strong className="text-blue-300">{vst.inmateName}</strong> ({vst.inmateId})
+                              </span>
+                              <span>
+                                Entrada: <strong className="text-amber-200">{formatLuandaTime(vst.enteredAt, vst.date)}</strong> ({vst.date})
+                              </span>
+                              <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
+                                <Clock className="w-3 h-3" />
+                                {formatVisitElapsed(vst.enteredAt, vst.date, nowMs)}
+                              </span>
+                              <span>
+                                Unidade: <strong className="text-slate-200">{getEstablishmentLabel(vst.provinceId, vst.establishmentId)}</strong>
+                              </span>
+                            </div>
+                          </div>
+                          {canGateOperate && (
+                            <button
+                              type="button"
+                              disabled={exitBusyVisitId === vst.visitId}
+                              onClick={() => handleRegisterExit(vst)}
+                              className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-3 py-1.5 rounded-xl text-[11px] inline-flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
+                            >
+                              <LogOut className="w-3.5 h-3.5" />
+                              <span>
+                                {exitBusyVisitId === vst.visitId ? 'A registar...' : 'Registar Saída'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {hydratingFur && (
                 <div className="p-6 text-center text-blue-300 bg-[#10233f] rounded-2xl border border-blue-900/40">
@@ -711,6 +1017,25 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
                         <ClipboardCheck className="w-4 h-4" />
                         <span>Registar Entrada na Portaria: {checkInVisitor.fullName}</span>
                       </div>
+
+                      {checkInConflict && (
+                        <div className="bg-rose-950/85 border border-rose-600/70 rounded-xl p-2.5 text-rose-200 flex items-center justify-between gap-2 flex-wrap">
+                          <span>
+                            <strong>VISITA AINDA NO INTERIOR:</strong>{' '}
+                            {checkInConflict.visitorName} ➔ {checkInConflict.inmateName} (Entrada{' '}
+                            {formatLuandaTime(checkInConflict.enteredAt, checkInConflict.date)}). Registe a saída primeiro.
+                          </span>
+                          <button
+                            type="button"
+                            disabled={exitBusyVisitId === checkInConflict.visitId}
+                            onClick={() => handleRegisterExit(checkInConflict)}
+                            className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-2.5 py-1 rounded-lg text-[11px] cursor-pointer"
+                          >
+                            Registar Saída
+                          </button>
+                        </div>
+                      )}
+
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <input
                           type="date"
@@ -752,7 +1077,7 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
                         </button>
                         <button
                           type="submit"
-                          disabled={busy || !custodyAllowsVisit || visitsBlocked}
+                          disabled={busy || !custodyAllowsVisit || visitsBlocked || Boolean(checkInConflict)}
                           className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-4 py-1.5 rounded-xl cursor-pointer disabled:opacity-50"
                         >
                           Confirmar Entrada
@@ -862,90 +1187,126 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      {furVisitors.map((v) => (
-                        <div
-                          key={v.visitorId}
-                          className="bg-[#10233f] p-3.5 rounded-2xl border border-blue-900/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <strong className="text-white text-sm">{v.fullName}</strong>
-                              <span className="text-[10px] bg-slate-800 text-slate-300 px-2 py-0.5 rounded font-mono">
-                                BI: {v.biNumber}
-                              </span>
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 ${
-                                  v.status === 'AUTORIZADO'
-                                    ? 'bg-emerald-950 text-emerald-300 border-emerald-800'
-                                    : 'bg-rose-950 text-rose-300 border-rose-800'
-                                }`}
-                              >
-                                {v.status === 'AUTORIZADO' ? (
-                                  <ShieldCheck className="w-3 h-3" />
-                                ) : (
-                                  <Ban className="w-3 h-3" />
+                      {furVisitors.map((v) => {
+                        const visitorActiveVisit = getVisitorActiveVisit(v);
+                        const entryBlockedByInterior = Boolean(inmateActiveVisit || visitorActiveVisit);
+                        return (
+                          <div
+                            key={v.visitorId}
+                            className="bg-[#10233f] p-3.5 rounded-2xl border border-blue-900/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <strong className="text-white text-sm">{v.fullName}</strong>
+                                <span className="text-[10px] bg-slate-800 text-slate-300 px-2 py-0.5 rounded font-mono">
+                                  BI: {v.biNumber}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 ${
+                                    v.status === 'AUTORIZADO'
+                                      ? 'bg-emerald-950 text-emerald-300 border-emerald-800'
+                                      : 'bg-rose-950 text-rose-300 border-rose-800'
+                                  }`}
+                                >
+                                  {v.status === 'AUTORIZADO' ? (
+                                    <ShieldCheck className="w-3 h-3" />
+                                  ) : (
+                                    <Ban className="w-3 h-3" />
+                                  )}
+                                  {v.status}
+                                </span>
+                                {visitorActiveVisit && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-600/70">
+                                    No Interior · {formatVisitElapsed(visitorActiveVisit.enteredAt, visitorActiveVisit.date, nowMs)}
+                                  </span>
                                 )}
-                                {v.status}
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-slate-400 mt-1 flex items-center gap-3 flex-wrap">
-                              <span>
-                                Parentesco: <strong className="text-amber-300">{v.relationship}</strong>
-                              </span>
-                              <span className="flex items-center gap-1">
-                                <Phone className="w-3 h-3" /> {v.phone || '—'}
-                              </span>
-                              <span className="flex items-center gap-1">
-                                <Calendar className="w-3 h-3" /> Última: {v.lastVisitDate || 'N/D'}
-                              </span>
-                            </div>
-                            {v.suspendedReason && (
-                              <div className="text-[10px] text-rose-300 mt-0.5">
-                                Motivo suspensão: {v.suspendedReason}
                               </div>
-                            )}
-                          </div>
+                              <div className="text-[11px] text-slate-400 mt-1 flex items-center gap-3 flex-wrap">
+                                <span>
+                                  Parentesco: <strong className="text-amber-300">{v.relationship}</strong>
+                                </span>
+                                <span className="flex items-center gap-1">
+                                  <Phone className="w-3 h-3" /> {v.phone || '—'}
+                                </span>
+                                <span className="flex items-center gap-1">
+                                  <Calendar className="w-3 h-3" /> Última: {v.lastVisitDate || 'N/D'}
+                                </span>
+                              </div>
+                              {v.suspendedReason && (
+                                <div className="text-[10px] text-rose-300 mt-0.5">
+                                  Motivo suspensão: {v.suspendedReason}
+                                </div>
+                              )}
+                            </div>
 
-                          {canGateOperate && (
-                            <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                              <button
-                                type="button"
-                                disabled={busy || v.status !== 'AUTORIZADO' || !custodyAllowsVisit || visitsBlocked}
-                                onClick={() => {
-                                  setCheckInVisitor(v);
-                                  setIncidentVisitor(null);
-                                  setShowAddVisitor(false);
-                                }}
-                                className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-2.5 py-1.5 rounded-lg text-[11px] cursor-pointer disabled:opacity-40"
-                              >
-                                Registar Entrada
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => {
-                                  setIncidentVisitor(v);
-                                  setCheckInVisitor(null);
-                                  setShowAddVisitor(false);
-                                }}
-                                className="bg-rose-950 hover:bg-rose-900 text-rose-200 border border-rose-700/70 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer"
-                              >
-                                Incidente
-                              </button>
-                              {canSuspendVisitor && (
+                            {canGateOperate && (
+                              <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                                {visitorActiveVisit ? (
+                                  <button
+                                    type="button"
+                                    disabled={exitBusyVisitId === visitorActiveVisit.visitId}
+                                    onClick={() => handleRegisterExit(visitorActiveVisit)}
+                                    className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-2.5 py-1.5 rounded-lg text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <LogOut className="w-3 h-3" />
+                                    <span>
+                                      {exitBusyVisitId === visitorActiveVisit.visitId
+                                        ? 'A registar...'
+                                        : 'Registar Saída'}
+                                    </span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      busy ||
+                                      v.status !== 'AUTORIZADO' ||
+                                      !custodyAllowsVisit ||
+                                      visitsBlocked ||
+                                      entryBlockedByInterior
+                                    }
+                                    title={
+                                      entryBlockedByInterior
+                                        ? 'Bloqueado: existe visita ativa no interior'
+                                        : undefined
+                                    }
+                                    onClick={() => {
+                                      setCheckInVisitor(v);
+                                      setIncidentVisitor(null);
+                                      setShowAddVisitor(false);
+                                    }}
+                                    className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-2.5 py-1.5 rounded-lg text-[11px] cursor-pointer disabled:opacity-40"
+                                  >
+                                    Registar Entrada
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   disabled={busy}
-                                  onClick={() => handleToggleVisitorStatus(v)}
-                                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-lg text-[11px] cursor-pointer"
+                                  onClick={() => {
+                                    setIncidentVisitor(v);
+                                    setCheckInVisitor(null);
+                                    setShowAddVisitor(false);
+                                  }}
+                                  className="bg-rose-950 hover:bg-rose-900 text-rose-200 border border-rose-700/70 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer"
                                 >
-                                  {v.status === 'AUTORIZADO' ? 'Suspender' : 'Reautorizar'}
+                                  Incidente
                                 </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      ))}
+                                {canSuspendVisitor && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => handleToggleVisitorStatus(v)}
+                                    className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-lg text-[11px] cursor-pointer"
+                                  >
+                                    {v.status === 'AUTORIZADO' ? 'Suspender' : 'Reautorizar'}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -958,22 +1319,69 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
                       {furVisits.length === 0 ? (
                         <div className="text-slate-400 text-[11px]">Sem visitas registadas.</div>
                       ) : (
-                        furVisits.slice(0, 5).map((vst) => (
-                          <div
-                            key={vst.visitId}
-                            className="bg-[#0b192c] p-2.5 rounded-xl border border-emerald-900/40 flex justify-between gap-2"
-                          >
-                            <div className="min-w-0">
-                              <div className="font-semibold text-white truncate">{vst.visitorName}</div>
-                              <div className="text-[10px] text-slate-400">
-                                {vst.date} ({vst.timeSlot}) · {vst.dutyOfficer}
+                        furVisits.slice(0, 5).map((vst) => {
+                          const inside = isVisitInsideUnit(vst);
+                          const visitRecordForExit: VisitRecord = {
+                            visitId: vst.visitId,
+                            visitorId: vst.visitorId,
+                            visitorName: vst.visitorName,
+                            visitorBi: vst.visitorBi,
+                            inmateId: selectedInmate.inmateId,
+                            inmateName: selectedInmate.profile.fullName,
+                            provinceId: selectedInmate.provinceId,
+                            establishmentId: selectedInmate.establishmentId,
+                            date: vst.date,
+                            timeSlot: vst.timeSlot,
+                            inspectionPassed: vst.inspectionPassed,
+                            dutyOfficer: vst.dutyOfficer,
+                            status: vst.status,
+                            enteredAt: vst.enteredAt,
+                            exitAt: vst.exitAt
+                          };
+                          return (
+                            <div
+                              key={vst.visitId}
+                              className={`bg-[#0b192c] p-2.5 rounded-xl border flex items-center justify-between gap-2 ${
+                                inside ? 'border-amber-600/60' : 'border-emerald-900/40'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="font-semibold text-white truncate">{vst.visitorName}</div>
+                                <div className="text-[10px] text-slate-400">
+                                  {inside
+                                    ? `Entrada ${formatLuandaTime(vst.enteredAt, vst.date)} · ${formatVisitElapsed(
+                                        vst.enteredAt,
+                                        vst.date,
+                                        nowMs
+                                      )}`
+                                    : vst.exitAt
+                                    ? `${vst.date} · Saída ${formatLuandaTime(vst.exitAt, vst.date)}`
+                                    : `${vst.date} (${vst.timeSlot}) · ${vst.dutyOfficer}`}
+                                </div>
                               </div>
+                              {inside ? (
+                                canGateOperate ? (
+                                  <button
+                                    type="button"
+                                    disabled={exitBusyVisitId === vst.visitId}
+                                    onClick={() => handleRegisterExit(visitRecordForExit)}
+                                    className="text-[10px] bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-2 py-1 rounded-lg shrink-0 cursor-pointer disabled:opacity-50"
+                                  >
+                                    {exitBusyVisitId === vst.visitId ? '...' : 'Registar Saída'}
+                                  </button>
+                                ) : (
+                                  <span className="text-[9px] bg-amber-950 text-amber-300 border border-amber-700 px-2 py-0.5 rounded-full shrink-0 font-bold">
+                                    No Interior
+                                  </span>
+                                )
+                              ) : (
+                                <span className="text-[9px] bg-emerald-950 text-emerald-300 border border-emerald-800 px-2 py-0.5 rounded-full h-fit shrink-0">
+                                  Concluída
+                                </span>
+                              )}
                             </div>
-                            <span className="text-[9px] bg-emerald-950 text-emerald-300 border border-emerald-800 px-2 py-0.5 rounded-full h-fit shrink-0">
-                              OK
-                            </span>
-                          </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
 
@@ -1015,18 +1423,173 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
 
           {viewMode === 'unidade' && (
             <div className="space-y-3">
+              {/* Filtros compactos no topo */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnitHistoryFilter('INSIDE');
+                    setUnitHistoryFilterTouched(true);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer transition-colors ${
+                    unitHistoryFilter === 'INSIDE'
+                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      : 'bg-[#10233f] text-amber-300 border-amber-800/60 hover:bg-[#142c50]'
+                  }`}
+                >
+                  No Interior (Saída Pendente) ({insideUnitVisits.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnitHistoryFilter('COMPLETED_TODAY');
+                    setUnitHistoryFilterTouched(true);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border cursor-pointer transition-colors ${
+                    unitHistoryFilter === 'COMPLETED_TODAY'
+                      ? 'bg-emerald-600 text-white border-emerald-500'
+                      : 'bg-[#10233f] text-emerald-300 border-emerald-900/60 hover:bg-[#142c50]'
+                  }`}
+                >
+                  Saídas Concluídas (Hoje) ({completedTodayCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnitHistoryFilter('ALL');
+                    setUnitHistoryFilterTouched(true);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border cursor-pointer transition-colors ${
+                    unitHistoryFilter === 'ALL'
+                      ? 'bg-blue-600 text-white border-blue-500'
+                      : 'bg-[#10233f] text-slate-300 border-blue-900/60 hover:bg-[#142c50]'
+                  }`}
+                >
+                  Todos ({scopedUnitVisits.length})
+                </button>
+              </div>
+
               <div className="relative">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                 <input
                   type="text"
                   value={unitSearch}
                   onChange={(e) => setUnitSearch(e.target.value)}
-                  placeholder="Filtrar visitantes ou reclusos nesta unidade..."
+                  placeholder="Filtrar visitantes, BI ou reclusos nesta unidade..."
                   className="w-full bg-[#10233f] border border-blue-900/60 rounded-xl pl-9 pr-3 py-2 text-xs text-white"
                 />
               </div>
 
+              {/* Entradas na Portaria */}
               <div className="space-y-2">
+                <div className="font-bold text-slate-300">
+                  Movimentos de Portaria ({filteredUnitVisits.length})
+                </div>
+                {filteredUnitVisits.length === 0 ? (
+                  <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/40 text-slate-400 text-center">
+                    {unitHistoryFilter === 'INSIDE'
+                      ? 'Nenhum visitante no interior com saída pendente.'
+                      : unitHistoryFilter === 'COMPLETED_TODAY'
+                      ? 'Nenhuma saída concluída hoje (hora local Africa/Luanda).'
+                      : 'Sem movimentos registados para este filtro.'}
+                  </div>
+                ) : (
+                  filteredUnitVisits.map((vst) => {
+                    const inside = isVisitInsideUnit(vst);
+                    const bi = vst.visitorBi || visitorBiById.get(vst.visitorId);
+                    return (
+                      <div
+                        key={vst.visitId}
+                        className={`bg-[#10233f] p-3 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                          inside ? 'border-amber-600/60' : 'border-emerald-900/40'
+                        }`}
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <strong className="text-white">{vst.visitorName}</strong>
+                            {bi && (
+                              <span className="text-[10px] bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded font-mono">
+                                BI {bi}
+                              </span>
+                            )}
+                            <span className="text-slate-400">➔</span>
+                            <span className="font-semibold text-blue-300">{vst.inmateName}</span>
+                          </div>
+                          {inside ? (
+                            <div className="text-[11px] text-slate-300 flex items-center gap-2.5 flex-wrap">
+                              <span>
+                                Entrada: <strong className="text-amber-200">{formatLuandaTime(vst.enteredAt, vst.date)}</strong> ({vst.date})
+                              </span>
+                              <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
+                                <Clock className="w-3 h-3" />
+                                {formatVisitElapsed(vst.enteredAt, vst.date, nowMs)}
+                              </span>
+                              <span className="text-slate-400">· {vst.dutyOfficer}</span>
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-slate-400 flex items-center gap-2 flex-wrap">
+                              <span>
+                                {vst.enteredAt
+                                  ? `Entrada ${formatLuandaTime(vst.enteredAt, vst.date)}`
+                                  : `${vst.date} (${vst.timeSlot})`}
+                              </span>
+                              {vst.exitAt && (
+                                <span>
+                                  · Saída <strong className="text-emerald-300">{formatLuandaTime(vst.exitAt, vst.date)}</strong>
+                                </span>
+                              )}
+                              <span>· {vst.exitRecordedByName || vst.dutyOfficer}</span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                          {inside ? (
+                            <>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-600/70">
+                                No Interior
+                              </span>
+                              {canGateOperate && (
+                                <button
+                                  type="button"
+                                  disabled={exitBusyVisitId === vst.visitId}
+                                  onClick={() => handleRegisterExit(vst)}
+                                  className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-2.5 py-1.5 rounded-xl text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  <LogOut className="w-3.5 h-3.5" />
+                                  <span>
+                                    {exitBusyVisitId === vst.visitId ? 'A registar...' : 'Registar Saída'}
+                                  </span>
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                vst.status === 'CANCELADA'
+                                  ? 'bg-slate-900 text-slate-400 border-slate-700'
+                                  : 'bg-emerald-950 text-emerald-300 border-emerald-800'
+                              }`}
+                            >
+                              {vst.status === 'CANCELADA' ? 'Cancelada' : 'Concluída'}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenFurById(vst.inmateId)}
+                            className="text-[10px] text-blue-300 hover:text-white bg-slate-800/80 hover:bg-slate-700 px-2 py-1.5 rounded-xl font-semibold cursor-pointer"
+                          >
+                            Ver FUR ➔
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Visitantes Consolidados das FURs */}
+              <div className="space-y-2 pt-2 border-t border-blue-900/40">
                 <div className="font-bold text-slate-300">
                   Visitantes Consolidados das FURs ({filteredUnitVisitors.length})
                 </div>
@@ -1056,32 +1619,6 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
                       }`}
                     >
                       {v.status}
-                    </span>
-                  </button>
-                ))}
-              </div>
-
-              <div className="space-y-2 pt-2">
-                <div className="font-bold text-slate-300">
-                  Entradas na Portaria ({filteredUnitVisits.length})
-                </div>
-                {filteredUnitVisits.map((vst) => (
-                  <button
-                    key={vst.visitId}
-                    type="button"
-                    onClick={() => handleOpenFurById(vst.inmateId)}
-                    className="w-full text-left bg-[#10233f] hover:bg-[#142c50] p-3 rounded-2xl border border-emerald-900/40 flex items-center justify-between gap-2 cursor-pointer"
-                  >
-                    <div>
-                      <div className="font-bold text-white">
-                        {vst.visitorName} ➔ <span className="text-blue-300">{vst.inmateName}</span>
-                      </div>
-                      <div className="text-[11px] text-slate-400">
-                        {vst.date} ({vst.timeSlot}) · {vst.dutyOfficer}
-                      </div>
-                    </div>
-                    <span className="text-[10px] text-emerald-300 font-semibold shrink-0">
-                      Ver FUR ➔
                     </span>
                   </button>
                 ))}

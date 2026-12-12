@@ -76,6 +76,7 @@ import {
   validateWorkRegistrationPayload
 } from '../../utils/rehabilitationWorkflow';
 import { resolveCustodyFromInmate } from '../../utils/furStateMachine';
+import { WORK_FITNESS_CONCLUSION_LABELS } from '../../utils/healthWorkflow';
 import { inmateToNationalIndexItem } from '../../utils/inmateSearch';
 import { InmateSmartFinder } from '../shared/InmateSmartFinder';
 
@@ -1655,8 +1656,34 @@ export const RehabilitationWorkspacePanel: React.FC<RehabilitationWorkspacePanel
                               {w.entidade} · {w.local}
                             </div>
                           </td>
-                          <td className="px-3 py-2.5 text-slate-300">
-                            {w.aptidaoFisicoMental} · {w.horario}
+                          <td className="px-3 py-2.5 text-slate-300 space-y-0.5">
+                            <div>
+                              {w.aptidaoFisicoMental} · {w.horario}
+                            </div>
+                            {(() => {
+                              const wf = inm?.healthAlerts?.workFitness;
+                              const wfStatus = wf?.status || 'PENDENTE';
+                              return (
+                                <div className="text-[10px] text-slate-400">
+                                  Saúde:{' '}
+                                  <span
+                                    className={
+                                      wfStatus === 'APTO'
+                                        ? 'text-emerald-300 font-semibold'
+                                        : wfStatus === 'APTO_COM_RESTRICOES'
+                                        ? 'text-amber-300 font-semibold'
+                                        : wfStatus === 'INAPTO_TEMPORARIO'
+                                        ? 'text-rose-300 font-semibold'
+                                        : 'text-slate-300'
+                                    }
+                                  >
+                                    {WORK_FITNESS_CONCLUSION_LABELS[wfStatus]}
+                                  </span>
+                                  {wf?.functionalRestrictions ? ` · ${wf.functionalRestrictions}` : ''}
+                                  {wf?.nextReviewAt ? ` · Rev.: ${wf.nextReviewAt}` : ''}
+                                </div>
+                              );
+                            })()}
                           </td>
                           <td className="px-3 py-2.5">
                             {w.tipoEntidade === 'PRIVADA' ? (
@@ -2657,6 +2684,29 @@ export const RehabilitationWorkspacePanel: React.FC<RehabilitationWorkspacePanel
                 }}
               />
             )}
+
+            {workInmate && (() => {
+              const wf = workInmate.healthAlerts?.workFitness;
+              const wfStatus = wf?.status || 'PENDENTE';
+              return (
+                <div className="bg-[#10233f] border border-emerald-800/50 rounded-xl px-3 py-2 text-[11px] space-y-0.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-emerald-300">
+                      Aptidão Médica Laboral (Projeção Sanitizada — Saúde):
+                    </span>
+                    <span className="font-semibold text-white">
+                      {WORK_FITNESS_CONCLUSION_LABELS[wfStatus]}
+                    </span>
+                  </div>
+                  <div className="text-slate-300">
+                    {wf?.evaluatedAt
+                      ? `Avaliação: ${wf.evaluatedAt} · Próxima revisão: ${wf.nextReviewAt || '—'}`
+                      : 'Aptidão médica laboral pendente de avaliação clínica pelo serviço de Saúde.'}
+                    {wf?.functionalRestrictions ? ` · Restrições: ${wf.functionalRestrictions}` : ''}
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
               <input

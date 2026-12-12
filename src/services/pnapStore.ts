@@ -102,6 +102,7 @@ import {
   DisciplinarySanctionType,
   DisciplinarySeverity,
   HealthOperationalCounters,
+  HealthWorkspaceInmateSummary,
   IsolationHealthTask,
   JudicialCommunicationRecord,
   JudicialCommunicationStatus,
@@ -111,12 +112,23 @@ import {
   PenalControlWorkspaceKpis,
   Prescricao,
   PreventiveSuspensionInterval,
+  PriorityClinicalFollowUp,
+  PriorityClinicalFollowUpHistoryEntry,
+  PriorityFollowUpCategory,
+  PriorityFollowUpLevel,
+  PriorityFollowUpStatus,
   ProcessoDisciplinar,
   ProcessRole,
+  SanitaryInspectionChecklist,
+  SanitaryInspectionRecord,
   SolicitacaoSaidaMedica,
   TipoAtendimentoClinico,
   TipoSolicitacaoSaidaMedica,
   TriagemEntradaSaude,
+  WorkFitnessConclusion,
+  WorkFitnessEvaluationRecord,
+  WorkFitnessProjection,
+  WorkFitnessQueueItem,
   MatriculaEnsinoFormacao,
   ModalidadeEnsinoFormacao,
   ParecerReabilitacao,
@@ -149,9 +161,14 @@ import {
   buildAutoTriagemEntrada72h,
   canUserScopeHealthRecord,
   computeHealthOperationalCounters,
+  computeWorkFitnessQueue,
   sanitizeHealthCountersResponse,
+  sanitizeSanitaryInspectionsList,
   syncSolicitacaoSaidaWithConductionStatus,
-  validateTriagemEntradaPayload
+  validatePriorityFollowUpPayload,
+  validateSanitaryInspectionPayload,
+  validateTriagemEntradaPayload,
+  validateWorkFitnessPayload
 } from '../utils/healthWorkflow';
 import {
   buildBoundedOperationIds,
@@ -297,6 +314,7 @@ import {
   validateEspecialComplexidade,
   validatePreventiveSuspensionInterval
 } from '../utils/penalDeadlinesEngine';
+import { isVisitInsideUnit, normalizeVisitorBi } from '../utils/visitUtils';
 import {
   DEFAULT_DISCIPLINARY_ISOLATION_DAYS,
   MAX_LEGAL_DISCIPLINARY_ISOLATION_DAYS,
@@ -535,6 +553,10 @@ class PnapStoreService {
   private healthConsultations: AtendimentoClinico[] = [];
   private healthPrescriptions: Prescricao[] = [];
   private healthExitRequests: SolicitacaoSaidaMedica[] = [];
+  private workFitnessEvaluations: WorkFitnessEvaluationRecord[] = [];
+  private priorityFollowUps: PriorityClinicalFollowUp[] = [];
+  private sanitaryInspectionsCache: SanitaryInspectionRecord[] = [];
+  private healthClinicalSummaries: HealthWorkspaceInmateSummary[] = [];
   private rehabPlans: PlanoIndividualReabilitacao[] = [];
   private rehabEducations: MatriculaEnsinoFormacao[] = [];
   private rehabWorks: RegistoTrabalhoOficina[] = [];
@@ -9040,14 +9062,35 @@ class PnapStoreService {
 
   getVisitsFromFursOffline(user: PnapUser): VisitRecord[] {
     const byId = new Map<string, VisitRecord>();
+    const estScoped =
+      user.assignments.role !== 'CENTRAL_ADMIN' &&
+      user.assignments.role !== 'PROVINCIAL_COMMAND' &&
+      user.assignments.role !== 'AUDITOR_INSPECTOR' &&
+      user.assignments.assignedEstablishmentId
+        ? user.assignments.assignedEstablishmentId
+        : undefined;
+
     this.inmates
-      .filter((i) => this.canOperateProvince(user, i.provinceId))
+      .filter(
+        (i) =>
+          this.canOperateProvince(user, i.provinceId) &&
+          (!estScoped || i.establishmentId === estScoped)
+      )
       .forEach((inm) => {
+        const biByVisId = new Map<string, string>();
+        (inm.visitors || []).forEach((v) => {
+          if (v.biNumber) biByVisId.set(v.visitorId, v.biNumber);
+        });
         (inm.visits || []).forEach((vst) => {
+          const status =
+            vst.status || (vst.exitAt ? 'CONCLUIDA' : vst.inspectionPassed ? 'NO_INTERIOR' : undefined);
           byId.set(vst.visitId, {
             visitId: vst.visitId,
             visitorId: vst.visitorId,
             visitorName: vst.visitorName,
+            ...(vst.visitorBi || biByVisId.get(vst.visitorId)
+              ? { visitorBi: vst.visitorBi || biByVisId.get(vst.visitorId) }
+              : {}),
             inmateId: inm.inmateId,
             inmateName: inm.profile.fullName,
             provinceId: inm.provinceId,
@@ -9055,16 +9098,30 @@ class PnapStoreService {
             date: vst.date,
             timeSlot: vst.timeSlot,
             inspectionPassed: vst.inspectionPassed,
-            dutyOfficer: vst.dutyOfficer
+            dutyOfficer: vst.dutyOfficer,
+            ...(vst.notes ? { notes: vst.notes } : {}),
+            ...(status ? { status } : {}),
+            ...(vst.enteredAt ? { enteredAt: vst.enteredAt } : {}),
+            ...(vst.entryRecordedBy ? { entryRecordedBy: vst.entryRecordedBy } : {}),
+            ...(vst.exitAt ? { exitAt: vst.exitAt } : {}),
+            ...(vst.exitRecordedBy ? { exitRecordedBy: vst.exitRecordedBy } : {}),
+            ...(vst.exitRecordedByName ? { exitRecordedByName: vst.exitRecordedByName } : {}),
+            ...(vst.exitOperationId ? { exitOperationId: vst.exitOperationId } : {})
           });
         });
       });
     MOCK_VISITS.forEach((mv) => {
-      if ((!mv.provinceId || this.canOperateProvince(user, mv.provinceId)) && !byId.has(mv.visitId)) {
+      if (
+        (!mv.provinceId || this.canOperateProvince(user, mv.provinceId)) &&
+        (!estScoped || mv.establishmentId === estScoped) &&
+        !byId.has(mv.visitId)
+      ) {
         byId.set(mv.visitId, mv);
       }
     });
-    return Array.from(byId.values()).sort((a, b) => b.date.localeCompare(a.date));
+    return Array.from(byId.values()).sort((a, b) =>
+      (b.enteredAt || b.date).localeCompare(a.enteredAt || a.date)
+    );
   }
 
   registerVisitorOnFurOffline(
@@ -9208,6 +9265,23 @@ class PnapStoreService {
     if (!this.canOperateProvince(user, inmate.provinceId)) {
       return { success: false, message: 'Sem jurisdição provincial.' };
     }
+    const allowedRoles = [
+      'CENTRAL_ADMIN',
+      'PROVINCIAL_COMMAND',
+      'ESTABLISHMENT_DIRECTOR',
+      'OPERATIONAL_OFFICER',
+      'PENAL_CONTROL',
+      'GATE_SECURITY'
+    ];
+    if (
+      !allowedRoles.includes(user.assignments.role) ||
+      (user.assignments.role !== 'CENTRAL_ADMIN' &&
+        user.assignments.role !== 'PROVINCIAL_COMMAND' &&
+        user.assignments.assignedEstablishmentId &&
+        user.assignments.assignedEstablishmentId !== inmate.establishmentId)
+    ) {
+      return { success: false, message: 'Sem competência de Portaria/Controlo nesta unidade.' };
+    }
     const custody = inmate.custodyState || (inmate.currentStatus === 'ATIVO' ? 'ATIVO_NA_UNIDADE' : inmate.currentStatus);
     if (custody !== 'ATIVO_NA_UNIDADE') {
       return { success: false, message: `Visita bloqueada: custódia atual é ${custody}.` };
@@ -9236,6 +9310,27 @@ class PnapStoreService {
       return { success: false, message: 'Visita bloqueada: inspeção obrigatória de portaria não aprovada.' };
     }
 
+    // Bloqueio offline idêntico ao backend: impedir entrada duplicada no interior
+    const targetNormBi = normalizeVisitorBi(visitor.biNumber);
+    const activeUnitVisits = this.getVisitsFromFursOffline(user).filter(
+      (v) =>
+        v.provinceId === inmate.provinceId &&
+        v.establishmentId === inmate.establishmentId &&
+        isVisitInsideUnit(v)
+    );
+    const conflict = activeUnitVisits.find(
+      (v) =>
+        v.inmateId === inmate.inmateId ||
+        v.visitorId === visitor.visitorId ||
+        Boolean(targetNormBi && normalizeVisitorBi(v.visitorBi) === targetNormBi)
+    );
+    if (conflict) {
+      return {
+        success: false,
+        message: `VISITA AINDA NO INTERIOR: ${conflict.visitorName} ➔ ${conflict.inmateName} (${conflict.inmateId}). Registe a saída antes de nova entrada.`
+      };
+    }
+
     const nowIso = new Date().toISOString();
     const embeddedVisit: InmateVisit = {
       visitId: `vst-${Date.now()}`,
@@ -9246,6 +9341,9 @@ class PnapStoreService {
       timeSlot: payload.timeSlot?.trim() || '09:00 - 11:00',
       inspectionPassed: true,
       dutyOfficer: user.profile.fullName,
+      status: 'NO_INTERIOR',
+      enteredAt: nowIso,
+      entryRecordedBy: user.uid,
       ...(payload.notes?.trim() ? { notes: payload.notes.trim() } : {})
     };
     list[visIdx] = { ...visitor, lastVisitDate: visitDate };
@@ -9259,6 +9357,7 @@ class PnapStoreService {
       visitId: embeddedVisit.visitId,
       visitorId: embeddedVisit.visitorId,
       visitorName: embeddedVisit.visitorName,
+      visitorBi: embeddedVisit.visitorBi,
       inmateId: inmate.inmateId,
       inmateName: inmate.profile.fullName,
       provinceId: inmate.provinceId,
@@ -9266,12 +9365,138 @@ class PnapStoreService {
       date: embeddedVisit.date,
       timeSlot: embeddedVisit.timeSlot,
       inspectionPassed: true,
-      dutyOfficer: embeddedVisit.dutyOfficer
+      dutyOfficer: embeddedVisit.dutyOfficer,
+      status: 'NO_INTERIOR',
+      enteredAt: nowIso,
+      entryRecordedBy: user.uid
     };
     this.notify();
     return {
       success: true,
       message: `Entrada registada diretamente na FUR de ${inmate.profile.fullName}.`,
+      visit: visitRecord,
+      inmate
+    };
+  }
+
+  registerVisitExitOnFurOffline(
+    user: PnapUser,
+    inmateId: string,
+    visitId: string,
+    payload?: { operationId?: string; notes?: string }
+  ): { success: boolean; message: string; visit?: VisitRecord; inmate?: Inmate; idempotentReplay?: boolean } {
+    const inmate = this.inmates.find((i) => i.inmateId === inmateId);
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    if (!this.canOperateProvince(user, inmate.provinceId)) {
+      return { success: false, message: 'Sem jurisdição provincial.' };
+    }
+    const allowedRoles = [
+      'CENTRAL_ADMIN',
+      'PROVINCIAL_COMMAND',
+      'ESTABLISHMENT_DIRECTOR',
+      'OPERATIONAL_OFFICER',
+      'PENAL_CONTROL',
+      'GATE_SECURITY'
+    ];
+    if (
+      !allowedRoles.includes(user.assignments.role) ||
+      (user.assignments.role !== 'CENTRAL_ADMIN' &&
+        user.assignments.role !== 'PROVINCIAL_COMMAND' &&
+        user.assignments.assignedEstablishmentId &&
+        user.assignments.assignedEstablishmentId !== inmate.establishmentId)
+    ) {
+      return { success: false, message: 'Sem competência de Portaria/Controlo nesta unidade.' };
+    }
+
+    const visitsList = [...(inmate.visits || [])];
+    const idx = visitsList.findIndex((v) => v.visitId === visitId);
+    if (idx < 0) return { success: false, message: 'Visita não encontrada na FUR.' };
+
+    const existing = visitsList[idx];
+    const opId = payload?.operationId?.trim();
+    if (opId && existing.exitOperationId === opId) {
+      return {
+        success: true,
+        idempotentReplay: true,
+        message: `Saída já processada para ${existing.visitorName}.`,
+        inmate
+      };
+    }
+    if (existing.status === 'CANCELADA') {
+      return { success: false, message: 'Visita cancelada não admite registo de saída.' };
+    }
+    if ((existing.exitAt && existing.exitAt.trim() !== '') || existing.status === 'CONCLUIDA') {
+      return { success: false, message: 'Saída já registada anteriormente para esta visita.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedNotes = payload?.notes?.trim()
+      ? [existing.notes, payload.notes.trim()].filter(Boolean).join(' · ')
+      : existing.notes;
+
+    const updatedEmbedded: InmateVisit = {
+      ...existing,
+      status: 'CONCLUIDA',
+      exitAt: nowIso,
+      exitRecordedBy: user.uid,
+      exitRecordedByName: user.profile.fullName,
+      ...(opId ? { exitOperationId: opId } : {}),
+      ...(updatedNotes ? { notes: updatedNotes } : {})
+    };
+    visitsList[idx] = updatedEmbedded;
+    inmate.visits = visitsList;
+    inmate.version = (inmate.version || 1) + 1;
+    inmate.updatedAt = nowIso;
+    inmate.updatedBy = user.profile.fullName;
+
+    this.auditLogs.unshift({
+      eventId: `evt-${Date.now()}`,
+      timestamp: nowIso,
+      userId: user.uid,
+      userName: user.profile.fullName,
+      userRole: user.assignments.role,
+      userScopeProvince:
+        user.assignments.role === 'CENTRAL_ADMIN' ? 'CENTRAL_GLOBAL' : user.assignments.assignedProvinceId,
+      action: 'VISITA_SAIDA_REGISTADA',
+      targetResource: `pnap/inmates/${inmate.inmateId}/visits/${visitId}`,
+      details: `Saída de visitante registada (${inmate.provinceId}/${inmate.establishmentId}): ${existing.visitorName} ➔ ${inmate.profile.fullName}.`,
+      ipAddress: 'offline-local',
+      jurisdictionStatus: 'AUTHORIZED',
+      previousState: existing.status || 'NO_INTERIOR',
+      newState: 'CONCLUIDA',
+      furId: inmate.inmateId,
+      epId: inmate.establishmentId,
+      actorUserId: user.uid,
+      docRef: visitId,
+      event: 'VISITA_SAIDA_REGISTADA'
+    });
+
+    const visitRecord: VisitRecord = {
+      visitId: updatedEmbedded.visitId,
+      visitorId: updatedEmbedded.visitorId,
+      visitorName: updatedEmbedded.visitorName,
+      visitorBi: updatedEmbedded.visitorBi,
+      inmateId: inmate.inmateId,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      establishmentId: inmate.establishmentId,
+      date: updatedEmbedded.date,
+      timeSlot: updatedEmbedded.timeSlot,
+      inspectionPassed: updatedEmbedded.inspectionPassed,
+      dutyOfficer: updatedEmbedded.dutyOfficer,
+      status: 'CONCLUIDA',
+      enteredAt: updatedEmbedded.enteredAt,
+      entryRecordedBy: updatedEmbedded.entryRecordedBy,
+      exitAt: nowIso,
+      exitRecordedBy: user.uid,
+      exitRecordedByName: user.profile.fullName,
+      ...(opId ? { exitOperationId: opId } : {})
+    };
+
+    this.notify();
+    return {
+      success: true,
+      message: `Saída registada: ${existing.visitorName} (${inmate.profile.fullName}).`,
       visit: visitRecord,
       inmate
     };
@@ -12052,6 +12277,8 @@ class PnapStoreService {
       isolationHealthTasks: this.isolationHealthTasks,
       healthTriages: user.assignments.role === 'HEALTH_SPECIALIST' ? this.healthTriages : [],
       healthExitRequests: this.healthExitRequests,
+      priorityFollowUps: user.assignments.role === 'HEALTH_SPECIALIST' ? this.priorityFollowUps : [],
+      sanitaryInspections: this.getSanitaryInspections(user, options?.provinceId),
       admissions: user.assignments.role === 'HEALTH_SPECIALIST' ? [] : this.admissions,
       rehabPlans: user.assignments.role === 'HEALTH_SPECIALIST' ? [] : this.rehabPlans,
       rehabEducations: user.assignments.role === 'HEALTH_SPECIALIST' ? [] : this.rehabEducations,
@@ -13228,13 +13455,555 @@ class PnapStoreService {
     atendimentos: AtendimentoClinico[];
     prescricoes: Prescricao[];
     saidasMedicas: SolicitacaoSaidaMedica[];
+    workFitnessEvaluations?: WorkFitnessEvaluationRecord[];
+    priorityFollowUps?: PriorityClinicalFollowUp[];
+    sanitaryInspections?: SanitaryInspectionRecord[];
+    inmateClinicalSummaries?: HealthWorkspaceInmateSummary[];
   }): void {
     this.healthTriages = data.triagens72h;
     this.upsertIsolationHealthTasks(data.isolationTasks);
     this.healthConsultations = data.atendimentos;
     this.healthPrescriptions = data.prescricoes;
     this.healthExitRequests = data.saidasMedicas;
+    if (data.workFitnessEvaluations) {
+      this.workFitnessEvaluations = data.workFitnessEvaluations;
+    }
+    if (data.priorityFollowUps) {
+      this.priorityFollowUps = data.priorityFollowUps;
+    }
+    if (data.sanitaryInspections) {
+      this.sanitaryInspectionsCache = sanitizeSanitaryInspectionsList(data.sanitaryInspections);
+    }
+    if (data.inmateClinicalSummaries) {
+      this.healthClinicalSummaries = data.inmateClinicalSummaries;
+    }
     this.notify();
+  }
+
+  getHealthClinicalSummaries(user: PnapUser, provinceId?: ProvinceId): HealthWorkspaceInmateSummary[] {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
+    if (this.healthClinicalSummaries.length > 0) {
+      return this.healthClinicalSummaries.filter((i) =>
+        canUserScopeHealthRecord(user, i.provinceId, i.establishmentId, provinceId)
+      );
+    }
+    return this.inmates
+      .filter((i) => canUserScopeHealthRecord(user, i.provinceId, i.establishmentId, provinceId))
+      .map((i) => ({
+        inmateId: i.inmateId,
+        matricula: i.profile.matricula,
+        fullName: i.profile.fullName,
+        gender: i.profile.gender,
+        dateOfBirth: i.profile.dateOfBirth,
+        provinceId: i.provinceId,
+        establishmentId: i.establishmentId,
+        currentStatus: i.currentStatus,
+        ...(i.custodyState ? { custodyState: i.custodyState } : {}),
+        ...(i.rehabilitation?.jobAssignment ? { jobAssignment: i.rehabilitation.jobAssignment } : {}),
+        ...(i.admission?.admissionDate ? { admissionDate: i.admission.admissionDate } : {}),
+        ...(i.healthAlerts ? { healthAlerts: i.healthAlerts } : {})
+      }));
+  }
+
+  getWorkFitnessEvaluations(
+    user: PnapUser,
+    provinceId?: ProvinceId,
+    furId?: string
+  ): WorkFitnessEvaluationRecord[] {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
+    const fromRecords = Object.values(this.healthRecordsByInmate)
+      .flat()
+      .filter((r) => r.recordKind === 'WORK_FITNESS' && r.workFitnessData)
+      .map((r) => r.workFitnessData!);
+    const merged = new Map<string, WorkFitnessEvaluationRecord>();
+    [...this.workFitnessEvaluations, ...fromRecords].forEach((ev) => merged.set(ev.id, ev));
+    return Array.from(merged.values())
+      .filter(
+        (ev) =>
+          (!furId || ev.furId === furId) &&
+          canUserScopeHealthRecord(user, ev.provinceId, ev.establishmentId, provinceId)
+      )
+      .sort((a, b) => (b.evaluatedAt || b.recordedAt).localeCompare(a.evaluatedAt || a.recordedAt));
+  }
+
+  getWorkFitnessQueueOffline(user: PnapUser, provinceId?: ProvinceId): WorkFitnessQueueItem[] {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
+    const scopedInmates = this.inmates.filter((i) =>
+      canUserScopeHealthRecord(user, i.provinceId, i.establishmentId, provinceId)
+    );
+    const scopedWorks = this.rehabWorks.filter((w) =>
+      canUserScopeHealthRecord(user, w.provinceId, w.estabelecimentoId, provinceId)
+    );
+    const scopedPlans = this.rehabPlans.filter((p) =>
+      canUserScopeHealthRecord(user, p.provinceId, p.estabelecimentoId, provinceId)
+    );
+    return computeWorkFitnessQueue({ inmates: scopedInmates, works: scopedWorks, plans: scopedPlans }).items;
+  }
+
+  upsertLiveWorkFitnessEvaluation(evaluation: WorkFitnessEvaluationRecord, healthRecord?: HealthRecord): void {
+    const idx = this.workFitnessEvaluations.findIndex((e) => e.id === evaluation.id);
+    if (idx >= 0) this.workFitnessEvaluations[idx] = evaluation;
+    else this.workFitnessEvaluations.unshift(evaluation);
+    if (healthRecord) {
+      const existing = this.healthRecordsByInmate[evaluation.furId] || [];
+      this.healthRecordsByInmate[evaluation.furId] = [
+        healthRecord,
+        ...existing.filter((r) => r.recordId !== healthRecord.recordId)
+      ];
+    }
+    this.notify();
+  }
+
+  recordWorkFitnessEvaluationOffline(
+    user: PnapUser,
+    inmateId: string,
+    input: {
+      evaluatedAt: string;
+      nextReviewAt: string;
+      conclusion: WorkFitnessConclusion;
+      functionalRestrictions?: string;
+      pregnancyPuerperiumProtection?: boolean;
+      clinicalJustification?: string;
+      operationId?: string;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    evaluation?: WorkFitnessEvaluationRecord;
+    healthRecord?: HealthRecord;
+    inmate?: Inmate;
+  } {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Sigilo Clínico: Apenas HEALTH_SPECIALIST avalia aptidão laboral.' };
+    }
+    const inmate = this.inmates.find((i) => i.inmateId === inmateId);
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    if (!canUserScopeHealthRecord(user, inmate.provinceId, inmate.establishmentId)) {
+      return { success: false, message: 'Sem jurisdição sanitária nesta unidade prisional.' };
+    }
+    const validation = validateWorkFitnessPayload({
+      ...input,
+      inmateGender: inmate.profile.gender
+    });
+    if (!validation.valid) {
+      return { success: false, message: validation.message || 'Avaliação de aptidão inválida.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const recordId = `hrwf-${Date.now()}`;
+    const evaluatedAt = input.evaluatedAt.trim().slice(0, 10);
+    const nextReviewAt = input.nextReviewAt.trim().slice(0, 10);
+    const cleanRestrictions = input.functionalRestrictions?.trim() || undefined;
+    const cleanJustification = input.clinicalJustification?.trim() || undefined;
+    const existingWf = (this.healthRecordsByInmate[inmateId] || []).filter(
+      (r) => r.recordKind === 'WORK_FITNESS'
+    );
+    const historyCount = existingWf.length + 1;
+
+    const evaluation: WorkFitnessEvaluationRecord = {
+      id: recordId,
+      furId: inmate.inmateId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      establishmentId: inmate.establishmentId,
+      evaluatedAt,
+      nextReviewAt,
+      conclusion: input.conclusion,
+      ...(cleanRestrictions ? { functionalRestrictions: cleanRestrictions } : {}),
+      ...(input.pregnancyPuerperiumProtection ? { pregnancyPuerperiumProtection: true } : {}),
+      ...(cleanJustification ? { clinicalJustification: cleanJustification } : {}),
+      recordedByUid: user.uid,
+      recordedByName: user.profile.fullName,
+      recordedAt: nowIso,
+      version: historyCount,
+      ...(input.operationId ? { operationId: input.operationId } : {})
+    };
+
+    const healthRecord: HealthRecord = {
+      recordId,
+      recordKind: 'WORK_FITNESS',
+      inmateId: inmate.inmateId,
+      provinceId: inmate.provinceId,
+      establishmentId: inmate.establishmentId,
+      clinicalDiagnosis: `Aptidão Trabalho Prisional: ${input.conclusion}`,
+      chronicDiseases: [],
+      prescribedMedication: [],
+      mentalHealthNotes: input.pregnancyPuerperiumProtection
+        ? 'Proteção legal Art. 60.º Lei 8/08 aplicada em sigilo clínico'
+        : 'Avaliação médico-laboral',
+      clinicalObservations: cleanJustification || cleanRestrictions || 'Sem observações adicionais',
+      triageOutcome: inmate.healthAlerts?.infectiousRisk ? 'ISOLAMENTO_SANITARIO' : 'APTO_COMUM',
+      recordedByUid: user.uid,
+      recordedByName: user.profile.fullName,
+      recordedAt: nowIso,
+      workFitnessData: evaluation
+    };
+
+    const projection: WorkFitnessProjection = {
+      status: input.conclusion,
+      ...(cleanRestrictions ? { functionalRestrictions: cleanRestrictions } : {}),
+      evaluatedAt,
+      nextReviewAt,
+      evaluatedByRole: 'HEALTH_SPECIALIST',
+      updatedAt: nowIso,
+      historyCount
+    };
+
+    const prevAlerts = inmate.healthAlerts || {
+      hasActiveAlerts: false,
+      infectiousRisk: false,
+      suicideRisk: false,
+      mobilityRestricted: false,
+      allergyFlags: [],
+      dietFlags: []
+    };
+    const updatedInmate: Inmate = {
+      ...inmate,
+      healthAlerts: {
+        ...prevAlerts,
+        workFitness: projection
+      },
+      version: (inmate.version || 1) + 1,
+      updatedAt: nowIso,
+      updatedBy: user.profile.fullName
+    };
+
+    this.workFitnessEvaluations.unshift(evaluation);
+    this.healthRecordsByInmate[inmateId] = [
+      healthRecord,
+      ...(this.healthRecordsByInmate[inmateId] || [])
+    ];
+    this.persistOfflineInmateUpdate(updatedInmate);
+    this.notify();
+    return {
+      success: true,
+      message: `Aptidão laboral (${input.conclusion}) registada para ${inmate.profile.fullName}.`,
+      evaluation,
+      healthRecord,
+      inmate: updatedInmate
+    };
+  }
+
+  getPriorityFollowUps(
+    user: PnapUser,
+    provinceId?: ProvinceId,
+    furId?: string
+  ): PriorityClinicalFollowUp[] {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
+    const fromRecords = Object.values(this.healthRecordsByInmate)
+      .flat()
+      .filter((r) => r.recordKind === 'PRIORITY_FOLLOWUP' && r.priorityFollowUpData)
+      .map((r) => r.priorityFollowUpData!);
+    const merged = new Map<string, PriorityClinicalFollowUp>();
+    [...this.priorityFollowUps, ...fromRecords].forEach((pf) => merged.set(pf.id, pf));
+    return Array.from(merged.values())
+      .filter(
+        (pf) =>
+          (!furId || pf.furId === furId) &&
+          canUserScopeHealthRecord(user, pf.provinceId, pf.establishmentId, provinceId)
+      )
+      .sort((a, b) => (b.updatedAt || b.recordedAt).localeCompare(a.updatedAt || a.recordedAt));
+  }
+
+  upsertLivePriorityFollowUp(followUp: PriorityClinicalFollowUp, healthRecord?: HealthRecord): void {
+    const idx = this.priorityFollowUps.findIndex((p) => p.id === followUp.id);
+    if (idx >= 0) this.priorityFollowUps[idx] = followUp;
+    else this.priorityFollowUps.unshift(followUp);
+    if (healthRecord) {
+      const existing = this.healthRecordsByInmate[followUp.furId] || [];
+      this.healthRecordsByInmate[followUp.furId] = [
+        healthRecord,
+        ...existing.filter((r) => r.recordId !== healthRecord.recordId)
+      ];
+    }
+    this.notify();
+  }
+
+  upsertPriorityFollowUpOffline(
+    user: PnapUser,
+    inmateId: string,
+    input: {
+      followUpId?: string;
+      category: PriorityFollowUpCategory;
+      priority: PriorityFollowUpLevel;
+      nextEvaluationAt: string;
+      referral?: string;
+      status?: PriorityFollowUpStatus;
+      clinicalNotes?: string;
+      operationId?: string;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    followUp?: PriorityClinicalFollowUp;
+    healthRecord?: HealthRecord;
+  } {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Sigilo Clínico: Apenas HEALTH_SPECIALIST gere acompanhamento prioritário.' };
+    }
+    const inmate = this.inmates.find((i) => i.inmateId === inmateId);
+    if (!inmate) return { success: false, message: 'FUR não encontrada.' };
+    if (!canUserScopeHealthRecord(user, inmate.provinceId, inmate.establishmentId)) {
+      return { success: false, message: 'Sem jurisdição sanitária nesta unidade prisional.' };
+    }
+    const validation = validatePriorityFollowUpPayload({
+      ...input,
+      inmateGender: inmate.profile.gender
+    });
+    if (!validation.valid) {
+      return { success: false, message: validation.message || 'Dados inválidos.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = input.followUpId?.trim() || `hrpf-${Date.now()}`;
+    const existing = this.priorityFollowUps.find((p) => p.id === id);
+    const status: PriorityFollowUpStatus = input.status || existing?.status || 'ATIVO';
+    const nextEvaluationAt = input.nextEvaluationAt.trim().slice(0, 10);
+    const referral = input.referral?.trim() || undefined;
+    const clinicalNotes = input.clinicalNotes?.trim() || undefined;
+
+    const historyEntry: PriorityClinicalFollowUpHistoryEntry = {
+      at: nowIso,
+      recordedByUid: user.uid,
+      recordedByName: user.profile.fullName,
+      priority: input.priority,
+      status,
+      nextEvaluationAt,
+      ...(referral ? { referral } : {}),
+      ...(clinicalNotes ? { clinicalNotes } : {})
+    };
+
+    const followUp: PriorityClinicalFollowUp = {
+      id,
+      furId: inmate.inmateId,
+      matricula: inmate.profile.matricula,
+      inmateName: inmate.profile.fullName,
+      provinceId: inmate.provinceId,
+      establishmentId: inmate.establishmentId,
+      category: input.category,
+      priority: input.priority,
+      status,
+      nextEvaluationAt,
+      ...(referral ? { referral } : {}),
+      ...(clinicalNotes ? { clinicalNotes } : {}),
+      distinctFromExternalHospitalization: true,
+      history: [historyEntry, ...(existing?.history || [])].slice(0, 40),
+      recordedByUid: existing?.recordedByUid || user.uid,
+      recordedByName: existing?.recordedByName || user.profile.fullName,
+      recordedAt: existing?.recordedAt || nowIso,
+      updatedAt: nowIso,
+      version: (existing?.version || 0) + 1,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {}),
+      processedOperationIds: buildBoundedOperationIds(existing?.processedOperationIds, input.operationId)
+    };
+
+    const healthRecord: HealthRecord = {
+      recordId: id,
+      recordKind: 'PRIORITY_FOLLOWUP',
+      inmateId: inmate.inmateId,
+      provinceId: inmate.provinceId,
+      establishmentId: inmate.establishmentId,
+      clinicalDiagnosis: `Acompanhamento Clínico Prioritário (${input.category})`,
+      chronicDiseases: [],
+      prescribedMedication: [],
+      mentalHealthNotes:
+        input.category === 'PSIQUIATRICO'
+          ? 'Acompanhamento psiquiátrico interno (Dec. Exec. 225/19)'
+          : `Grupo prioritário: ${input.category}`,
+      clinicalObservations: clinicalNotes || referral || 'Seguimento clínico prioritário',
+      triageOutcome: inmate.healthAlerts?.infectiousRisk ? 'ISOLAMENTO_SANITARIO' : 'APTO_COMUM',
+      recordedByUid: user.uid,
+      recordedByName: user.profile.fullName,
+      recordedAt: nowIso,
+      priorityFollowUpData: followUp
+    };
+
+    const pfIdx = this.priorityFollowUps.findIndex((p) => p.id === id);
+    if (pfIdx >= 0) this.priorityFollowUps[pfIdx] = followUp;
+    else this.priorityFollowUps.unshift(followUp);
+
+    const hrList = this.healthRecordsByInmate[inmateId] || [];
+    this.healthRecordsByInmate[inmateId] = [
+      healthRecord,
+      ...hrList.filter((r) => r.recordId !== id)
+    ];
+    this.notify();
+    return {
+      success: true,
+      message: `Acompanhamento prioritário registado para ${inmate.profile.fullName}.`,
+      followUp,
+      healthRecord
+    };
+  }
+
+  syncLiveSanitaryInspections(inspections: SanitaryInspectionRecord[]): void {
+    this.sanitaryInspectionsCache = sanitizeSanitaryInspectionsList(inspections);
+    this.notify();
+  }
+
+  upsertLiveSanitaryInspection(inspection: SanitaryInspectionRecord): void {
+    const idx = this.sanitaryInspectionsCache.findIndex((i) => i.id === inspection.id);
+    if (idx >= 0) this.sanitaryInspectionsCache[idx] = inspection;
+    else this.sanitaryInspectionsCache.unshift(inspection);
+    this.sanitaryInspectionsCache = sanitizeSanitaryInspectionsList(this.sanitaryInspectionsCache);
+    this.notify();
+  }
+
+  getSanitaryInspections(user: PnapUser, provinceId?: ProvinceId): SanitaryInspectionRecord[] {
+    const role = user.assignments.role;
+    const allowedRoles = [
+      'HEALTH_SPECIALIST',
+      'ESTABLISHMENT_DIRECTOR',
+      'PROVINCIAL_COMMAND',
+      'CENTRAL_ADMIN',
+      'AUDITOR_INSPECTOR'
+    ];
+    if (!allowedRoles.includes(role)) return [];
+    const fromEstablishments = Object.values(this.establishments)
+      .flat()
+      .flatMap((e) => e.sanitaryInspections || []);
+    const merged = new Map<string, SanitaryInspectionRecord>();
+    [...fromEstablishments, ...this.sanitaryInspectionsCache].forEach((ins) => merged.set(ins.id, ins));
+    return sanitizeSanitaryInspectionsList(
+      Array.from(merged.values()).filter((ins) =>
+        canUserScopeHealthRecord(user, ins.provinceId, ins.establishmentId, provinceId)
+      )
+    );
+  }
+
+  createSanitaryInspectionOffline(
+    user: PnapUser,
+    establishmentId: string,
+    input: {
+      inspectedAt: string;
+      unitOrLocation: string;
+      checklist: SanitaryInspectionChecklist;
+      constatacoes: string;
+      recomendacoesDiretor: string;
+      medidasCorretivas: string;
+      prazoCumprimento: string;
+      status?: 'PENDENTE_RECOMENDACOES' | 'CONCLUIDA';
+      operationId?: string;
+    }
+  ): { success: boolean; message: string; inspection?: SanitaryInspectionRecord } {
+    if (user.assignments.role !== 'HEALTH_SPECIALIST') {
+      return { success: false, message: 'Apenas HEALTH_SPECIALIST regista inspeções sanitárias.' };
+    }
+    const est = Object.values(this.establishments)
+      .flat()
+      .find((e) => e.establishmentId === establishmentId);
+    const provinceId = est?.provinceId || (user.assignments.assignedProvinceId as ProvinceId);
+    if (!canUserScopeHealthRecord(user, provinceId, establishmentId)) {
+      return { success: false, message: 'Sem jurisdição sanitária nesta unidade.' };
+    }
+    const validation = validateSanitaryInspectionPayload(input);
+    if (!validation.valid) {
+      return { success: false, message: validation.message || 'Dados inválidos.' };
+    }
+    const nowIso = new Date().toISOString();
+    const id = `saninsp-${Date.now()}`;
+    const hasNonConforme = Object.values(input.checklist).some((e) => e.status !== 'CONFORME');
+    const resolvedStatus: SanitaryInspectionRecord['status'] =
+      input.status || (hasNonConforme ? 'PENDENTE_RECOMENDACOES' : 'CONCLUIDA');
+
+    const inspection: SanitaryInspectionRecord = {
+      id,
+      reportNumber: `INSP-SAN-${nowIso.slice(0, 4)}-${String(Date.now()).slice(-5)}`,
+      provinceId,
+      establishmentId,
+      establishmentName: est?.name || establishmentId,
+      inspectedAt: input.inspectedAt.trim(),
+      unitOrLocation: input.unitOrLocation.trim(),
+      inspectorUid: user.uid,
+      inspectorName: user.profile.fullName,
+      checklist: input.checklist,
+      constatacoes: input.constatacoes.trim(),
+      recomendacoesDiretor: input.recomendacoesDiretor.trim(),
+      medidasCorretivas: input.medidasCorretivas.trim(),
+      prazoCumprimento: input.prazoCumprimento.trim().slice(0, 10),
+      status: resolvedStatus,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      version: 1,
+      ...(input.operationId
+        ? { operationId: input.operationId, processedOperationIds: [input.operationId] }
+        : {})
+    };
+
+    if (est) {
+      est.sanitaryInspections = [inspection, ...(est.sanitaryInspections || [])].slice(0, 200);
+    }
+    this.upsertLiveSanitaryInspection(inspection);
+    return {
+      success: true,
+      message: `Inspeção sanitária ${inspection.reportNumber} registada (${resolvedStatus}).`,
+      inspection
+    };
+  }
+
+  updateSanitaryInspectionOffline(
+    user: PnapUser,
+    establishmentId: string,
+    inspectionId: string,
+    input: {
+      status?: 'PENDENTE_RECOMENDACOES' | 'CONCLUIDA';
+      medidasCorretivas?: string;
+      recomendacoesDiretor?: string;
+      prazoCumprimento?: string;
+      directorResponseNote?: string;
+      operationId?: string;
+    }
+  ): { success: boolean; message: string; inspection?: SanitaryInspectionRecord } {
+    const existing = this.getSanitaryInspections(user).find(
+      (i) => i.id === inspectionId && i.establishmentId === establishmentId
+    );
+    if (!existing) return { success: false, message: 'Inspeção sanitária não encontrada.' };
+    const isClinician = user.assignments.role === 'HEALTH_SPECIALIST';
+    const isDirector = user.assignments.role === 'ESTABLISHMENT_DIRECTOR';
+    if (!isClinician && !isDirector) {
+      return { success: false, message: 'Sem permissão para atualizar inspeção sanitária.' };
+    }
+    const nowIso = new Date().toISOString();
+    const updated: SanitaryInspectionRecord = {
+      ...existing,
+      ...(isClinician && input.status
+        ? {
+            status: input.status,
+            ...(input.status === 'CONCLUIDA'
+              ? { concludedAt: nowIso, concludedByName: user.profile.fullName }
+              : {})
+          }
+        : {}),
+      ...(isClinician && input.medidasCorretivas?.trim()
+        ? { medidasCorretivas: input.medidasCorretivas.trim() }
+        : {}),
+      ...(isClinician && input.recomendacoesDiretor?.trim()
+        ? { recomendacoesDiretor: input.recomendacoesDiretor.trim() }
+        : {}),
+      ...(isClinician && input.prazoCumprimento?.trim()
+        ? { prazoCumprimento: input.prazoCumprimento.trim().slice(0, 10) }
+        : {}),
+      ...(input.directorResponseNote?.trim()
+        ? {
+            directorResponseNote: input.directorResponseNote.trim(),
+            directorRespondedAt: nowIso,
+            directorRespondedByName: user.profile.fullName
+          }
+        : {}),
+      updatedAt: nowIso,
+      version: (existing.version || 1) + 1
+    };
+    const est = Object.values(this.establishments)
+      .flat()
+      .find((e) => e.establishmentId === establishmentId);
+    if (est && Array.isArray(est.sanitaryInspections)) {
+      est.sanitaryInspections = est.sanitaryInspections.map((item) =>
+        item.id === inspectionId ? updated : item
+      );
+    }
+    this.upsertLiveSanitaryInspection(updated);
+    return { success: true, message: `Inspeção ${updated.reportNumber} atualizada.`, inspection: updated };
   }
 
   upsertLiveHealthTriage(triage: TriagemEntradaSaude): void {

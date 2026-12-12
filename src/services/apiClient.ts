@@ -31,6 +31,7 @@ import type {
   HealthAlertSummary,
   HealthOperationalCounters,
   HealthRecord,
+  HealthWorkspaceInmateSummary,
   Inmate,
   InmateIncident,
   InmatePrecheckResult,
@@ -63,6 +64,10 @@ import type {
   PnapUser,
   Prescricao,
   PreventiveSuspensionInterval,
+  PriorityClinicalFollowUp,
+  PriorityFollowUpCategory,
+  PriorityFollowUpLevel,
+  PriorityFollowUpStatus,
   PrisonRegime,
   ProcessMilestoneTarget,
   ProcessoDisciplinar,
@@ -77,6 +82,8 @@ import type {
   RehabilitationCrimeFamilyBucket,
   RehabilitationWorkspaceKpis,
   ReleaseRecord,
+  SanitaryInspectionChecklist,
+  SanitaryInspectionRecord,
   SentenceLiquidationRecalculation,
   SolicitacaoSaidaMedica,
   TipoAtendimentoClinico,
@@ -92,7 +99,10 @@ import type {
   TransferRouteIncident,
   TriagemEntradaSaude,
   VisitRecord,
-  VisitorRecord
+  VisitorRecord,
+  WorkFitnessConclusion,
+  WorkFitnessEvaluationRecord,
+  WorkFitnessQueueItem
 } from '../types/pnap';
 import type { SearchCategory, SearchCustodyScope } from '../utils/inmateSearch';
 
@@ -1566,6 +1576,8 @@ export async function fetchHealthRecordsViaApi(inmateId: string) {
     inmateId: string;
     records: HealthRecord[];
     healthAlerts?: HealthAlertSummary;
+    workFitnessRecords?: WorkFitnessEvaluationRecord[];
+    priorityFollowUps?: PriorityClinicalFollowUp[];
   }>(`/api/pnap/inmates/${inmateId}/health-records`);
 }
 
@@ -1870,6 +1882,26 @@ export async function registerInmateVisitViaApi(
   });
 }
 
+export async function registerInmateVisitExitViaApi(
+  inmateId: string,
+  visitId: string,
+  payload?: { operationId?: string; notes?: string }
+) {
+  return apiRequest<{
+    success: boolean;
+    idempotentReplay?: boolean;
+    visit: VisitRecord;
+    embeddedVisit: InmateVisit;
+    inmate: Inmate;
+  }>(
+    `/api/pnap/inmates/${encodeURIComponent(inmateId)}/visits/${encodeURIComponent(visitId)}/exit`,
+    {
+      method: 'POST',
+      body: payload || {}
+    }
+  );
+}
+
 export async function fetchVisitorsViaApi(inmateId?: string) {
   const qs = inmateId ? `?inmateId=${encodeURIComponent(inmateId)}` : '';
   return apiRequest<{ visitors: VisitorRecord[] }>(`/api/pnap/visitors${qs}`);
@@ -2099,6 +2131,11 @@ export interface HealthWorkspaceApiResponse {
   saidasMedicas: SolicitacaoSaidaMedica[];
   pendingDeaths: ReleaseRecord[];
   counters: HealthOperationalCounters;
+  workFitnessQueue?: WorkFitnessQueueItem[];
+  workFitnessEvaluations?: WorkFitnessEvaluationRecord[];
+  priorityFollowUps?: PriorityClinicalFollowUp[];
+  sanitaryInspections?: SanitaryInspectionRecord[];
+  inmateClinicalSummaries?: HealthWorkspaceInmateSummary[];
 }
 
 export async function fetchHealthWorkspaceViaApi(provinceId?: ProvinceId) {
@@ -2226,6 +2263,111 @@ export async function registerHealthDeathCertificateViaApi(payload: {
     method: 'POST',
     body: payload
   });
+}
+
+export async function recordWorkFitnessEvaluationViaApi(
+  inmateId: string,
+  payload: {
+    evaluatedAt: string;
+    nextReviewAt: string;
+    conclusion: WorkFitnessConclusion;
+    functionalRestrictions?: string;
+    pregnancyPuerperiumProtection?: boolean;
+    clinicalJustification?: string;
+    expectedVersion?: number;
+    operationId?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    evaluation: WorkFitnessEvaluationRecord;
+    healthRecord: HealthRecord;
+    inmate: Inmate;
+    idempotentReplay?: boolean;
+  }>(`/api/pnap/health/work-fitness/${encodeURIComponent(inmateId)}`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function upsertPriorityFollowUpViaApi(
+  inmateId: string,
+  payload: {
+    followUpId?: string;
+    category: PriorityFollowUpCategory;
+    priority: PriorityFollowUpLevel;
+    nextEvaluationAt: string;
+    referral?: string;
+    status?: PriorityFollowUpStatus;
+    clinicalNotes?: string;
+    expectedVersion?: number;
+    operationId?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    followUp: PriorityClinicalFollowUp;
+    healthRecord: HealthRecord;
+    idempotentReplay?: boolean;
+  }>(`/api/pnap/health/priority-followups/${encodeURIComponent(inmateId)}`, {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function fetchSanitaryInspectionsViaApi(provinceId?: ProvinceId) {
+  const qs = provinceId ? `?provinceId=${encodeURIComponent(provinceId)}` : '';
+  return apiRequest<{ inspections: SanitaryInspectionRecord[] }>(
+    `/api/pnap/health/sanitary-inspections${qs}`
+  );
+}
+
+export async function createSanitaryInspectionViaApi(payload: {
+  establishmentId?: string;
+  inspectedAt: string;
+  unitOrLocation: string;
+  checklist: SanitaryInspectionChecklist;
+  constatacoes: string;
+  recomendacoesDiretor: string;
+  medidasCorretivas: string;
+  prazoCumprimento: string;
+  status?: 'PENDENTE_RECOMENDACOES' | 'CONCLUIDA';
+  operationId?: string;
+}) {
+  return apiRequest<{
+    success: boolean;
+    inspection: SanitaryInspectionRecord;
+    idempotentReplay?: boolean;
+  }>('/api/pnap/health/sanitary-inspections', {
+    method: 'POST',
+    body: payload
+  });
+}
+
+export async function updateSanitaryInspectionViaApi(
+  establishmentId: string,
+  inspectionId: string,
+  payload: {
+    status?: 'PENDENTE_RECOMENDACOES' | 'CONCLUIDA';
+    medidasCorretivas?: string;
+    recomendacoesDiretor?: string;
+    prazoCumprimento?: string;
+    directorResponseNote?: string;
+    expectedVersion?: number;
+    operationId?: string;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    inspection: SanitaryInspectionRecord;
+    idempotentReplay?: boolean;
+  }>(
+    `/api/pnap/health/sanitary-inspections/${encodeURIComponent(establishmentId)}/${encodeURIComponent(inspectionId)}`,
+    {
+      method: 'PATCH',
+      body: payload
+    }
+  );
 }
 
 // --- MÓDULO REABILITAÇÃO INTEGRADO NA FUR ---

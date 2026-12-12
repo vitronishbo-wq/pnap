@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
-import type { Firestore } from 'firebase-admin/firestore';
+import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import { pathToFileURL } from 'node:url';
 import type {
   AdmissionIntakeProperty,
@@ -15,6 +15,7 @@ import type {
   ExternalConductionRecord,
   ExternalConductionType,
   ExternalConductionVehicle,
+  HealthRecord,
   Inmate,
   IsolationHealthTask,
   JudicialProcess,
@@ -29,11 +30,13 @@ import type {
   PlanoIndividualReabilitacao,
   PnapCatalog,
   PnapUser,
+  PriorityClinicalFollowUp,
   ProcessoDisciplinar,
   ProvinceId,
   ProvinceStatistics,
   RegistoTrabalhoOficina,
   ReleaseRecord,
+  SanitaryInspectionRecord,
   SolicitacaoSaidaMedica,
   TransferModality,
   TransferRecord,
@@ -168,6 +171,7 @@ import {
   completeTriagemEntradaSaudeTransactional,
   createAtendimentoClinicoTransactional,
   createDisciplinaryCaseTransactional,
+  createSanitaryInspectionTransactional,
   createSolicitacaoSaidaMedicaTransactional,
   decideDisciplinaryCaseTransactional,
   dispensePrescricaoFarmaciaTransactional,
@@ -177,20 +181,25 @@ import {
   getRehabilitationWorkspaceDataQuery,
   instructDisciplinaryCaseTransactional,
   listHealthRecords,
+  listSanitaryInspectionsQuery,
   listVisitorsFromFurs,
   listVisitsFromFurs,
   recordClinicalEvaluationTransactional,
   recordIsolationHealthTaskTransactional,
+  recordWorkFitnessEvaluationTransactional,
   redactInmateClinicalData,
   registerIncidentAndSanctionTransactional,
   registerJudicialCommunicationTransactional,
   registerVisitCheckInTransactional,
+  registerVisitExitTransactional,
   registerVisitorTransactional,
   startDisciplinaryExecutionTransactional,
   updateJudicialCommunicationStatusTransactional,
   updateRehabilitationTransactional,
+  updateSanitaryInspectionTransactional,
   updateVisitorStatusTransactional,
   upsertCatalogTransactional,
+  upsertPriorityClinicalFollowUpTransactional,
   upsertRehabEducationTransactional,
   upsertRehabOpinionTransactional,
   upsertRehabPlanTransactional,
@@ -4597,7 +4606,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         rehabPlansSnap,
         rehabEduSnap,
         rehabWorkSnap,
-        rehabOpSnap
+        rehabOpSnap,
+        estSnap
       ] = await Promise.all([
         scopedProvince
           ? db.collection('pnap_inmates').where('provinceId', '==', scopedProvince).get()
@@ -4651,7 +4661,10 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           ? scopedProvince
             ? db.collection('pnap_rehab_opinions').where('provinceId', '==', scopedProvince).get()
             : db.collection('pnap_rehab_opinions').get()
-          : Promise.resolve(null)
+          : Promise.resolve(null),
+        scopedProvince
+          ? db.collection('pnap_establishments').where('provinceId', '==', scopedProvince).get()
+          : db.collection('pnap_establishments').get()
       ]);
 
       const inmates = inmatesSnap.docs.map((d) => d.data() as Inmate);
@@ -4679,6 +4692,9 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       const rehabOpinions = rehabOpSnap
         ? rehabOpSnap.docs.map((d) => d.data() as ParecerReabilitacao)
         : [];
+      const sanitaryInspections: SanitaryInspectionRecord[] = estSnap.docs.flatMap(
+        (d) => ((d.data() as EstablishmentProfile).sanitaryInspections || [])
+      );
 
       const acksByEventId: Record<string, OperationalEventAck> = {};
       acksSnap.docs.forEach((doc) => {
@@ -4689,6 +4705,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       });
 
       const processesByInmateId: Record<string, JudicialProcess[]> = {};
+      const priorityFollowUps: PriorityClinicalFollowUp[] = [];
       if (user.assignments.role !== 'HEALTH_SPECIALIST') {
         const activeInmates = inmates
           .filter(
@@ -4716,6 +4733,36 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             }
           })
         );
+      } else {
+        const unitInmates = inmates
+          .filter(
+            (i) =>
+              !i.isTerminalClosure &&
+              i.currentStatus !== 'LIBERTADO' &&
+              i.currentStatus !== 'FALECIDO' &&
+              canAccessClinicalRecords(user, i.provinceId, i.establishmentId)
+          )
+          .slice(0, 120);
+        await Promise.all(
+          unitInmates.map(async (inm) => {
+            try {
+              const hrSnap = await db
+                .collection('pnap_inmates')
+                .doc(inm.inmateId)
+                .collection('health_records')
+                .where('recordKind', '==', 'PRIORITY_FOLLOWUP')
+                .get();
+              hrSnap.docs.forEach((doc) => {
+                const rec = doc.data() as HealthRecord;
+                if (rec.priorityFollowUpData) {
+                  priorityFollowUps.push(rec.priorityFollowUpData);
+                }
+              });
+            } catch {
+              // ignora se subcoleção vazia
+            }
+          })
+        );
       }
 
       const aggregated = buildOperationalAgendaEvents({
@@ -4728,6 +4775,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         isolationHealthTasks,
         healthTriages,
         healthExitRequests,
+        priorityFollowUps,
+        sanitaryInspections,
         admissions,
         rehabPlans,
         rehabEducations,
@@ -5291,6 +5340,241 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar certidão médica de óbito.');
+      }
+    }
+  );
+
+  // Aptidão Física e Mental para o Trabalho Prisional (Art. 57.º/1/c e Art. 60.º/1-3 Lei 8/08)
+  app.post(
+    '/api/pnap/health/work-fitness/:inmateId',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      try {
+        const db = deps.getDb();
+        const inmSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inm = inmSnap.data() as Inmate;
+        if (!canAccessClinicalRecords(user, inm.provinceId, inm.establishmentId)) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_WORK_FITNESS_WRITE',
+            `pnap/health/work-fitness/${inmateId}`,
+            `Sigilo Clínico: perfil ${user.assignments.role} impedido de avaliar aptidão laboral.`
+          );
+          res.status(403).json({
+            error: 'CLINICAL_SECRECY_VIOLATION',
+            message: 'Sigilo Clínico: Apenas HEALTH_SPECIALIST da unidade regista aptidão laboral.'
+          });
+          return;
+        }
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await recordWorkFitnessEvaluationTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          { ...(req.body || {}), expectedVersion }
+        );
+        res.status(result.idempotentReplay ? 200 : 201).json({
+          success: true,
+          evaluation: result.evaluation,
+          healthRecord: result.healthRecord,
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
+          idempotentReplay: result.idempotentReplay
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar avaliação de aptidão para o trabalho prisional.');
+      }
+    }
+  );
+
+  // Acompanhamento Clínico Prioritário (Grupos Vulneráveis — estritamente HEALTH_SPECIALIST)
+  app.post(
+    '/api/pnap/health/priority-followups/:inmateId',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const inmateId = String(req.params.inmateId || '').trim();
+      try {
+        const db = deps.getDb();
+        const inmSnap = await db.collection('pnap_inmates').doc(inmateId).get();
+        if (!inmSnap.exists) {
+          res.status(404).json({ error: 'INMATE_NOT_FOUND', message: 'FUR não encontrada.' });
+          return;
+        }
+        const inm = inmSnap.data() as Inmate;
+        if (!canAccessClinicalRecords(user, inm.provinceId, inm.establishmentId)) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_PRIORITY_FOLLOWUP_WRITE',
+            `pnap/health/priority-followups/${inmateId}`,
+            `Sigilo Clínico: perfil ${user.assignments.role} impedido de aceder a acompanhamento prioritário.`
+          );
+          res.status(403).json({
+            error: 'CLINICAL_SECRECY_VIOLATION',
+            message: 'Sigilo Clínico: Apenas HEALTH_SPECIALIST da unidade gere acompanhamento prioritário.'
+          });
+          return;
+        }
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await upsertPriorityClinicalFollowUpTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          inmateId,
+          { ...(req.body || {}), expectedVersion }
+        );
+        res.status(result.idempotentReplay ? 200 : 201).json({
+          success: true,
+          followUp: result.followUp,
+          healthRecord: result.healthRecord,
+          idempotentReplay: result.idempotentReplay
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar acompanhamento clínico prioritário.');
+      }
+    }
+  );
+
+  // Inspeções Sanitárias da Unidade (Art. 57.º/2 Lei 8/08 — reutiliza pnap_establishments/{id}.sanitaryInspections)
+  app.get(
+    '/api/pnap/health/sanitary-inspections',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      try {
+        const filterProvinceId =
+          typeof req.query.provinceId === 'string' && isValidProvinceId(req.query.provinceId)
+            ? (req.query.provinceId as ProvinceId)
+            : undefined;
+        const result = await listSanitaryInspectionsQuery(
+          deps.getDb(),
+          { user, ipAddress: extractClientIp(req) },
+          filterProvinceId
+        );
+        res.status(200).json(result);
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao consultar inspeções sanitárias da unidade.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/pnap/health/sanitary-inspections',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const establishmentId = String(
+        req.body?.establishmentId || user.assignments.assignedEstablishmentId || ''
+      ).trim();
+      if (!establishmentId) {
+        res.status(400).json({
+          error: 'MISSING_ESTABLISHMENT',
+          message: 'Identificação do estabelecimento prisional obrigatória.'
+        });
+        return;
+      }
+      try {
+        const db = deps.getDb();
+        const estSnap = await db.collection('pnap_establishments').doc(establishmentId).get();
+        if (!estSnap.exists) {
+          res.status(404).json({
+            error: 'ESTABLISHMENT_NOT_FOUND',
+            message: 'Estabelecimento prisional não encontrado.'
+          });
+          return;
+        }
+        const est = estSnap.data() as EstablishmentProfile;
+        if (!canAccessClinicalRecords(user, est.provinceId, est.establishmentId)) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_SANITARY_INSPECTION_WRITE',
+            `pnap/establishments/${establishmentId}/sanitaryInspections`,
+            `Perfil ${user.assignments.role} impedido de registar inspeção sanitária.`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN_SANITARY_INSPECTION_WRITE',
+            message: 'Apenas HEALTH_SPECIALIST da unidade regista inspeções sanitárias.'
+          });
+          return;
+        }
+        const result = await createSanitaryInspectionTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          establishmentId,
+          req.body || {}
+        );
+        res.status(result.idempotentReplay ? 200 : 201).json({
+          success: true,
+          inspection: result.inspection,
+          idempotentReplay: result.idempotentReplay
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao registar inspeção sanitária da unidade.');
+      }
+    }
+  );
+
+  app.patch(
+    '/api/pnap/health/sanitary-inspections/:establishmentId/:inspectionId',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const establishmentId = String(req.params.establishmentId || '').trim();
+      const inspectionId = String(req.params.inspectionId || '').trim();
+      try {
+        const db = deps.getDb();
+        const estSnap = await db.collection('pnap_establishments').doc(establishmentId).get();
+        if (!estSnap.exists) {
+          res.status(404).json({
+            error: 'ESTABLISHMENT_NOT_FOUND',
+            message: 'Estabelecimento prisional não encontrado.'
+          });
+          return;
+        }
+        const est = estSnap.data() as EstablishmentProfile;
+        const isUnitClinician = canAccessClinicalRecords(user, est.provinceId, est.establishmentId);
+        const isUnitDirector =
+          user.assignments.role === 'ESTABLISHMENT_DIRECTOR' &&
+          canOperateEstablishment(user, est.provinceId, est.establishmentId);
+        if (!isUnitClinician && !isUnitDirector) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_SANITARY_INSPECTION_UPDATE',
+            `pnap/establishments/${establishmentId}/sanitaryInspections/${inspectionId}`,
+            `Perfil ${user.assignments.role} impedido de atualizar inspeção sanitária.`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN_SANITARY_INSPECTION_UPDATE',
+            message: 'Sem permissão territorial para atualizar esta inspeção sanitária.'
+          });
+          return;
+        }
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+        const result = await updateSanitaryInspectionTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          establishmentId,
+          inspectionId,
+          { ...(req.body || {}), expectedVersion }
+        );
+        res.status(200).json({
+          success: true,
+          inspection: result.inspection,
+          idempotentReplay: result.idempotentReplay
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao atualizar inspeção sanitária.');
       }
     }
   );
@@ -6305,6 +6589,87 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
   app.post('/api/pnap/inmates/:inmateId/visits', requirePnapAuth, handleRegisterVisitOnFur);
   app.post('/api/pnap/visits', requirePnapAuth, handleRegisterVisitOnFur);
 
+  async function handleRegisterVisitExitOnFur(req: AuthenticatedRequest, res: Response) {
+    const user = req.pnapUser!;
+    const visitId = String(req.params.visitId || '').trim();
+    const inmateIdParam = String(req.params.inmateId || req.body?.inmateId || '').trim();
+    if (!visitId) {
+      res.status(400).json({ error: 'MISSING_VISIT_ID', message: 'ID da visita é obrigatório.' });
+      return;
+    }
+    try {
+      const db = deps.getDb();
+      let scopeInmate: Inmate | null = null;
+      if (inmateIdParam) {
+        const snap = await db.collection('pnap_inmates').doc(inmateIdParam).get();
+        if (snap.exists) scopeInmate = snap.data() as Inmate;
+      } else {
+        const provFilter =
+          user.assignments.role === 'CENTRAL_ADMIN'
+            ? null
+            : user.assignments.assignedProvinceId;
+        const snap = provFilter
+          ? await db.collection('pnap_inmates').where('provinceId', '==', provFilter).get()
+          : await db.collection('pnap_inmates').get();
+        for (const doc of snap.docs) {
+          const data = doc.data() as Inmate;
+          if ((data.visits || []).some((v) => v.visitId === visitId)) {
+            scopeInmate = data;
+            break;
+          }
+        }
+        if (!scopeInmate) {
+          const legSnap = await db.collection('pnap_visits').doc(visitId).get();
+          if (legSnap.exists) {
+            const leg = legSnap.data() as VisitRecord;
+            const inmSnap = await db.collection('pnap_inmates').doc(leg.inmateId).get();
+            if (inmSnap.exists) scopeInmate = inmSnap.data() as Inmate;
+          }
+        }
+      }
+
+      if (!scopeInmate) {
+        res.status(404).json({ error: 'VISIT_NOT_FOUND', message: 'Visita ou FUR não encontrada.' });
+        return;
+      }
+
+      if (!canRegisterPhysicalMovement(user, scopeInmate.provinceId, scopeInmate.establishmentId)) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_VISIT_EXIT',
+          `pnap/inmates/${scopeInmate.inmateId}/visits/${visitId}/exit`,
+          'Tentativa não autorizada de registo de saída de visita na portaria.'
+        );
+        res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência de Portaria/Controlo.' });
+        return;
+      }
+
+      const result = await registerVisitExitTransactional(
+        db,
+        { user, ipAddress: extractClientIp(req) },
+        {
+          inmateId: scopeInmate.inmateId,
+          visitId,
+          operationId: typeof req.body?.operationId === 'string' ? req.body.operationId : undefined,
+          notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined
+        }
+      );
+      res.status(200).json({
+        success: true,
+        idempotentReplay: Boolean(result.idempotentReplay),
+        visit: result.visit,
+        embeddedVisit: result.embeddedVisit,
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
+      });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao registar saída de visitante.');
+    }
+  }
+
+  app.post('/api/pnap/inmates/:inmateId/visits/:visitId/exit', requirePnapAuth, handleRegisterVisitExitOnFur);
+  app.post('/api/pnap/visits/:visitId/exit', requirePnapAuth, handleRegisterVisitExitOnFur);
+
   // --- CATÁLOGOS DINÂMICOS CONFIGURÁVEIS ---
   app.get('/api/pnap/catalogs', requirePnapAuth, async (_req: AuthenticatedRequest, res) => {
     try {
@@ -6487,6 +6852,78 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
   return app;
 }
 
+const INITIAL_CENTRAL_ADMIN_UID = 'uDz6c9H0ZFdDRpR6qljJPDgonAv1';
+const INITIAL_CENTRAL_ADMIN_EMAIL = '3silajaneiro@gmail.com';
+
+export async function ensureInitialCentralAdminBootstrapped(dbOverride?: Firestore): Promise<{
+  skipped?: boolean;
+  userCreated: boolean;
+  adminCreated: boolean;
+  error?: string;
+}> {
+  try {
+    if (!dbOverride && !getFirebaseAdminEnvStatus().configured) {
+      console.info(
+        '[PNAP Bootstrap] Credenciais Firebase Admin ausentes neste ambiente; bootstrap administrativo ignorado.'
+      );
+      return { skipped: true, userCreated: false, adminCreated: false };
+    }
+
+    const db = dbOverride ?? getFirebaseAdminServices().db;
+    const userRef = db.collection('pnap_users').doc(INITIAL_CENTRAL_ADMIN_UID);
+    const adminRef = db.collection('pnap_admins').doc(INITIAL_CENTRAL_ADMIN_UID);
+
+    const [userSnap, adminSnap] = await Promise.all([userRef.get(), adminRef.get()]);
+
+    let userCreated = false;
+    let adminCreated = false;
+
+    if (!userSnap.exists) {
+      const initialUserDoc: PnapUser = {
+        uid: INITIAL_CENTRAL_ADMIN_UID,
+        profile: {
+          uid: INITIAL_CENTRAL_ADMIN_UID,
+          fullName: 'Administrador Central PNAP',
+          email: INITIAL_CENTRAL_ADMIN_EMAIL,
+          status: 'active',
+          badgeNumber: 'PNAP-ADMIN',
+          rank: 'Direção Geral',
+          phone: ''
+        },
+        assignments: {
+          role: 'CENTRAL_ADMIN',
+          assignedProvinceId: 'all',
+          permissions: []
+        }
+      };
+      await userRef.set(initialUserDoc);
+      userCreated = true;
+    }
+
+    if (!adminSnap.exists) {
+      await adminRef.set({
+        uid: INITIAL_CENTRAL_ADMIN_UID,
+        email: INITIAL_CENTRAL_ADMIN_EMAIL,
+        role: 'CENTRAL_ADMIN',
+        createdAt: FieldValue.serverTimestamp()
+      });
+      adminCreated = true;
+    }
+
+    if (userCreated || adminCreated) {
+      console.log(
+        `[PNAP Bootstrap] Administrador central inicial provisionado (pnap_users=${userCreated ? 'criado' : 'existente'}, pnap_admins=${adminCreated ? 'criado' : 'existente'}).`
+      );
+    }
+
+    return { userCreated, adminCreated };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'BOOTSTRAP_FAILED';
+    console.warn(`[PNAP Bootstrap] Não foi possível executar bootstrap administrativo: ${reason}`);
+    return { userCreated: false, adminCreated: false, error: reason };
+  }
+}
+
 const isMainModule =
   typeof process.argv[1] === 'string' &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
@@ -6496,6 +6933,7 @@ if (isMainModule) {
   const app = createApp();
   app.listen(port, '0.0.0.0', () => {
     console.log(`[PNAP API] Servidor Express ativo na porta ${port} (RDPA 2024 · 21 Províncias)`);
+    void ensureInitialCentralAdminBootstrapped();
   });
 }
 

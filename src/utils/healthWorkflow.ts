@@ -4,14 +4,26 @@ import type {
   ExternalConductionRecord,
   HealthOperationalCounters,
   HealthRecord,
+  HealthWorkspaceInmateSummary,
   Inmate,
   IsolationHealthTask,
+  PlanoIndividualReabilitacao,
   PnapUser,
   Prescricao,
+  PriorityClinicalFollowUp,
+  PriorityFollowUpCategory,
+  PriorityFollowUpLevel,
+  PriorityFollowUpStatus,
   ProvinceId,
+  RegistoTrabalhoOficina,
+  SanitaryInspectionChecklist,
+  SanitaryInspectionRecord,
   SolicitacaoSaidaMedica,
-  TriagemEntradaSaude
+  TriagemEntradaSaude,
+  WorkFitnessConclusion,
+  WorkFitnessQueueItem
 } from '../types/pnap';
+import { detectClinicalConfidentialityViolation } from './clinicalConfidentiality';
 
 export const CLINICAL_ALLOWED_ROLE = 'HEALTH_SPECIALIST' as const;
 
@@ -37,6 +49,46 @@ export const SAIDA_MEDICA_ESTADO_LABELS: Record<SolicitacaoSaidaMedica['estado']
   CONCLUIDA: 'Concluída',
   CANCELADA: 'Cancelada'
 };
+
+export const WORK_FITNESS_CONCLUSION_LABELS: Record<WorkFitnessConclusion | 'PENDENTE', string> = {
+  PENDENTE: 'Avaliação Pendente',
+  APTO: 'Apto para Trabalho',
+  APTO_COM_RESTRICOES: 'Apto com Restrições Funcionais',
+  INAPTO_TEMPORARIO: 'Inapto Temporário'
+};
+
+export const PRIORITY_FOLLOWUP_CATEGORY_LABELS: Record<PriorityFollowUpCategory, string> = {
+  GRAVIDA: 'Grávida',
+  PUERPERA: 'Puérpera',
+  LACTANTE: 'Lactante',
+  PSIQUIATRICO: 'Acompanhamento Psiquiátrico (Sem Internamento Externo)',
+  MENOR_JOVEM_ADULTO: 'Menor / Jovem Adulto',
+  OUTRA_VULNERABILIDADE: 'Outra Vulnerabilidade Clínica'
+};
+
+export const PRIORITY_FOLLOWUP_LEVEL_LABELS: Record<PriorityFollowUpLevel, string> = {
+  MEDIA: 'Média',
+  ALTA: 'Alta',
+  CRITICA: 'Crítica'
+};
+
+export const PRIORITY_FOLLOWUP_STATUS_LABELS: Record<PriorityFollowUpStatus, string> = {
+  ATIVO: 'Ativo',
+  SUSPENSO: 'Suspenso',
+  ENCERRADO: 'Encerrado'
+};
+
+export const SANITARY_CHECKLIST_ITEMS: Array<{
+  key: keyof SanitaryInspectionChecklist;
+  label: string;
+  legalRef: string;
+}> = [
+  { key: 'alimentacao', label: 'Alimentação & Água Potável', legalRef: 'Art. 57.º n.º 2 a) Lei 8/08' },
+  { key: 'higieneGeralPessoal', label: 'Higiene Geral e Pessoal', legalRef: 'Art. 57.º n.º 2 b) Lei 8/08' },
+  { key: 'instalacoesSanitarias', label: 'Instalações Sanitárias', legalRef: 'Art. 57.º n.º 2 c) Lei 8/08' },
+  { key: 'iluminacaoVentilacao', label: 'Iluminação e Ventilação', legalRef: 'Art. 57.º n.º 2 d) Lei 8/08' },
+  { key: 'educacaoFisica', label: 'Educação Física e Recreio', legalRef: 'Art. 57.º n.º 2 e) Lei 8/08' }
+];
 
 export function isClinicalHealthRole(user: PnapUser | null | undefined): boolean {
   return user?.assignments.role === CLINICAL_ALLOWED_ROLE;
@@ -422,3 +474,240 @@ export function syncSolicitacaoSaidaWithConductionStatus(
     updatedAt: nowIso
   };
 }
+
+const OBSTETRIC_CONFIDENTIAL_PATTERN =
+  /\b(gravidez|gr[aá]vid[oa]|gesta[çc][aã]o|gestacional|gestante|pr[eé]-?natal|pu[eé]rper[oa]|puerp[eé]rio|p[oó]s-?parto|lactante|amamenta[çc][aã]o|parto|cesariana|obst[eé]tric[oa])\b/i;
+
+export function validateWorkFitnessPayload(input: {
+  evaluatedAt?: string;
+  nextReviewAt?: string;
+  conclusion?: WorkFitnessConclusion;
+  functionalRestrictions?: string;
+  pregnancyPuerperiumProtection?: boolean;
+  inmateGender?: 'M' | 'F';
+}): { valid: boolean; message?: string } {
+  const validConclusions: WorkFitnessConclusion[] = [
+    'APTO',
+    'INAPTO_TEMPORARIO',
+    'APTO_COM_RESTRICOES'
+  ];
+  if (!input.conclusion || !validConclusions.includes(input.conclusion)) {
+    return { valid: false, message: 'Conclusão médica de aptidão inválida.' };
+  }
+  const evalDate = String(input.evaluatedAt || '').trim().slice(0, 10);
+  const nextDate = String(input.nextReviewAt || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(evalDate) || !/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+    return {
+      valid: false,
+      message: 'Datas de avaliação e próxima revisão (definida pelo médico) são obrigatórias.'
+    };
+  }
+  if (nextDate < evalDate) {
+    return {
+      valid: false,
+      message: 'A data da próxima revisão não pode ser anterior à data da avaliação.'
+    };
+  }
+  if (input.pregnancyPuerperiumProtection && input.inmateGender === 'M') {
+    return {
+      valid: false,
+      message: 'Proteção legal gravidez/puerpério aplicável apenas ao sexo feminino.'
+    };
+  }
+  if (input.pregnancyPuerperiumProtection && input.conclusion === 'APTO') {
+    return {
+      valid: false,
+      message:
+        'Art. 60.º n.º 1-3 Lei 8/08: em proteção de gravidez/puerpério, registe INAPTO_TEMPORARIO ou APTO_COM_RESTRICOES com restrições funcionais adequadas.'
+    };
+  }
+  const restrictions = String(input.functionalRestrictions || '').trim();
+  if (input.conclusion === 'APTO_COM_RESTRICOES' && !restrictions) {
+    return {
+      valid: false,
+      message: 'Informe as restrições funcionais não-clínicas (ex: trabalho leve, sem carga) quando APTO_COM_RESTRICOES.'
+    };
+  }
+  if (restrictions) {
+    const dlp = detectClinicalConfidentialityViolation([restrictions]);
+    if (dlp.violated || OBSTETRIC_CONFIDENTIAL_PATTERN.test(restrictions)) {
+      return {
+        valid: false,
+        message:
+          'Sigilo Clínico: o campo de restrições funcionais (partilhado com Reabilitação) não pode conter diagnósticos, gravidez, notas psiquiátricas ou medicação — descreva apenas a limitação laboral operacional.'
+      };
+    }
+  }
+  return { valid: true };
+}
+
+export function computeWorkFitnessQueue(params: {
+  inmates: Array<Inmate | HealthWorkspaceInmateSummary>;
+  works: RegistoTrabalhoOficina[];
+  plans?: PlanoIndividualReabilitacao[];
+  nowIso?: string;
+}): { items: WorkFitnessQueueItem[]; pendingOrOverdueCount: number } {
+  const todayIso = (params.nowIso || new Date().toISOString()).slice(0, 10);
+  const todayMs = Date.parse(`${todayIso}T00:00:00Z`);
+
+  const activeWorksByFur = new Map<string, RegistoTrabalhoOficina>();
+  for (const w of params.works) {
+    if (w.estado === 'ATIVO' && !activeWorksByFur.has(w.furId)) {
+      activeWorksByFur.set(w.furId, w);
+    }
+  }
+
+  const activePlanByFur = new Map<string, PlanoIndividualReabilitacao>();
+  for (const p of params.plans || []) {
+    if ((p.estado === 'ATIVO' || p.estado === 'REVISAO') && p.trabalho?.trim() && !activePlanByFur.has(p.furId)) {
+      activePlanByFur.set(p.furId, p);
+    }
+  }
+
+  const items: WorkFitnessQueueItem[] = [];
+  for (const inm of params.inmates) {
+    const isClosed =
+      inm.currentStatus === 'LIBERTADO' ||
+      inm.currentStatus === 'FALECIDO' ||
+      inm.custodyState === 'LIBERTADO' ||
+      inm.custodyState === 'FALECIDO';
+    if (isClosed) continue;
+
+    const fullName = 'profile' in inm ? inm.profile.fullName : inm.fullName;
+    const matricula = 'profile' in inm ? inm.profile.matricula : inm.matricula;
+    const jobAssignment = 'rehabilitation' in inm ? inm.rehabilitation.jobAssignment : inm.jobAssignment;
+
+    const work = activeWorksByFur.get(inm.inmateId);
+    const plan = activePlanByFur.get(inm.inmateId);
+    const hasNormalizedJob =
+      Boolean(jobAssignment?.trim()) &&
+      !['sem atribuição', 'nenhum', 'n/d', '—', '-'].includes(jobAssignment!.trim().toLowerCase());
+
+    if (!work && !hasNormalizedJob && !plan) {
+      continue;
+    }
+
+    const wf = inm.healthAlerts?.workFitness;
+    const currentConclusion = wf?.status || 'PENDENTE';
+    const nextReview = wf?.nextReviewAt?.slice(0, 10);
+
+    let queueReason: WorkFitnessQueueItem['queueReason'] = 'EM_DIA';
+    let overdueDays: number | undefined;
+    if (!wf || currentConclusion === 'PENDENTE' || !wf.evaluatedAt) {
+      queueReason = 'AVALIACAO_PENDENTE';
+    } else if (nextReview && nextReview < todayIso) {
+      queueReason = 'REVISAO_VENCIDA';
+      const nextMs = Date.parse(`${nextReview}T00:00:00Z`);
+      if (Number.isFinite(nextMs) && Number.isFinite(todayMs)) {
+        overdueDays = Math.max(1, Math.round((todayMs - nextMs) / 86_400_000));
+      }
+    } else if (currentConclusion === 'INAPTO_TEMPORARIO') {
+      queueReason = 'INAPTO_TEMPORARIO';
+    }
+
+    items.push({
+      furId: inm.inmateId,
+      matricula,
+      inmateName: fullName,
+      provinceId: inm.provinceId,
+      establishmentId: inm.establishmentId,
+      workActivity: work?.atividade || jobAssignment?.trim() || plan?.trabalho || 'Trabalho Prisional',
+      workEntity: work?.entidade,
+      workState: work ? 'ATIVO' : 'DESTINADO_PLANO',
+      currentConclusion,
+      functionalRestrictions: wf?.functionalRestrictions,
+      evaluatedAt: wf?.evaluatedAt,
+      nextReviewAt: wf?.nextReviewAt,
+      queueReason,
+      ...(overdueDays !== undefined ? { overdueDays } : {})
+    });
+  }
+
+  const rank: Record<WorkFitnessQueueItem['queueReason'], number> = {
+    REVISAO_VENCIDA: 0,
+    AVALIACAO_PENDENTE: 1,
+    INAPTO_TEMPORARIO: 2,
+    EM_DIA: 3
+  };
+  items.sort((a, b) => rank[a.queueReason] - rank[b.queueReason] || a.inmateName.localeCompare(b.inmateName));
+
+  const pendingOrOverdueCount = items.filter(
+    (i) => i.queueReason === 'AVALIACAO_PENDENTE' || i.queueReason === 'REVISAO_VENCIDA'
+  ).length;
+
+  return { items, pendingOrOverdueCount };
+}
+
+export function validatePriorityFollowUpPayload(input: {
+  category?: PriorityFollowUpCategory;
+  priority?: PriorityFollowUpLevel;
+  nextEvaluationAt?: string;
+  status?: PriorityFollowUpStatus;
+  inmateGender?: 'M' | 'F';
+}): { valid: boolean; message?: string } {
+  const validCategories: PriorityFollowUpCategory[] = [
+    'GRAVIDA',
+    'PUERPERA',
+    'LACTANTE',
+    'PSIQUIATRICO',
+    'MENOR_JOVEM_ADULTO',
+    'OUTRA_VULNERABILIDADE'
+  ];
+  if (!input.category || !validCategories.includes(input.category)) {
+    return { valid: false, message: 'Grupo prioritário inválido.' };
+  }
+  if (
+    (input.category === 'GRAVIDA' || input.category === 'PUERPERA' || input.category === 'LACTANTE') &&
+    input.inmateGender === 'M'
+  ) {
+    return { valid: false, message: 'Grupo materno aplicável apenas a reclusas do sexo feminino.' };
+  }
+  const nextDate = String(input.nextEvaluationAt || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+    return { valid: false, message: 'Data da próxima avaliação (periodicidade definida pelo médico) é obrigatória.' };
+  }
+  return { valid: true };
+}
+
+export function validateSanitaryInspectionPayload(input: {
+  inspectedAt?: string;
+  unitOrLocation?: string;
+  checklist?: SanitaryInspectionChecklist;
+  constatacoes?: string;
+  recomendacoesDiretor?: string;
+  medidasCorretivas?: string;
+  prazoCumprimento?: string;
+}): { valid: boolean; message?: string } {
+  if (!input.inspectedAt?.trim() || !input.unitOrLocation?.trim()) {
+    return { valid: false, message: 'Data/hora e unidade/local inspecionado são obrigatórios.' };
+  }
+  if (!input.constatacoes?.trim() || !input.recomendacoesDiretor?.trim() || !input.medidasCorretivas?.trim()) {
+    return {
+      valid: false,
+      message: 'Art. 57.º/2 Lei 8/08: constatações, recomendações ao Diretor e medidas corretivas são obrigatórias.'
+    };
+  }
+  const prazo = String(input.prazoCumprimento || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(prazo)) {
+    return { valid: false, message: 'Prazo de cumprimento (YYYY-MM-DD) é obrigatório.' };
+  }
+  if (!input.checklist) {
+    return { valid: false, message: 'Checklist sanitário completo é obrigatório.' };
+  }
+  for (const item of SANITARY_CHECKLIST_ITEMS) {
+    const entry = input.checklist[item.key];
+    if (!entry || !['CONFORME', 'PARCIAL', 'NAO_CONFORME'].includes(entry.status)) {
+      return { valid: false, message: `Checklist incompleto no item "${item.label}".` };
+    }
+  }
+  return { valid: true };
+}
+
+export function sanitizeSanitaryInspectionsList(
+  list: SanitaryInspectionRecord[] | undefined
+): SanitaryInspectionRecord[] {
+  return (Array.isArray(list) ? list : [])
+    .slice()
+    .sort((a, b) => (b.inspectedAt || '').localeCompare(a.inspectedAt || ''));
+}
+

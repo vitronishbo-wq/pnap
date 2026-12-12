@@ -131,6 +131,11 @@
         "provisioningStatus": {
           "type": "string",
           "enum": ["DRAFT", "HOMOLOGATED"]
+        },
+        "sanitaryInspections": {
+          "type": "array",
+          "maxItems": 200,
+          "description": "Inspeções sanitárias da unidade prisional (Art. 57.º/2 Lei n.º 8/08), geridas via Backend Admin SDK."
         }
       },
       "required": ["establishmentId", "provinceId", "name", "totalCapacity", "activeInmatesCount", "provisioningStatus"]
@@ -571,6 +576,18 @@
         "triageOutcome": {
           "type": "string",
           "enum": ["APTO_COMUM", "ISOLAMENTO_SANITARIO", "ENFERMARIA", "HOSPITAL_EXTERNO"]
+        },
+        "recordKind": {
+          "type": "string",
+          "enum": ["CLINICAL_EVALUATION", "WORK_FITNESS", "PRIORITY_FOLLOWUP"]
+        },
+        "workFitnessData": {
+          "type": "object",
+          "description": "Histórico médico de aptidão física e mental para trabalho prisional (Art. 57.º/1/c & 60.º)."
+        },
+        "priorityFollowUpData": {
+          "type": "object",
+          "description": "Acompanhamento clínico prioritário (sigilo estrito HEALTH_SPECIALIST)."
         },
         "recordedByUid": {
           "type": "string",

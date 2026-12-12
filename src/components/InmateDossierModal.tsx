@@ -15,12 +15,18 @@ import type {
   PlanoIndividualReabilitacao,
   PnapUser,
   Prescricao,
+  PriorityClinicalFollowUp,
+  PriorityFollowUpCategory,
+  PriorityFollowUpLevel,
+  PriorityFollowUpStatus,
   PrisonRegime,
   ProcessMilestoneTarget,
   ProcessoDisciplinar,
   ProcessPhaseStatus,
   RegistoTrabalhoOficina,
-  TriagemEntradaSaude
+  TriagemEntradaSaude,
+  WorkFitnessConclusion,
+  WorkFitnessEvaluationRecord
 } from '../types/pnap';
 import { pnapStore } from '../services/pnapStore';
 import {
@@ -78,12 +84,22 @@ import {
   fetchRehabilitationWorkspaceViaApi,
   recordClinicalEvaluationViaApi,
   recordIsolationHealthTaskViaApi,
+  recordWorkFitnessEvaluationViaApi,
   registerCumuloJuridicoViaApi,
   registerIncidentViaApi,
   registerInmateExitViaApi,
   registerMovementViaApi,
-  updateRehabilitationViaApi
+  updateRehabilitationViaApi,
+  upsertPriorityFollowUpViaApi
 } from '../services/apiClient';
+import {
+  PRIORITY_FOLLOWUP_CATEGORY_LABELS,
+  PRIORITY_FOLLOWUP_LEVEL_LABELS,
+  PRIORITY_FOLLOWUP_STATUS_LABELS,
+  WORK_FITNESS_CONCLUSION_LABELS,
+  validatePriorityFollowUpPayload,
+  validateWorkFitnessPayload
+} from '../utils/healthWorkflow';
 import {
   MODALIDADE_ENSINO_LABELS,
   computeObservationMetrics,
@@ -215,6 +231,24 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
   const [clinSuicide, setClinSuicide] = useState(false);
   const [clinAllergies, setClinAllergies] = useState('');
   const [clinDiet, setClinDiet] = useState('');
+
+  // Aptidão Trabalho Prisional & Acompanhamento Clínico Prioritário (exclusivo HEALTH_SPECIALIST)
+  const [workFitnessRecords, setWorkFitnessRecords] = useState<WorkFitnessEvaluationRecord[]>([]);
+  const [priorityFollowUps, setPriorityFollowUps] = useState<PriorityClinicalFollowUp[]>([]);
+  const [wfEvalDate, setWfEvalDate] = useState(todayIsoDate());
+  const [wfNextReview, setWfNextReview] = useState('');
+  const [wfConclusion, setWfConclusion] = useState<WorkFitnessConclusion>('APTO');
+  const [wfRestrictions, setWfRestrictions] = useState('');
+  const [wfPregnancyProt, setWfPregnancyProt] = useState(false);
+  const [wfJustification, setWfJustification] = useState('');
+  const [pfEditingId, setPfEditingId] = useState<string | null>(null);
+  const [pfCategory, setPfCategory] = useState<PriorityFollowUpCategory>('OUTRA_VULNERABILIDADE');
+  const [pfPriority, setPfPriority] = useState<PriorityFollowUpLevel>('ALTA');
+  const [pfNextEval, setPfNextEval] = useState('');
+  const [pfStatus, setPfStatus] = useState<PriorityFollowUpStatus>('ATIVO');
+  const [pfReferral, setPfReferral] = useState('');
+  const [pfNotes, setPfNotes] = useState('');
+  const [pfExpandedHistoryId, setPfExpandedHistoryId] = useState<string | null>(null);
 
   // Form reabilitação + cela + incompatibilidades + regime
   const [unitEstablishment, setUnitEstablishment] = useState<EstablishmentProfile | undefined>(
@@ -398,6 +432,15 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
         setClinicalPrescriptions(
           pnapStore.getHealthPrescriptions(currentUser, undefined, inmate.inmateId)
         );
+        setWorkFitnessRecords(
+          pnapStore.getWorkFitnessEvaluations(currentUser, undefined, inmate.inmateId)
+        );
+        setPriorityFollowUps(
+          pnapStore.getPriorityFollowUps(currentUser, undefined, inmate.inmateId)
+        );
+      } else if (activeTab === 'health' && !isHealthSpecialist) {
+        setWorkFitnessRecords([]);
+        setPriorityFollowUps([]);
       } else if (activeTab === 'rehabilitation' && !isHealthSpecialist) {
         setMovements(pnapStore.getMovementsForInmate(inmate.inmateId));
         const r = pnapStore.getRehabRecordsForFur(inmate.inmateId);
@@ -433,15 +476,38 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
         setClinicalTriages([]);
         setClinicalConsults([]);
         setClinicalPrescriptions([]);
+        setWorkFitnessRecords([]);
+        setPriorityFollowUps([]);
       } else {
         fetchHealthRecordsViaApi(inmate.inmateId)
           .then((res) => {
             setClinicalDenied(false);
             setHealthRecords(res.records);
+            const wfList = res.workFitnessRecords || [];
+            const pfList = res.priorityFollowUps || [];
+            wfList.forEach((ev) => pnapStore.upsertLiveWorkFitnessEvaluation(ev));
+            pfList.forEach((pf) => pnapStore.upsertLivePriorityFollowUp(pf));
+            setWorkFitnessRecords(
+              wfList.length > 0
+                ? wfList
+                : pnapStore.getWorkFitnessEvaluations(currentUser, undefined, inmate.inmateId)
+            );
+            setPriorityFollowUps(
+              pfList.length > 0
+                ? pfList
+                : pnapStore.getPriorityFollowUps(currentUser, undefined, inmate.inmateId)
+            );
           })
           .catch((err) => {
             if (err instanceof ApiClientError && err.status === 403) {
               setClinicalDenied(true);
+            } else {
+              setWorkFitnessRecords(
+                pnapStore.getWorkFitnessEvaluations(currentUser, undefined, inmate.inmateId)
+              );
+              setPriorityFollowUps(
+                pnapStore.getPriorityFollowUps(currentUser, undefined, inmate.inmateId)
+              );
             }
           });
         fetchHealthWorkspaceViaApi(inmate.provinceId)
@@ -970,6 +1036,149 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
       setFeedback({ type: 'ok', text: 'Triagem clínica registada em subcoleção isolada.' });
     } catch (err) {
       handleError(err, 'Erro ao registar avaliação clínica.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveWorkFitness = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isHealthSpecialist) return;
+    const validation = validateWorkFitnessPayload({
+      evaluatedAt: wfEvalDate,
+      nextReviewAt: wfNextReview,
+      conclusion: wfConclusion,
+      functionalRestrictions: wfRestrictions,
+      pregnancyPuerperiumProtection: wfPregnancyProt,
+      inmateGender: inmate.profile.gender
+    });
+    if (!validation.valid) {
+      setFeedback({ type: 'err', text: validation.message || 'Avaliação laboral inválida.' });
+      return;
+    }
+    const payload = {
+      evaluatedAt: wfEvalDate.trim().slice(0, 10),
+      nextReviewAt: wfNextReview.trim().slice(0, 10),
+      conclusion: wfConclusion,
+      functionalRestrictions: wfRestrictions.trim() || undefined,
+      pregnancyPuerperiumProtection: wfPregnancyProt || undefined,
+      clinicalJustification: wfJustification.trim() || undefined,
+      expectedVersion: inmate.version,
+      operationId: `wf-${Date.now()}`
+    };
+
+    if (!apiActive) {
+      const res = pnapStore.recordWorkFitnessEvaluationOffline(currentUser, inmate.inmateId, payload);
+      setFeedback({ type: res.success ? 'ok' : 'err', text: res.message });
+      if (res.success && res.evaluation && res.inmate) {
+        setWorkFitnessRecords((prev) => [res.evaluation!, ...prev]);
+        if (res.healthRecord) setHealthRecords((prev) => [res.healthRecord!, ...prev]);
+        syncUpdatedInmate(res.inmate);
+        setWfRestrictions('');
+        setWfJustification('');
+      }
+      return;
+    }
+
+    setBusy(true);
+    setConflictRefreshNeeded(false);
+    try {
+      const res = await recordWorkFitnessEvaluationViaApi(inmate.inmateId, payload);
+      pnapStore.upsertLiveWorkFitnessEvaluation(res.evaluation, res.healthRecord);
+      setWorkFitnessRecords((prev) => [
+        res.evaluation,
+        ...prev.filter((item) => item.id !== res.evaluation.id)
+      ]);
+      setHealthRecords((prev) => [
+        res.healthRecord,
+        ...prev.filter((item) => item.recordId !== res.healthRecord.recordId)
+      ]);
+      syncUpdatedInmate(res.inmate);
+      setWfRestrictions('');
+      setWfJustification('');
+      setFeedback({
+        type: 'ok',
+        text: 'Aptidão laboral registada em sigilo clínico com projeção sanitizada na FUR.'
+      });
+    } catch (err) {
+      handleError(err, 'Erro ao registar aptidão física e mental para trabalho prisional.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSavePriorityFollowUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isHealthSpecialist) return;
+    const validation = validatePriorityFollowUpPayload({
+      category: pfCategory,
+      priority: pfPriority,
+      nextEvaluationAt: pfNextEval,
+      status: pfStatus,
+      inmateGender: inmate.profile.gender
+    });
+    if (!validation.valid) {
+      setFeedback({ type: 'err', text: validation.message || 'Dados de acompanhamento inválidos.' });
+      return;
+    }
+    const existing = pfEditingId
+      ? priorityFollowUps.find((item) => item.id === pfEditingId)
+      : undefined;
+    const payload = {
+      ...(pfEditingId ? { followUpId: pfEditingId } : {}),
+      category: pfCategory,
+      priority: pfPriority,
+      nextEvaluationAt: pfNextEval.trim().slice(0, 10),
+      referral: pfReferral.trim() || undefined,
+      status: pfStatus,
+      clinicalNotes: pfNotes.trim() || undefined,
+      ...(existing ? { expectedVersion: existing.version } : {}),
+      operationId: `pf-${Date.now()}`
+    };
+
+    if (!apiActive) {
+      const res = pnapStore.upsertPriorityFollowUpOffline(currentUser, inmate.inmateId, payload);
+      setFeedback({ type: res.success ? 'ok' : 'err', text: res.message });
+      if (res.success && res.followUp) {
+        setPriorityFollowUps((prev) => [
+          res.followUp!,
+          ...prev.filter((item) => item.id !== res.followUp!.id)
+        ]);
+        if (res.healthRecord) {
+          setHealthRecords((prev) => [
+            res.healthRecord!,
+            ...prev.filter((item) => item.recordId !== res.healthRecord!.recordId)
+          ]);
+        }
+        setPfEditingId(null);
+        setPfReferral('');
+        setPfNotes('');
+      }
+      return;
+    }
+
+    setBusy(true);
+    setConflictRefreshNeeded(false);
+    try {
+      const res = await upsertPriorityFollowUpViaApi(inmate.inmateId, payload);
+      pnapStore.upsertLivePriorityFollowUp(res.followUp, res.healthRecord);
+      setPriorityFollowUps((prev) => [
+        res.followUp,
+        ...prev.filter((item) => item.id !== res.followUp.id)
+      ]);
+      setHealthRecords((prev) => [
+        res.healthRecord,
+        ...prev.filter((item) => item.recordId !== res.healthRecord.recordId)
+      ]);
+      setPfEditingId(null);
+      setPfReferral('');
+      setPfNotes('');
+      setFeedback({
+        type: 'ok',
+        text: 'Acompanhamento clínico prioritário registado em sigilo estrito.'
+      });
+    } catch (err) {
+      handleError(err, 'Erro ao registar acompanhamento clínico prioritário.');
     } finally {
       setBusy(false);
     }
@@ -2927,6 +3136,331 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                     )}
                   </div>
 
+                  {/* Aptidão Física e Mental para o Trabalho Prisional (Art. 57.º/1/c & Art. 60.º/1-3 Lei 8/08) */}
+                  <div className="bg-[#10233f] p-4 rounded-2xl border border-emerald-800/50 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-bold text-emerald-300 text-xs">
+                          Aptidão Física e Mental para Trabalho Prisional (Art. 57.º/1/c &amp; Art. 60.º)
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          Reabilitação recebe apenas o estado de aptidão, restrições funcionais não-clínicas e datas.
+                        </div>
+                      </div>
+                      <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-950 border border-emerald-700 text-emerald-200 font-semibold">
+                        {WORK_FITNESS_CONCLUSION_LABELS[inmate.healthAlerts?.workFitness?.status || 'PENDENTE']}
+                        {inmate.healthAlerts?.workFitness?.nextReviewAt
+                          ? ` · Rev. ${inmate.healthAlerts.workFitness.nextReviewAt}`
+                          : ''}
+                      </span>
+                    </div>
+
+                    <form onSubmit={handleSaveWorkFitness} className="space-y-2.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">
+                            Data da Avaliação *
+                          </label>
+                          <input
+                            type="date"
+                            value={wfEvalDate}
+                            onChange={(e) => setWfEvalDate(e.target.value)}
+                            className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                            required
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">
+                            Próxima Revisão Médica *
+                          </label>
+                          <input
+                            type="date"
+                            value={wfNextReview}
+                            onChange={(e) => setWfNextReview(e.target.value)}
+                            className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                            required
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">
+                            Conclusão Clínica *
+                          </label>
+                          <select
+                            value={wfConclusion}
+                            onChange={(e) => setWfConclusion(e.target.value as WorkFitnessConclusion)}
+                            className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                          >
+                            <option value="APTO">Apto para Trabalho</option>
+                            <option value="APTO_COM_RESTRICOES">Apto com Restrições Funcionais</option>
+                            <option value="INAPTO_TEMPORARIO">Inapto Temporário</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={wfRestrictions}
+                          onChange={(e) => setWfRestrictions(e.target.value)}
+                          placeholder="Restrições funcionais não-clínicas (ex: sem esforço físico pesado)"
+                          className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                        />
+                        <input
+                          type="text"
+                          value={wfJustification}
+                          onChange={(e) => setWfJustification(e.target.value)}
+                          placeholder="Justificação clínica confidencial (sigilo médico)"
+                          className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-fuchsia-200">
+                          <input
+                            type="checkbox"
+                            checked={wfPregnancyProt}
+                            disabled={inmate.profile.gender === 'M'}
+                            onChange={(e) => setWfPregnancyProt(e.target.checked)}
+                          />
+                          <span>
+                            Proteção legal gravidez / puerpério (Art. 60.º n.º 1-3 — oculta causa na Reabilitação)
+                          </span>
+                        </label>
+                        <button
+                          type="submit"
+                          disabled={busy}
+                          className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold px-3.5 py-1.5 rounded-xl text-xs cursor-pointer"
+                        >
+                          Registar Aptidão
+                        </button>
+                      </div>
+                    </form>
+
+                    {workFitnessRecords.length > 0 && (
+                      <div className="space-y-1.5 pt-1">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Histórico de Avaliações Laborais ({workFitnessRecords.length})
+                        </div>
+                        {workFitnessRecords.map((wf) => (
+                          <div
+                            key={wf.id}
+                            className="bg-[#0b192c] p-2.5 rounded-xl border border-emerald-900/40 text-[11px] space-y-0.5"
+                          >
+                            <div className="flex flex-wrap justify-between gap-2 text-white font-semibold">
+                              <span>
+                                {WORK_FITNESS_CONCLUSION_LABELS[wf.conclusion]}
+                                {wf.pregnancyPuerperiumProtection ? ' · [Proteção Materna Sigilosa]' : ''}
+                              </span>
+                              <span className="text-slate-400 font-mono">
+                                Aval.: {wf.evaluatedAt} · Próx. rev.: {wf.nextReviewAt}
+                              </span>
+                            </div>
+                            {wf.functionalRestrictions && (
+                              <div className="text-emerald-200">
+                                Restrições funcionais: {wf.functionalRestrictions}
+                              </div>
+                            )}
+                            {wf.clinicalJustification && (
+                              <div className="text-slate-400">
+                                Nota clínica (sigilo): {wf.clinicalJustification}
+                              </div>
+                            )}
+                            <div className="text-[10px] text-slate-500">
+                              {wf.recordedByName} · v{wf.version}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Acompanhamento Clínico Prioritário — Grupos Vulneráveis (Sigilo Estrito) */}
+                  <div className="bg-[#10233f] p-4 rounded-2xl border border-fuchsia-800/50 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-bold text-fuchsia-300 text-xs">
+                          Acompanhamento Clínico Prioritário — Grupos Vulneráveis (Sigilo Estrito)
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          Invisível fora do perfil HEALTH_SPECIALIST · Dec. Exec. n.º 225/19 (psiquiatria distinta de internamento externo).
+                        </div>
+                      </div>
+                      {pfEditingId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPfEditingId(null);
+                            setPfReferral('');
+                            setPfNotes('');
+                          }}
+                          className="text-[10px] text-slate-300 hover:text-white underline cursor-pointer"
+                        >
+                          Cancelar edição
+                        </button>
+                      )}
+                    </div>
+
+                    <form onSubmit={handleSavePriorityFollowUp} className="space-y-2.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Grupo *</label>
+                          <select
+                            value={pfCategory}
+                            onChange={(e) => setPfCategory(e.target.value as PriorityFollowUpCategory)}
+                            className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-1.5 text-white text-xs"
+                          >
+                            {Object.entries(PRIORITY_FOLLOWUP_CATEGORY_LABELS).map(([k, lbl]) => (
+                              <option key={k} value={k}>
+                                {lbl}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Prioridade *</label>
+                          <select
+                            value={pfPriority}
+                            onChange={(e) => setPfPriority(e.target.value as PriorityFollowUpLevel)}
+                            className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-1.5 text-white text-xs"
+                          >
+                            {Object.entries(PRIORITY_FOLLOWUP_LEVEL_LABELS).map(([k, lbl]) => (
+                              <option key={k} value={k}>
+                                {lbl}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">
+                            Próxima Avaliação *
+                          </label>
+                          <input
+                            type="date"
+                            value={pfNextEval}
+                            onChange={(e) => setPfNextEval(e.target.value)}
+                            className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-1.5 text-white text-xs"
+                            required
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Estado *</label>
+                          <select
+                            value={pfStatus}
+                            onChange={(e) => setPfStatus(e.target.value as PriorityFollowUpStatus)}
+                            className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-2.5 py-1.5 text-white text-xs"
+                          >
+                            {Object.entries(PRIORITY_FOLLOWUP_STATUS_LABELS).map(([k, lbl]) => (
+                              <option key={k} value={k}>
+                                {lbl}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      {pfCategory === 'PSIQUIATRICO' && (
+                        <div className="bg-violet-950/50 border border-violet-700/60 rounded-xl px-3 py-1.5 text-[10px] text-violet-200">
+                          Dec. Exec. n.º 225/19: este registo identifica acompanhamento psiquiátrico clínico na unidade, distinto de internamento hospitalar externo.
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={pfReferral}
+                          onChange={(e) => setPfReferral(e.target.value)}
+                          placeholder="Encaminhamento clínico (ex: Psiquiatria / Obstetrícia)"
+                          className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                        />
+                        <input
+                          type="text"
+                          value={pfNotes}
+                          onChange={(e) => setPfNotes(e.target.value)}
+                          placeholder="Notas clínicas confidenciais (sigilo médico)"
+                          className="w-full bg-[#0b192c] border border-blue-800 rounded-xl px-3 py-1.5 text-white text-xs"
+                        />
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={busy}
+                          className="bg-fuchsia-700 hover:bg-fuchsia-600 disabled:opacity-50 text-white font-bold px-3.5 py-1.5 rounded-xl text-xs cursor-pointer"
+                        >
+                          {pfEditingId ? 'Atualizar Acompanhamento' : 'Registar Acompanhamento Prioritário'}
+                        </button>
+                      </div>
+                    </form>
+
+                    {priorityFollowUps.length > 0 && (
+                      <div className="space-y-1.5 pt-1">
+                        {priorityFollowUps.map((pf) => (
+                          <div
+                            key={pf.id}
+                            className="bg-[#0b192c] p-2.5 rounded-xl border border-fuchsia-900/40 text-[11px] space-y-1"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="text-white font-semibold">
+                                {PRIORITY_FOLLOWUP_CATEGORY_LABELS[pf.category]} ·{' '}
+                                <span className="text-fuchsia-300">
+                                  {PRIORITY_FOLLOWUP_LEVEL_LABELS[pf.priority]}
+                                </span>{' '}
+                                · <span className="text-slate-300">{PRIORITY_FOLLOWUP_STATUS_LABELS[pf.status]}</span>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <span className="text-slate-400 font-mono text-[10px]">
+                                  Próx.: {pf.nextEvaluationAt}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPfEditingId(pf.id);
+                                    setPfCategory(pf.category);
+                                    setPfPriority(pf.priority);
+                                    setPfNextEval(pf.nextEvaluationAt);
+                                    setPfStatus(pf.status);
+                                    setPfReferral(pf.referral || '');
+                                    setPfNotes(pf.clinicalNotes || '');
+                                  }}
+                                  className="bg-blue-700 hover:bg-blue-600 text-white px-2 py-0.5 rounded text-[10px] cursor-pointer"
+                                >
+                                  Editar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPfExpandedHistoryId((cur) => (cur === pf.id ? null : pf.id))
+                                  }
+                                  className="text-slate-300 hover:text-white underline text-[10px] cursor-pointer"
+                                >
+                                  Histórico ({pf.history.length})
+                                </button>
+                              </div>
+                            </div>
+                            {pf.referral && (
+                              <div className="text-sky-300">Encaminhamento: {pf.referral}</div>
+                            )}
+                            {pf.clinicalNotes && (
+                              <div className="text-slate-400">Notas: {pf.clinicalNotes}</div>
+                            )}
+                            {pfExpandedHistoryId === pf.id && pf.history.length > 0 && (
+                              <div className="mt-1.5 pt-1.5 border-t border-fuchsia-950/60 space-y-1">
+                                {pf.history.map((h, idx) => (
+                                  <div key={`${pf.id}-h-${idx}`} className="text-[10px] text-slate-400">
+                                    • {h.at.slice(0, 16).replace('T', ' ')} · {h.recordedByName} ·{' '}
+                                    {PRIORITY_FOLLOWUP_LEVEL_LABELS[h.priority]} ·{' '}
+                                    {PRIORITY_FOLLOWUP_STATUS_LABELS[h.status]} · Próx.: {h.nextEvaluationAt}
+                                    {h.clinicalNotes ? ` · ${h.clinicalNotes}` : ''}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   {clinicalTriages.length > 0 && (
                     <div className="bg-[#10233f] p-4 rounded-2xl border border-blue-900/50 space-y-2">
                       <div className="font-bold text-amber-300 text-xs">
@@ -3281,6 +3815,62 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
                         ))}
                       </div>
                     )}
+
+                    {/* Projeção Sanitizada de Aptidão Médica Laboral (Art. 57.º/60.º — zero diagnósticos/sigilo) */}
+                    {(() => {
+                      const wfProj = inmate.healthAlerts?.workFitness;
+                      const wfStatus = wfProj?.status || 'PENDENTE';
+                      const wfOverdue = Boolean(
+                        wfProj?.nextReviewAt && wfProj.nextReviewAt.slice(0, 10) < todayIsoDate()
+                      );
+                      return (
+                        <div className="bg-[#0b192c] p-3 rounded-xl border border-emerald-800/50 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-emerald-300">
+                              Aptidão Médica Laboral (Projeção Sanitizada — Art. 57.º/60.º)
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                wfStatus === 'APTO'
+                                  ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
+                                  : wfStatus === 'APTO_COM_RESTRICOES'
+                                  ? 'bg-amber-950 text-amber-300 border-amber-700'
+                                  : wfStatus === 'INAPTO_TEMPORARIO'
+                                  ? 'bg-rose-950 text-rose-300 border-rose-700'
+                                  : 'bg-slate-900 text-slate-300 border-slate-700'
+                              }`}
+                            >
+                              {WORK_FITNESS_CONCLUSION_LABELS[wfStatus]}
+                              {wfOverdue ? ' · REVISÃO VENCIDA' : ''}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                            <div>
+                              <span className="text-slate-400">Restrições funcionais: </span>
+                              <span className="text-slate-200">
+                                {wfProj?.functionalRestrictions || 'Nenhuma registada'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400">Data avaliação: </span>
+                              <span className="text-slate-200 font-mono">
+                                {wfProj?.evaluatedAt || 'Pendente'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400">Próxima revisão: </span>
+                              <span
+                                className={`font-mono ${
+                                  wfOverdue ? 'text-rose-300 font-bold' : 'text-slate-200'
+                                }`}
+                              >
+                                {wfProj?.nextReviewAt || '—'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })()}

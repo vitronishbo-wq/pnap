@@ -13,10 +13,12 @@ import type {
   ParecerReabilitacao,
   PlanoIndividualReabilitacao,
   PnapUser,
+  PriorityClinicalFollowUp,
   ProcessoDisciplinar,
   ProvinceId,
   RegistoTrabalhoOficina,
   ReleaseRecord,
+  SanitaryInspectionRecord,
   SolicitacaoSaidaMedica,
   TransferRecord,
   TriagemEntradaSaude,
@@ -129,6 +131,8 @@ export interface AgendaAggregationInput {
   rehabEducations?: MatriculaEnsinoFormacao[];
   rehabWorks?: RegistoTrabalhoOficina[];
   rehabOpinions?: ParecerReabilitacao[];
+  priorityFollowUps?: PriorityClinicalFollowUp[];
+  sanitaryInspections?: SanitaryInspectionRecord[];
   processesByInmateId?: Record<string, JudicialProcess[]>;
   acksByEventId?: Record<string, OperationalEventAck>;
   nowIso?: string;
@@ -553,7 +557,12 @@ export function buildOperationalAgendaEvents(
       category: 'VISITAS',
       priority: 'NORMAL',
       startAt,
-      status: isPast ? 'CONCLUIDO' : vst.inspectionPassed ? 'CONFIRMADO' : 'PENDENTE',
+      status:
+        vst.exitAt || vst.status === 'CONCLUIDA' || isPast
+          ? 'CONCLUIDO'
+          : vst.inspectionPassed
+          ? 'CONFIRMADO'
+          : 'PENDENTE',
       title: `Visita · ${vst.visitorName}`,
       subtitle: vst.timeSlot,
       furLabel: vst.inmateName,
@@ -849,6 +858,77 @@ export function buildOperationalAgendaEvents(
     });
   }
 
+  // 11. Saúde Complemento Legal (Art. 57.º/60.º Lei 8/08 — revisão de aptidão laboral, acompanhamento prioritário e inspeções sanitárias)
+  for (const inm of input.inmates) {
+    if (isClosedCustody(inm)) continue;
+    const wf = inm.healthAlerts?.workFitness;
+    if (wf?.nextReviewAt) {
+      const daysToReview = diffDaysIso(todayIso, normalizeIsoDateOnly(wf.nextReviewAt));
+      if (daysToReview <= 15) {
+        const isLate = daysToReview < 0;
+        putEvent({
+          id: `SAUDE:${inm.inmateId}:APTIDAO_TRABALHO`,
+          sourceModule: 'SAUDE',
+          sourceRecordId: inm.inmateId,
+          furId: inm.inmateId,
+          category: 'SAUDE_TRIAGEM',
+          priority: isLate ? 'ALTA' : 'NORMAL',
+          startAt: wf.nextReviewAt,
+          status: isLate ? 'ATRASADO' : 'PENDENTE',
+          title: 'Revisão Aptidão Trabalho Prisional',
+          subtitle: `${wf.status}${wf.functionalRestrictions ? ` · ${wf.functionalRestrictions}` : ''}`,
+          furLabel: `${inm.profile.fullName} (${inm.profile.matricula})`,
+          provinceId: inm.provinceId,
+          establishmentId: inm.establishmentId,
+          legalAlertTag: 'APTIDAO_TRABALHO',
+          legalBasisLabel: 'Art. 57.º/1/c & 60.º Lei 8/08'
+        });
+      }
+    }
+  }
+
+  for (const pf of input.priorityFollowUps || []) {
+    if (pf.status !== 'ATIVO' || !pf.nextEvaluationAt) continue;
+    const isLate = normalizeIsoDateOnly(pf.nextEvaluationAt) < todayIso;
+    putEvent({
+      id: `SAUDE:${pf.id}:ACOMPANHAMENTO_PRIORITARIO`,
+      sourceModule: 'SAUDE',
+      sourceRecordId: pf.id,
+      furId: pf.furId,
+      category: 'SAUDE_TRIAGEM',
+      priority: isLate || pf.priority === 'CRITICA' ? 'CRITICA' : 'ALTA',
+      startAt: pf.nextEvaluationAt,
+      status: isLate ? 'ATRASADO' : 'PENDENTE',
+      title: `Acompanhamento Clínico Prioritário (${pf.category})`,
+      subtitle: pf.referral || pf.priority,
+      furLabel: `${pf.inmateName} (${pf.matricula})`,
+      provinceId: pf.provinceId,
+      establishmentId: pf.establishmentId,
+      legalAlertTag: 'ACOMPANHAMENTO_PRIORITARIO',
+      legalBasisLabel: 'Saúde Prioritária'
+    });
+  }
+
+  for (const insp of input.sanitaryInspections || []) {
+    if (insp.status !== 'PENDENTE_RECOMENDACOES' || !insp.prazoCumprimento) continue;
+    const isLate = normalizeIsoDateOnly(insp.prazoCumprimento) < todayIso;
+    putEvent({
+      id: `SAUDE:${insp.id}:INSPECAO_SANITARIA`,
+      sourceModule: 'SAUDE',
+      sourceRecordId: insp.id,
+      category: 'SAUDE_TRIAGEM',
+      priority: isLate ? 'ALTA' : 'NORMAL',
+      startAt: insp.prazoCumprimento,
+      status: isLate ? 'ATRASADO' : 'PENDENTE',
+      title: `Inspeção Sanitária · ${insp.unitOrLocation}`,
+      subtitle: `${insp.reportNumber} · Recomendações ao Diretor`,
+      provinceId: insp.provinceId,
+      establishmentId: insp.establishmentId,
+      legalAlertTag: 'INSPECAO_SANITARIA',
+      legalBasisLabel: 'Art. 57.º/2 Lei 8/08'
+    });
+  }
+
   return sortOperationalEvents(Array.from(byKey.values()));
 }
 
@@ -894,6 +974,15 @@ export function filterAndMaskEventsForRole(
         ev.sourceModule === 'SAUDE' &&
         !ev.id.startsWith('cond:') &&
         !ev.id.startsWith('cond_health_req:')
+      ) {
+        return false;
+      }
+
+      // Sigilo Clínico: perfis não-clínicos nunca recebem eventos de Acompanhamento Prioritário ou Aptidão clínica na Agenda
+      if (
+        !clinicalAllowed &&
+        ev.sourceModule === 'SAUDE' &&
+        (ev.legalAlertTag === 'ACOMPANHAMENTO_PRIORITARIO' || ev.legalAlertTag === 'APTIDAO_TRABALHO')
       ) {
         return false;
       }
