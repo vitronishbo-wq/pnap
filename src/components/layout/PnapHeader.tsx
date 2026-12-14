@@ -22,6 +22,7 @@ interface PnapHeaderProps {
   activeArea: WorkspaceArea;
   adminVerified: boolean;
   isOfficialSession: boolean;
+  isEvaluationSession?: boolean;
   onRequestAdminAccess: () => void;
   onExitAdmin: () => void;
   onLockAdminSession: () => void;
@@ -61,6 +62,7 @@ export const PnapHeader: React.FC<PnapHeaderProps> = ({
   activeArea,
   adminVerified,
   isOfficialSession,
+  isEvaluationSession = false,
   onRequestAdminAccess,
   onExitAdmin,
   onLockAdminSession,
@@ -79,10 +81,13 @@ export const PnapHeader: React.FC<PnapHeaderProps> = ({
     provinceName,
     currentEstablishment
   );
-  const canSeeAdminButton = canEnterAdminPanel(currentUser.assignments.role);
+  const canSeeAdminButton =
+    !isEvaluationSession && canEnterAdminPanel(currentUser.assignments.role);
 
   const operationalButtonLabel = isOfficialSession
     ? `${currentUser.profile.fullName.split(' ')[0]} · ${provinceName}`
+    : isEvaluationSession
+    ? `Avaliação · ${getOperationalRoleLabel(currentUser, provinceName)}`
     : getOperationalRoleLabel(currentUser, provinceName);
 
   return (
@@ -130,14 +135,22 @@ export const PnapHeader: React.FC<PnapHeaderProps> = ({
               onClick={onToggleRoleSwitcher}
               title="Sessão, Âmbito Hierárquico e Segurança do Terminal"
               aria-label="Sessão e Âmbito Hierárquico"
-              className="h-8 px-2.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700/80 flex items-center gap-1.5 transition-colors cursor-pointer text-[11px]"
+              className={`h-8 px-2.5 rounded-lg border flex items-center gap-1.5 transition-colors cursor-pointer text-[11px] ${
+                isEvaluationSession
+                  ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-200 border-amber-500/40'
+                  : 'bg-slate-800/90 hover:bg-slate-700 text-slate-200 hover:text-white border-slate-700/80'
+              }`}
             >
               {isOfficialSession ? (
                 <UserCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               ) : (
-                <SlidersHorizontal className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                <SlidersHorizontal
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isEvaluationSession ? 'text-amber-400' : 'text-blue-400'
+                  }`}
+                />
               )}
-              <span className="hidden sm:inline font-medium truncate max-w-[165px]">
+              <span className="hidden sm:inline font-medium truncate max-w-[185px]">
                 {operationalButtonLabel}
               </span>
             </button>
@@ -146,12 +159,22 @@ export const PnapHeader: React.FC<PnapHeaderProps> = ({
               <button
                 type="button"
                 onClick={onLockTerminal}
-                title="Bloquear Terminal (Desbloqueio por PIN)"
-                aria-label="Bloquear Terminal"
+                title={
+                  isEvaluationSession
+                    ? 'Regressar ao Portal de Entrada (Trocar Província / Perfil)'
+                    : 'Bloquear Terminal (Desbloqueio por PIN)'
+                }
+                aria-label={isEvaluationSession ? 'Trocar Perfil' : 'Bloquear Terminal'}
                 className="h-8 px-2 rounded-lg bg-slate-800/70 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 flex items-center gap-1 transition-colors cursor-pointer text-[11px]"
               >
-                <Lock className="w-3 h-3 shrink-0" />
-                <span className="hidden md:inline">Bloquear</span>
+                {isEvaluationSession ? (
+                  <ArrowLeft className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Lock className="w-3 h-3 shrink-0" />
+                )}
+                <span className="hidden md:inline">
+                  {isEvaluationSession ? 'Trocar Perfil' : 'Bloquear'}
+                </span>
               </button>
             )}
 

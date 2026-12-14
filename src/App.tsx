@@ -82,7 +82,13 @@ import { OcorrenciasModal } from './components/OcorrenciasModal';
 import { TransicaoModal } from './components/TransicaoModal';
 import { VisitantesModal } from './components/VisitantesModal';
 import { ProvisionamentoModal } from './components/ProvisionamentoModal';
-import { isDevLabEnvironment } from './utils/envGuard';
+import { isDevLabEnvironment, isEvaluationModeEnabled } from './utils/envGuard';
+import {
+  buildEvaluationPnapUser,
+  EVALUATION_ROLE_DEFINITIONS,
+  getEvaluationProvincesList,
+  type EvaluationRoleKey
+} from './utils/evaluationPersona';
 import type { ExitModality } from './types/pnap';
 
 const DevArchiveLabView = React.lazy(() =>
@@ -92,6 +98,7 @@ const DevArchiveLabView = React.lazy(() =>
 export default function App() {
   const [currentUser, setCurrentUser] = useState(() => buildProvincialCommandUser('huambo'));
   const [isOfficialSession, setIsOfficialSession] = useState(false);
+  const [isEvaluationSession, setIsEvaluationSession] = useState(false);
   const [selectedProvinceId, setSelectedProvinceId] = useState<ProvinceId>('huambo');
 
   // Separação oficial das duas áreas independentes (Área 01: Operacional | Área 02: Administração)
@@ -282,6 +289,7 @@ export default function App() {
   useEffect(() => {
     return subscribeApiUnauthorized((msg) => {
       setIsOfficialSession(false);
+      setIsEvaluationSession(false);
       sessionUnlockedUidRef.current = null;
       setSessionAlert(msg);
       const saved = loadBoundOfficerProfile();
@@ -319,6 +327,7 @@ export default function App() {
       }
 
       setIsOfficialSession(true);
+      setIsEvaluationSession(false);
       setSessionAlert(null);
       setAuthError(null);
       setCurrentUser(officialUser);
@@ -376,6 +385,7 @@ export default function App() {
       setFirebaseUser(user);
       if (!user) {
         setIsOfficialSession(false);
+        setIsEvaluationSession(false);
         setVerifiedAdminSession(null);
         setAdminOverview(null);
         setSyncError(null);
@@ -406,7 +416,11 @@ export default function App() {
   }, []);
 
   const apiActive = Boolean(
-    isApiConfigured() && firebaseUser && isOfficialSession && sessionStage === 'AUTHENTICATED'
+    isApiConfigured() &&
+      firebaseUser &&
+      isOfficialSession &&
+      !isEvaluationSession &&
+      sessionStage === 'AUTHENTICATED'
   );
 
   useEffect(() => {
@@ -495,6 +509,17 @@ export default function App() {
     sessionUnlockedUidRef.current = null;
     justSignedInViaGoogleRef.current = false;
     try {
+      if (isEvaluationSession) {
+        setIsEvaluationSession(false);
+        setVerifiedAdminSession(null);
+        setAdminOverview(null);
+        setActiveArea('operational');
+        setActiveModal(null);
+        pnapStore.restoreDemoStats();
+        setSessionStage('LOGIN_PORTAL');
+        setBannerNotice('Sessão de avaliação terminada.');
+        return;
+      }
       if (clearDeviceBinding) {
         clearBoundOfficerProfile();
         setBoundProfile(null);
@@ -502,6 +527,7 @@ export default function App() {
       if (auth.currentUser) {
         await signOutFirebase();
       }
+      setIsEvaluationSession(false);
       setVerifiedAdminSession(null);
       setAdminOverview(null);
       setSessionAlert(null);
@@ -523,10 +549,18 @@ export default function App() {
     setAdminOverview(null);
     setActiveArea('operational');
     setAuthError(null);
-    setAuthInfo('Terminal bloqueado. Introduza o seu PIN numérico para retomar.');
     setGoogleReauthSuggested(false);
     sessionUnlockedUidRef.current = null;
 
+    if (isEvaluationSession) {
+      setIsEvaluationSession(false);
+      pnapStore.restoreDemoStats();
+      setAuthInfo('Sessão de avaliação concluída. Selecione outra província ou cargo.');
+      setSessionStage('LOGIN_PORTAL');
+      return;
+    }
+
+    setAuthInfo('Terminal bloqueado. Introduza o seu PIN numérico para retomar.');
     if (isOfficialSession) {
       const updated = buildBoundProfileFromPnapUser(currentUser, { isDemoBinding: false });
       saveBoundOfficerProfile(updated);
@@ -605,6 +639,7 @@ export default function App() {
         const verifiedUser = sanitizePnapUserForClient(res.user);
         setCurrentUser(verifiedUser);
         setIsOfficialSession(true);
+        setIsEvaluationSession(false);
         const updatedBound = buildBoundProfileFromPnapUser(verifiedUser, { isDemoBinding: false });
         saveBoundOfficerProfile(updatedBound);
         setBoundProfile(updatedBound);
@@ -623,6 +658,7 @@ export default function App() {
             await signInWithFirebaseCustomToken(res.customToken);
             setCurrentUser(verifiedUser);
             setIsOfficialSession(true);
+            setIsEvaluationSession(false);
             const updatedBound = buildBoundProfileFromPnapUser(verifiedUser, {
               isDemoBinding: false
             });
@@ -686,7 +722,9 @@ export default function App() {
 
   const handleEnterDevDemoUser = (demoUser: PnapUser) => {
     if (!isDevLabEnvironment()) return;
+    if (demoUser.assignments.role === 'CENTRAL_ADMIN') return;
     setIsOfficialSession(false);
+    setIsEvaluationSession(false);
     setAuthError(null);
     setAuthInfo(null);
     setCurrentUser(demoUser);
@@ -696,7 +734,34 @@ export default function App() {
     setBannerNotice(`Modo DEV: ${demoUser.profile.fullName} (${demoUser.assignments.role}).`);
   };
 
+  const handleEnterEvaluationUser = (evalUser: PnapUser) => {
+    if (!isEvaluationModeEnabled()) return;
+    if (evalUser.assignments.role === 'CENTRAL_ADMIN') {
+      setBannerNotice('Portal Administrativo (CENTRAL_ADMIN) excluído do modo Avaliação Técnica.');
+      return;
+    }
+    pnapStore.restoreDemoStats();
+    setIsOfficialSession(false);
+    setIsEvaluationSession(true);
+    setVerifiedAdminSession(null);
+    setAdminOverview(null);
+    setActiveArea('operational');
+    setAuthError(null);
+    setAuthInfo(null);
+    setCurrentUser(evalUser);
+    sessionUnlockedUidRef.current = null;
+    applyRoleDirectLanding(evalUser);
+    setSessionStage('AUTHENTICATED');
+    const provLabel =
+      PROVINCES_DATA[evalUser.assignments.assignedProvinceId]?.name ||
+      evalUser.assignments.assignedProvinceId.toUpperCase();
+    setBannerNotice(
+      `Avaliação Técnica · ${evalUser.profile.rank} · ${provLabel}.`
+    );
+  };
+
   const loadAdminOverview = async () => {
+    if (isEvaluationSession) return;
     if (!isApiConfigured() || !auth.currentUser) {
       setAdminOverview(null);
       setAdminOverviewError(
@@ -719,6 +784,13 @@ export default function App() {
   };
 
   const handleRequestAdminAccess = () => {
+    if (isEvaluationSession) {
+      setVerifiedAdminSession(null);
+      setActiveArea('operational');
+      setActiveModal(null);
+      setBannerNotice('Portal Administrativo indisponível em modo de Avaliação Técnica.');
+      return;
+    }
     if (!canEnterAdminPanel(currentUser.assignments.role)) {
       setBannerNotice('Acesso restrito exclusivamente à Direcção Geral Central (CENTRAL_ADMIN).');
       return;
@@ -741,6 +813,7 @@ export default function App() {
   };
 
   const handleAdminSessionVerified = (session: VerifiedAdminSession) => {
+    if (isEvaluationSession) return;
     setVerifiedAdminSession(session);
     setActiveModal(null);
     setActiveArea('admin');
@@ -755,9 +828,15 @@ export default function App() {
     setBannerNotice('Sessão administrativa bloqueada.');
   };
 
+  const canSwitchSandboxScope =
+    !isOfficialSession &&
+    ((isEvaluationSession && isEvaluationModeEnabled()) || isDevLabEnvironment());
+
   const handleSelectProvincialScope = (provId: ProvinceId) => {
-    if (isOfficialSession || !isDevLabEnvironment()) return;
-    const provUser = buildProvincialCommandUser(provId);
+    if (!canSwitchSandboxScope) return;
+    const provUser = isEvaluationSession
+      ? buildEvaluationPnapUser({ provinceId: provId, roleKey: 'PROVINCIAL_COMMAND' })
+      : buildProvincialCommandUser(provId);
     setCurrentUser(provUser);
     setSelectedProvinceId(provId);
     setVerifiedAdminSession(null);
@@ -768,8 +847,26 @@ export default function App() {
     );
   };
 
+  const handleSelectEvaluationRoleInProvince = (roleKey: EvaluationRoleKey) => {
+    if (!isEvaluationSession || !isEvaluationModeEnabled()) return;
+    const evalUser = buildEvaluationPnapUser({
+      provinceId: selectedProvinceId,
+      roleKey
+    });
+    if (evalUser.assignments.role === 'CENTRAL_ADMIN') return;
+    setCurrentUser(evalUser);
+    setVerifiedAdminSession(null);
+    applyRoleDirectLanding(evalUser);
+    setActiveModal(null);
+    setBannerNotice(
+      `Avaliação Técnica · ${evalUser.profile.rank} · ${
+        PROVINCES_DATA[selectedProvinceId]?.name || selectedProvinceId.toUpperCase()
+      }.`
+    );
+  };
+
   const handleRoleChange = (userId: string) => {
-    if (isOfficialSession || !isDevLabEnvironment()) return;
+    if (!canSwitchSandboxScope) return;
     const user = MOCK_USERS.find((u) => u.uid === userId && u.assignments.role !== 'CENTRAL_ADMIN');
     if (!user) return;
 
@@ -1053,6 +1150,7 @@ export default function App() {
             : undefined
         }
         onEnterDevDemoUser={handleEnterDevDemoUser}
+        onEnterEvaluationUser={handleEnterEvaluationUser}
       />
     );
   }
@@ -1099,8 +1197,9 @@ export default function App() {
           selectedProvinceId={selectedProvinceId}
           currentEstablishment={currentEstablishment}
           activeArea={activeArea}
-          adminVerified={Boolean(verifiedAdminSession)}
+          adminVerified={!isEvaluationSession && Boolean(verifiedAdminSession)}
           isOfficialSession={isOfficialSession}
+          isEvaluationSession={isEvaluationSession}
           onRequestAdminAccess={handleRequestAdminAccess}
           onExitAdmin={() => setActiveArea('operational')}
           onLockAdminSession={handleLockAdminSession}
@@ -1122,7 +1221,9 @@ export default function App() {
               <div className="flex items-center justify-between border-b border-blue-800/80 pb-2">
                 <span className="text-xs font-bold uppercase tracking-wider text-blue-300 flex items-center gap-1.5">
                   <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  Passaporte de Sessão e Isolamento
+                  {isEvaluationSession
+                    ? 'Sessão de Avaliação Técnica'
+                    : 'Passaporte de Sessão e Isolamento'}
                 </span>
                 <button
                   type="button"
@@ -1145,63 +1246,87 @@ export default function App() {
                   <span>{scopeEnvelope.levelLabel}</span>
                   <span>
                     {scopeEnvelope.inheritanceMode === 'EXPLICIT_ONLY'
-                      ? 'Confinamento estrito'
-                      : 'Herda subestruturas'}
+                      ? 'Âmbito isolado'
+                      : 'Inclui níveis subordinados'}
                   </span>
                 </div>
               </div>
 
-              {/* Controlos de Bloqueio por PIN e Troca de Conta */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveModal(null);
-                    handleLockTerminal();
-                  }}
-                  className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-[#152e55] border border-blue-800/70 text-slate-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Lock className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                  <span>Bloquear (PIN)</span>
-                </button>
+              {/* Controlos de Bloqueio / Troca de Perfil */}
+              {isEvaluationSession ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModal(null);
+                      handleLockTerminal();
+                    }}
+                    className="py-2 px-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
+                    <span>Voltar ao Seletor (Portal)</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveModal(null);
-                    setAuthError(null);
-                    setAuthInfo(null);
-                    setIsChangingExistingPin(true);
-                    setSessionStage('PIN_SETUP');
-                  }}
-                  className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-[#152e55] border border-blue-800/70 text-slate-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <KeyRound className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  <span>Alterar PIN</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-[#152e55] border border-blue-800/70 text-slate-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <span>Continuar Avaliação</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModal(null);
+                      handleLockTerminal();
+                    }}
+                    className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-[#152e55] border border-blue-800/70 text-slate-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                    <span>Bloquear (PIN)</span>
+                  </button>
 
-                <button
-                  type="button"
-                  disabled={authBusy}
-                  onClick={() => void handleFirebaseSignOut(true)}
-                  className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-rose-950/60 border border-blue-900/60 hover:border-rose-700/60 text-slate-300 hover:text-rose-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <LogOut className="w-3.5 h-3.5 shrink-0" />
-                  <span>Trocar Conta</span>
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModal(null);
+                      setAuthError(null);
+                      setAuthInfo(null);
+                      setIsChangingExistingPin(true);
+                      setSessionStage('PIN_SETUP');
+                    }}
+                    className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-[#152e55] border border-blue-800/70 text-slate-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>Alterar PIN</span>
+                  </button>
 
-              {!isOfficialSession && isDevLabEnvironment() && (
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={() => void handleFirebaseSignOut(true)}
+                    className="py-2 px-2.5 rounded-xl bg-[#0b192c] hover:bg-rose-950/60 border border-blue-900/60 hover:border-rose-700/60 text-slate-300 hover:text-rose-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
+                    <span>Trocar Conta</span>
+                  </button>
+                </div>
+              )}
+
+              {canSwitchSandboxScope && (
                 <>
                   <div>
                     <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                      Simulador DEV · Nível Provincial (21 Províncias)
+                      {isEvaluationSession
+                        ? 'Troca Rápida de Província (21 Províncias RDPA 2024)'
+                        : 'Simulador DEV · Nível Provincial (21 Províncias)'}
                     </div>
                     <div className="grid grid-cols-3 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
-                      {Object.values(PROVINCES_DATA).map((prov) => {
-                        const isActiveProv =
-                          currentUser.assignments.role === 'PROVINCIAL_COMMAND' &&
-                          selectedProvinceId === prov.id;
+                      {getEvaluationProvincesList().map((prov) => {
+                        const isActiveProv = selectedProvinceId === prov.id;
                         return (
                           <button
                             key={prov.id}
@@ -1220,43 +1345,68 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div>
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                      Simulador DEV · Perfis Especializados
-                    </div>
-                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
-                      {MOCK_USERS.filter(
-                        (u) =>
-                          u.assignments.role !== 'CENTRAL_ADMIN' &&
-                          u.assignments.role !== 'PROVINCIAL_COMMAND'
-                      ).map((user) => {
-                        const isCurrent = currentUser.uid === user.uid;
-                        return (
+                  {isEvaluationSession ? (
+                    <div>
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                        Selecionar Perfil em {provinceName}
+                      </div>
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                        {EVALUATION_ROLE_DEFINITIONS.map((roleDef) => (
                           <button
-                            key={user.uid}
+                            key={roleDef.key}
                             type="button"
-                            onClick={() => handleRoleChange(user.uid)}
-                            className={`w-full text-left p-2 rounded-xl text-xs border transition-all cursor-pointer ${
-                              isCurrent
-                                ? 'bg-blue-600 text-white border-blue-400 font-semibold'
-                                : 'bg-[#0b192c] text-slate-300 border-blue-900/60 hover:bg-[#152e55]'
-                            }`}
+                            onClick={() => handleSelectEvaluationRoleInProvince(roleDef.key)}
+                            className="w-full text-left p-2 rounded-xl text-xs border bg-[#0b192c] text-slate-200 border-blue-900/60 hover:bg-[#152e55] transition-all cursor-pointer flex items-center justify-between gap-2"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-bold truncate">{user.profile.fullName}</span>
-                              <span className="text-[10px] text-blue-200 shrink-0">
-                                {user.assignments.role}
-                              </span>
-                            </div>
-                            <div className="text-[10px] opacity-80 truncate">
-                              {user.profile.rank} ·{' '}
-                              <span className="capitalize">{user.assignments.assignedProvinceId}</span>
-                            </div>
+                            <span className="font-semibold truncate">{roleDef.label}</span>
+                            <span className="text-[10px] text-amber-300 shrink-0">
+                              {roleDef.hierarchyBadge}
+                            </span>
                           </button>
-                        );
-                      })}
+                        ))}
+                      </div>
                     </div>
-                  </div>
+                  ) : (
+                    <div>
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                        Simulador DEV · Perfis Especializados
+                      </div>
+                      <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
+                        {MOCK_USERS.filter(
+                          (u) =>
+                            u.assignments.role !== 'CENTRAL_ADMIN' &&
+                            u.assignments.role !== 'PROVINCIAL_COMMAND'
+                        ).map((user) => {
+                          const isCurrent = currentUser.uid === user.uid;
+                          return (
+                            <button
+                              key={user.uid}
+                              type="button"
+                              onClick={() => handleRoleChange(user.uid)}
+                              className={`w-full text-left p-2 rounded-xl text-xs border transition-all cursor-pointer ${
+                                isCurrent
+                                  ? 'bg-blue-600 text-white border-blue-400 font-semibold'
+                                  : 'bg-[#0b192c] text-slate-300 border-blue-900/60 hover:bg-[#152e55]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold truncate">{user.profile.fullName}</span>
+                                <span className="text-[10px] text-blue-200 shrink-0">
+                                  {user.assignments.role}
+                                </span>
+                              </div>
+                              <div className="text-[10px] opacity-80 truncate">
+                                {user.profile.rank} ·{' '}
+                                <span className="capitalize">
+                                  {user.assignments.assignedProvinceId}
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -1264,7 +1414,7 @@ export default function App() {
         )}
 
         {/* CORPO PRINCIPAL SEPARADO POR ÁREA */}
-        {activeArea === 'admin' && verifiedAdminSession ? (
+        {activeArea === 'admin' && !isEvaluationSession && verifiedAdminSession ? (
           <div className="flex-1 min-h-0 my-2 flex flex-col overflow-hidden">
             <AdminShell
               currentUser={currentUser}
@@ -1317,13 +1467,32 @@ export default function App() {
                 </div>
               )}
 
-              {!sessionAlert && !syncError && !isOfficialSession && isDevLabEnvironment() && (
-                <div className="bg-amber-950/55 border border-amber-600/40 text-amber-200 px-3 py-1.5 rounded-xl text-[10px] sm:text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0">
+              {!sessionAlert && !syncError && !isOfficialSession && isEvaluationSession && (
+                <div className="bg-amber-950/55 border border-amber-500/40 text-amber-100 px-3 py-1.5 rounded-xl text-[10px] sm:text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0">
                   <span className="whitespace-normal leading-snug min-w-0 flex-1">
-                    Simulador DEV local — dados em memória para testes de interface.
+                    Modo de Avaliação Técnica · Dados de demonstração locais · Administração Central desativada.
                   </span>
+                  <button
+                    type="button"
+                    onClick={handleLockTerminal}
+                    className="px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-amber-200 font-semibold shrink-0 cursor-pointer"
+                  >
+                    Trocar Perfil / Província
+                  </button>
                 </div>
               )}
+
+              {!sessionAlert &&
+                !syncError &&
+                !isOfficialSession &&
+                !isEvaluationSession &&
+                isDevLabEnvironment() && (
+                  <div className="bg-amber-950/55 border border-amber-600/40 text-amber-200 px-3 py-1.5 rounded-xl text-[10px] sm:text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                    <span className="whitespace-normal leading-snug min-w-0 flex-1">
+                      Simulador DEV local — dados em memória para testes de interface.
+                    </span>
+                  </div>
+                )}
 
               {bannerNotice && (
                 <div className="bg-blue-950/90 border border-blue-600/60 text-blue-200 px-3 py-1.5 rounded-xl text-[11px] flex items-start justify-between gap-2 shrink-0">
@@ -1632,28 +1801,33 @@ export default function App() {
       )}
 
       {/* MODAL 6: PROVISIONAMENTO ESTRUTURAL (Acesso exclusivo via Painel Administrativo) */}
-      {activeModal === 'provisionamento' && verifiedAdminSession && canEnterAdminPanel(currentUser.assignments.role) && (
-        <ProvisionamentoModal
-          currentUser={currentUser}
-          apiActive={apiActive}
-          onClose={() => {
-            setActiveModal(null);
-            if (activeArea === 'admin') {
-              void loadAdminOverview();
-            }
-          }}
-          presetProvinceId={selectedProvinceId}
-        />
-      )}
+      {activeModal === 'provisionamento' &&
+        !isEvaluationSession &&
+        verifiedAdminSession &&
+        canEnterAdminPanel(currentUser.assignments.role) && (
+          <ProvisionamentoModal
+            currentUser={currentUser}
+            apiActive={apiActive}
+            onClose={() => {
+              setActiveModal(null);
+              if (activeArea === 'admin') {
+                void loadAdminOverview();
+              }
+            }}
+            presetProvinceId={selectedProvinceId}
+          />
+        )}
 
       {/* MODAL 7: PORTA DE ENTRADA ADMINISTRATIVA (Gmail Institucional + 2.ª Verificação Individual) */}
-      {activeModal === 'admin_auth_gate' && canEnterAdminPanel(currentUser.assignments.role) && (
-        <AdminAuthGateModal
-          firebaseUser={firebaseUser}
-          onVerified={handleAdminSessionVerified}
-          onClose={() => setActiveModal(null)}
-        />
-      )}
+      {activeModal === 'admin_auth_gate' &&
+        !isEvaluationSession &&
+        canEnterAdminPanel(currentUser.assignments.role) && (
+          <AdminAuthGateModal
+            firebaseUser={firebaseUser}
+            onVerified={handleAdminSessionVerified}
+            onClose={() => setActiveModal(null)}
+          />
+        )}
     </div>
   );
 }

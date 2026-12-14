@@ -33,7 +33,18 @@ import {
   resolveScopeEnvelope,
   validatePinFormat
 } from '../../utils/scopePolicy';
-import { isDevLabEnvironment } from '../../utils/envGuard';
+import { isDevLabEnvironment, isEvaluationModeEnabled } from '../../utils/envGuard';
+import {
+  buildEvaluationPnapUser,
+  EVALUATION_ESTABLISHMENT_ROLES,
+  getEvaluationBlocks,
+  getEvaluationEstablishments,
+  getEvaluationPavilions,
+  getEvaluationProvincesList,
+  getEvaluationRoleDefinition,
+  type EvaluationCascadeDepth,
+  type EvaluationRoleKey
+} from '../../utils/evaluationPersona';
 import { PinDigitBoxes } from './PinDigitBoxes';
 
 export type LoginPortalMode =
@@ -62,6 +73,7 @@ interface PnapLoginPortalProps {
   onRetryProvisioning?: () => Promise<void> | void;
   onReturnToPinLock?: () => void;
   onEnterDevDemoUser?: (user: PnapUser) => void;
+  onEnterEvaluationUser?: (user: PnapUser) => void;
 }
 
 interface CommandChainStep {
@@ -70,6 +82,7 @@ interface CommandChainStep {
   scopeLevel?: HierarchyScopeLevel;
   icon: React.ComponentType<{ className?: string }>;
   dividerAfter?: boolean;
+  filledIcon?: boolean;
 }
 
 const COMMAND_CHAIN_STEPS: CommandChainStep[] = [
@@ -77,7 +90,8 @@ const COMMAND_CHAIN_STEPS: CommandChainStep[] = [
     id: 'ministro',
     label: 'Ministro do Interior',
     icon: Star,
-    dividerAfter: true
+    dividerAfter: true,
+    filledIcon: true
   },
   {
     id: 'direcao_geral',
@@ -131,6 +145,39 @@ const LANDING_LABELS: Record<string, string> = {
   agenda: 'Agenda Operacional'
 };
 
+/**
+ * Gera os dentes da meia roda dentada oficial da Bandeira de Angola em coordenadas SVG.
+ */
+function buildHalfGearPath(cx: number, cy: number, rInner: number, rOuter: number, rTeeth: number): string {
+  const startDeg = -85;
+  const endDeg = 128;
+  const teethCount = 9;
+  const step = (endDeg - startDeg) / teethCount;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const pt = (r: number, deg: number) =>
+    `${(cx + r * Math.cos(toRad(deg))).toFixed(2)} ${(cy + r * Math.sin(toRad(deg))).toFixed(2)}`;
+
+  const parts: string[] = [`M ${pt(rOuter, startDeg)}`];
+  for (let i = 0; i < teethCount; i += 1) {
+    const a0 = startDeg + i * step;
+    const a1 = a0 + step * 0.25;
+    const a2 = a0 + step * 0.58;
+    const a3 = a0 + step * 0.82;
+    const a4 = a0 + step;
+    parts.push(`L ${pt(rOuter, a1)}`);
+    parts.push(`L ${pt(rTeeth, a1 + 1.2)}`);
+    parts.push(`L ${pt(rTeeth, a2)}`);
+    parts.push(`L ${pt(rOuter, a3)}`);
+    parts.push(`L ${pt(rOuter, a4)}`);
+  }
+  parts.push(`L ${pt(rInner, endDeg)}`);
+  parts.push(`A ${rInner} ${rInner} 0 0 0 ${pt(rInner, startDeg)}`);
+  parts.push('Z');
+  return parts.join(' ');
+}
+
+const ANGOLA_HALF_GEAR_D = buildHalfGearPath(416, 86, 29, 36, 42);
+
 export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
   mode,
   busy = false,
@@ -149,7 +196,8 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
   onSwitchAccount,
   onRetryProvisioning,
   onReturnToPinLock,
-  onEnterDevDemoUser
+  onEnterDevDemoUser,
+  onEnterEvaluationUser
 }) => {
   const [pinInput, setPinInput] = useState('');
   const [setupCurrentPin, setSetupCurrentPin] = useState('');
@@ -160,8 +208,92 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
   const [showDevLab, setShowDevLab] = useState(false);
   const [showTouchKeypad, setShowTouchKeypad] = useState(false);
   const [hoveredProvinceId, setHoveredProvinceId] = useState<ProvinceId | null>(null);
+  const [brasaoLoadFailed, setBrasaoLoadFailed] = useState(false);
 
-  const showDevSandbox = isDevLabEnvironment() && Boolean(onEnterDevDemoUser);
+  const evaluationEnabled = isEvaluationModeEnabled() && Boolean(onEnterEvaluationUser);
+  const [terminalTab, setTerminalTab] = useState<'OFFICIAL' | 'EVALUATION'>(() =>
+    evaluationEnabled ? 'EVALUATION' : 'OFFICIAL'
+  );
+  useEffect(() => {
+    if (!evaluationEnabled) {
+      setTerminalTab('OFFICIAL');
+    } else if (mode === 'PIN_SETUP' || mode === 'PROVISIONING_DENIED') {
+      setTerminalTab('OFFICIAL');
+    }
+  }, [evaluationEnabled, mode]);
+
+  const isEvaluationTab =
+    evaluationEnabled && mode !== 'BOOTING' && !isChangingExistingPin && terminalTab === 'EVALUATION';
+
+  const provincesList = useMemo(() => getEvaluationProvincesList(), []);
+  const [evalDrillLevel, setEvalDrillLevel] = useState<EvaluationCascadeDepth>('PROVINCE');
+  const [evalProvinceId, setEvalProvinceId] = useState<ProvinceId>('luanda');
+  const [evalEstablishmentRoleKey, setEvalEstablishmentRoleKey] =
+    useState<EvaluationRoleKey>('ESTABLISHMENT_DIRECTOR');
+  const [evalEstablishmentId, setEvalEstablishmentId] = useState<string>('');
+  const [evalPavilionId, setEvalPavilionId] = useState<string>('');
+  const [evalBlockId, setEvalBlockId] = useState<string>('');
+
+  const effectiveEvalRoleKey: EvaluationRoleKey = useMemo(() => {
+    if (evalDrillLevel === 'BLOCK') return 'BLOCK_CHIEF';
+    if (evalDrillLevel === 'PAVILION') return 'PAVILION_CHIEF';
+    if (evalDrillLevel === 'ESTABLISHMENT') return evalEstablishmentRoleKey;
+    return 'PROVINCIAL_COMMAND';
+  }, [evalDrillLevel, evalEstablishmentRoleKey]);
+
+  const evalRoleDef = useMemo(
+    () => getEvaluationRoleDefinition(effectiveEvalRoleKey),
+    [effectiveEvalRoleKey]
+  );
+  const evalEstablishments = useMemo(
+    () => getEvaluationEstablishments(evalProvinceId),
+    [evalProvinceId]
+  );
+  const resolvedEvalEstablishment = useMemo(
+    () =>
+      evalEstablishments.find((e) => e.establishmentId === evalEstablishmentId) ||
+      evalEstablishments[0] ||
+      null,
+    [evalEstablishments, evalEstablishmentId]
+  );
+  const evalPavilions = useMemo(
+    () => getEvaluationPavilions(resolvedEvalEstablishment),
+    [resolvedEvalEstablishment]
+  );
+  const resolvedEvalPavilion = useMemo(
+    () =>
+      evalPavilions.find((p) => p.pavilionId === evalPavilionId) || evalPavilions[0] || null,
+    [evalPavilions, evalPavilionId]
+  );
+  const evalBlocks = useMemo(
+    () => getEvaluationBlocks(resolvedEvalPavilion),
+    [resolvedEvalPavilion]
+  );
+  const resolvedEvalBlock = useMemo(
+    () => evalBlocks.find((b) => b.blockId === evalBlockId) || evalBlocks[0] || null,
+    [evalBlocks, evalBlockId]
+  );
+
+  const evaluationPreviewUser = useMemo(() => {
+    if (!isEvaluationTab) return null;
+    return buildEvaluationPnapUser({
+      provinceId: evalProvinceId,
+      roleKey: effectiveEvalRoleKey,
+      establishmentId: resolvedEvalEstablishment?.establishmentId,
+      pavilionId: resolvedEvalPavilion?.pavilionId,
+      blockId: resolvedEvalBlock?.blockId
+    });
+  }, [
+    isEvaluationTab,
+    evalProvinceId,
+    effectiveEvalRoleKey,
+    resolvedEvalEstablishment?.establishmentId,
+    resolvedEvalPavilion?.pavilionId,
+    resolvedEvalBlock?.blockId
+  ]);
+
+  const showDevSandbox =
+    !evaluationEnabled && isDevLabEnvironment() && Boolean(onEnterDevDemoUser);
 
   useEffect(() => {
     setLocalError(null);
@@ -175,6 +307,28 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
   }, [mode]);
 
   const activeSubject = useMemo(() => {
+    if (evaluationPreviewUser) {
+      const env = resolveScopeEnvelope(evaluationPreviewUser);
+      const policy = getRoleWorkspacePolicy(evaluationPreviewUser.assignments.role);
+      const defaultView = getDefaultOperationalViewForRole(evaluationPreviewUser.assignments.role);
+      const provName =
+        PROVINCES_DATA[env.assignedProvinceId as ProvinceId]?.name ||
+        env.assignedProvinceId.toUpperCase();
+      return {
+        fullName: evaluationPreviewUser.profile.fullName,
+        rank: evaluationPreviewUser.profile.rank,
+        badgeNumber: evaluationPreviewUser.profile.badgeNumber,
+        email: evaluationPreviewUser.profile.email,
+        roleTitle: policy.roleTitle,
+        landingLabel: LANDING_LABELS[defaultView] || policy.roleTitle,
+        provinceId: env.assignedProvinceId,
+        provinceName: provName,
+        hierarchyLevel: env.level,
+        hierarchyLevelLabel: env.levelLabel,
+        inheritanceMode: env.inheritanceMode
+      };
+    }
+
     if (authenticatedUser) {
       const env = resolveScopeEnvelope(authenticatedUser);
       const policy = getRoleWorkspacePolicy(authenticatedUser.assignments.role);
@@ -223,7 +377,7 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
     }
 
     return null;
-  }, [authenticatedUser, boundProfile, firebaseEmail]);
+  }, [evaluationPreviewUser, authenticatedUser, boundProfile, firebaseEmail]);
 
   const activeScopeIndex = useMemo(() => {
     if (!activeSubject) return -1;
@@ -309,6 +463,9 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
   };
 
   const highlightedProvinceId: ProvinceId = useMemo(() => {
+    if (isEvaluationTab) {
+      return hoveredProvinceId || evalProvinceId;
+    }
     if (hoveredProvinceId && (!activeSubject || activeSubject.provinceId === 'all')) {
       return hoveredProvinceId;
     }
@@ -316,7 +473,7 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
       return activeSubject.provinceId as ProvinceId;
     }
     return 'luanda';
-  }, [activeSubject, hoveredProvinceId]);
+  }, [isEvaluationTab, evalProvinceId, activeSubject, hoveredProvinceId]);
 
   const highlightedProvinceMeta = useMemo(
     () => ANGOLA_PROJECTED_PROVINCES.find((p) => p.provinceId === highlightedProvinceId),
@@ -326,120 +483,225 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
   const displayedError = localError || errorMessage;
 
   return (
-    <div className="pnap-portal-canvas min-h-[100dvh] w-full text-slate-100 relative overflow-x-hidden flex flex-col justify-between selection:bg-blue-600 selection:text-white">
-      {/* Faixa decorativa cromática discreta no canto superior direito (sem brasões inventados) */}
+    <div className="pnap-portal-canvas min-h-[100dvh] w-full text-slate-100 relative overflow-x-hidden flex flex-col justify-center py-4 sm:py-6 selection:bg-blue-600 selection:text-white">
+      {/* Bandeira Nacional de Angola em SVG vetorial ondulada no canto superior direito */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute top-0 right-0 w-[440px] h-[190px] opacity-65 overflow-hidden"
+        className="pointer-events-none absolute top-0 right-0 w-[210px] sm:w-[490px] lg:w-[560px] h-[112px] sm:h-[215px] overflow-hidden"
       >
-        <div
-          className="absolute -top-16 -right-12 w-[480px] h-36 -rotate-12 blur-[1px]"
-          style={{
-            background:
-              'linear-gradient(180deg, rgba(185,28,28,0.85) 0%, rgba(153,27,27,0.7) 48%, rgba(7,10,18,0.92) 52%, rgba(7,10,18,0.2) 100%)'
-          }}
-        />
-      </div>
+        <svg viewBox="0 0 560 220" className="w-full h-full" preserveAspectRatio="xMaxYMin slice">
+          <defs>
+            <linearGradient id="angola-flag-red" x1="0%" y1="0%" x2="100%" y2="55%">
+              <stop offset="0%" stopColor="#881317" stopOpacity="0.2" />
+              <stop offset="35%" stopColor="#c81e1e" stopOpacity="0.88" />
+              <stop offset="72%" stopColor="#dc2626" stopOpacity="0.95" />
+              <stop offset="100%" stopColor="#7f1d1d" stopOpacity="0.9" />
+            </linearGradient>
+            <linearGradient id="angola-flag-black" x1="0%" y1="0%" x2="100%" y2="40%">
+              <stop offset="0%" stopColor="#020817" stopOpacity="0.1" />
+              <stop offset="40%" stopColor="#070b14" stopOpacity="0.9" />
+              <stop offset="80%" stopColor="#05070d" stopOpacity="0.96" />
+              <stop offset="100%" stopColor="#020611" stopOpacity="0.85" />
+            </linearGradient>
+            <linearGradient id="angola-flag-sheen" x1="15%" y1="0%" x2="85%" y2="100%">
+              <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
+              <stop offset="45%" stopColor="#ffffff" stopOpacity="0.14" />
+              <stop offset="68%" stopColor="#000000" stopOpacity="0.22" />
+              <stop offset="100%" stopColor="#000000" stopOpacity="0" />
+            </linearGradient>
+            <linearGradient id="angola-flag-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#fef08a" />
+              <stop offset="45%" stopColor="#facc15" />
+              <stop offset="100%" stopColor="#ca8a04" />
+            </linearGradient>
+            <radialGradient id="angola-flag-fade" cx="84%" cy="22%" r="70%">
+              <stop offset="0%" stopColor="white" stopOpacity="1" />
+              <stop offset="68%" stopColor="white" stopOpacity="0.85" />
+              <stop offset="100%" stopColor="white" stopOpacity="0" />
+            </radialGradient>
+            <mask id="angola-flag-mask">
+              <rect width="560" height="220" fill="url(#angola-flag-fade)" />
+            </mask>
+          </defs>
 
-      {/* Conteúdo Principal Centrado */}
-      <div className="relative z-10 w-full max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-3 flex-1 flex flex-col justify-between gap-4 sm:gap-5">
-        {/* Cabeçalho Institucional */}
-        <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-          <div className="flex flex-wrap items-center gap-3.5 sm:gap-5">
-            {/* Selo Institucional Oficial Reutilizado (Lucide Shield sem inventar brasão) */}
-            <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-gradient-to-b from-amber-300/20 via-blue-900/60 to-[#06142b] border-2 border-[#f5b82e]/75 shadow-[0_0_24px_rgba(245,184,46,0.22)] flex items-center justify-center shrink-0">
-              <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-[#09224a] border border-sky-400/35 flex items-center justify-center text-[#f5b82e]">
-                <Shield className="w-6 h-6 sm:w-7 sm:h-7 stroke-[2]" />
-              </div>
-            </div>
-
-            {/* Designação Oficial */}
-            <div className="min-w-0 leading-tight">
-              <div className="font-pnap-serif text-xs sm:text-sm font-bold tracking-[0.12em] text-white uppercase">
-                República de Angola
-              </div>
-              <div className="font-pnap-serif text-xs sm:text-sm font-semibold tracking-[0.08em] text-slate-100 uppercase mt-0.5">
-                Ministério do Interior
-              </div>
-              <div className="font-pnap-serif text-sm sm:text-base font-bold tracking-[0.09em] text-[#f5b82e] uppercase mt-0.5">
-                Serviço Penitenciário
-              </div>
-            </div>
-
-            {/* Separador Vertical Dourado */}
-            <div
-              aria-hidden="true"
-              className="hidden sm:block w-[1.5px] h-14 bg-gradient-to-b from-[#f5b82e]/30 via-[#f5b82e] to-[#f5b82e]/30"
+          <g mask="url(#angola-flag-mask)">
+            {/* Faixa Superior Vermelha */}
+            <path
+              d="M 110 -12 C 235 28, 365 -26, 568 18 L 568 106 C 420 74, 278 122, 145 58 Z"
+              fill="url(#angola-flag-red)"
+            />
+            {/* Faixa Inferior Preta */}
+            <path
+              d="M 145 58 C 278 122, 420 74, 568 106 L 568 205 C 405 162, 275 198, 178 118 Z"
+              fill="url(#angola-flag-black)"
+            />
+            {/* Luz e Dobra de Tecido */}
+            <path
+              d="M 125 0 C 265 44, 390 -10, 568 35 L 568 190 C 405 150, 285 182, 175 104 Z"
+              fill="url(#angola-flag-sheen)"
             />
 
-            {/* Marca PNAP */}
-            <div className="min-w-0">
-              <div className="font-pnap-serif text-3xl sm:text-4xl font-extrabold tracking-[0.08em] text-white leading-none">
-                PNAP
+            {/* Insígnia Dourada da Bandeira (Meia Roda Dentada + Catana + Estrela) */}
+            <g transform="translate(8, 2) rotate(-8 416 86)">
+              <path d={ANGOLA_HALF_GEAR_D} fill="url(#angola-flag-gold)" />
+              {/* Estrela de 5 pontas */}
+              <polygon
+                points="401,56 404.6,66.2 415.4,66.4 406.8,72.9 409.9,83.2 401,77.1 392.1,83.2 395.2,72.9 386.6,66.4 397.4,66.2"
+                fill="url(#angola-flag-gold)"
+              />
+              {/* Catana (lâmina curva + cabo) */}
+              <path
+                d="M 378 82 C 380 95, 392 103, 412 114 L 424 122 L 429 116 L 417 107 C 398 96, 387 89, 378 82 Z"
+                fill="url(#angola-flag-gold)"
+              />
+              <path
+                d="M 425 121 L 442 135 C 446 138, 444 144, 439 142 L 422 126 Z"
+                fill="url(#angola-flag-gold)"
+              />
+            </g>
+          </g>
+        </svg>
+      </div>
+
+      {/* Container Principal Compacto e Coeso */}
+      <div className="relative z-10 w-full max-w-[1300px] mx-auto px-4 sm:px-6 lg:px-8 flex flex-col gap-4 sm:gap-5">
+        {/* Cabeçalho Institucional (próximo aos dois painéis) */}
+        <header className="flex flex-wrap items-center gap-3 sm:gap-5 pr-14 sm:pr-44">
+          {/* Brasão Institucional Autorizado (public/assets/brasao-oficial.png com fallback limpo) */}
+          <div className="shrink-0 flex items-center justify-center">
+            {!brasaoLoadFailed ? (
+              <img
+                src="/assets/brasao-oficial.png"
+                alt="Brasão Oficial da República de Angola"
+                referrerPolicy="no-referrer"
+                onError={() => setBrasaoLoadFailed(true)}
+                className="h-12 sm:h-[68px] w-auto object-contain drop-shadow-[0_6px_14px_rgba(0,0,0,0.65)] select-none"
+              />
+            ) : (
+              <div className="w-12 h-12 sm:w-16 sm:h-16 rounded-full bg-[#09224a] border-2 border-[#f5b82e]/75 flex items-center justify-center text-[#f5b82e]">
+                <Shield className="w-6 h-6 sm:w-7 sm:h-7 stroke-[2]" />
               </div>
-              <div className="text-xs sm:text-[13px] text-slate-200 leading-snug mt-1">
-                Plataforma Nacional de
-                <span className="block">Administração Prisional</span>
-              </div>
+            )}
+          </div>
+
+          {/* Designação Oficial */}
+          <div className="min-w-0 leading-[1.18]">
+            <div className="font-pnap-serif text-[11px] sm:text-[15px] font-bold tracking-[0.07em] text-white uppercase">
+              República de Angola
+            </div>
+            <div className="font-pnap-serif text-[11px] sm:text-[15px] font-bold tracking-[0.06em] text-slate-100 uppercase">
+              Ministério do Interior
+            </div>
+            <div className="font-pnap-serif text-xs sm:text-[18px] font-bold tracking-[0.06em] text-[#f5b82e] uppercase mt-0.5">
+              Serviço Penitenciário
+            </div>
+          </div>
+
+          {/* Separador Vertical Dourado */}
+          <div
+            aria-hidden="true"
+            className="hidden sm:block w-[2px] h-14 bg-gradient-to-b from-[#f5b82e]/30 via-[#f5b82e] to-[#f5b82e]/30 shrink-0"
+          />
+
+          {/* Marca PNAP */}
+          <div className="min-w-0">
+            <div className="font-pnap-serif text-2xl sm:text-[42px] font-extrabold tracking-[0.06em] text-white leading-[0.92]">
+              PNAP
+            </div>
+            <div className="text-[11px] sm:text-[13px] text-slate-200 leading-tight mt-0.5 sm:mt-1">
+              Plataforma Nacional de
+              <span className="block">Administração Prisional</span>
             </div>
           </div>
         </header>
 
-        {/* Grelha Principal de Dois Painéis */}
-        <main className="grid grid-cols-1 lg:grid-cols-[1.14fr_0.86fr] gap-5 xl:gap-7 items-stretch my-auto">
-          {/* Painel Esquerdo: Mapa Vetorial de Angola + Cadeia de Comando + Indicadores de Segurança */}
+        {/* Grelha Principal de Dois Painéis (no mobile, Terminal aparece primeiro para QR Code rápido) */}
+        <main className="grid grid-cols-1 lg:grid-cols-[1.22fr_0.86fr] gap-5 xl:gap-7 items-stretch">
+          {/* Painel Esquerdo: Mapa Geográfico RDPA 2024 + Cadeia de Comando + Indicadores de Segurança */}
           <section
             aria-label="Mapa territorial e cadeia de comando"
-            className="pnap-glass-panel rounded-2xl p-4 sm:p-6 flex flex-col justify-between gap-4"
+            className="order-2 lg:order-1 min-w-0 pnap-glass-panel rounded-2xl p-4 sm:p-6 flex flex-col justify-between gap-4"
           >
-            <div className="grid grid-cols-1 md:grid-cols-[1.03fr_0.97fr] gap-4 sm:gap-5 items-center flex-1">
-              {/* Sub-coluna Mapa SVG de Angola (21 Províncias RDPA 2024) */}
-              <div className="flex flex-col items-center justify-center relative">
-                <div className="w-full max-w-[330px] aspect-[500/540] relative flex items-center justify-center">
+            <div className="grid grid-cols-1 md:grid-cols-[1.06fr_0.94fr] gap-4 sm:gap-5 items-center flex-1">
+              {/* Sub-coluna Mapa SVG Geográfico Real das 21 Províncias */}
+              <div className="flex flex-col items-center justify-center">
+                <div className="w-full max-w-[345px] aspect-[500/540] relative flex items-center justify-center">
                   <svg
                     viewBox="0 0 500 550"
                     className="w-full h-full select-none overflow-visible"
                     role="img"
-                    aria-label="Mapa vectorial das 21 províncias de Angola"
+                    aria-label="Mapa geográfico oficial das 21 províncias de Angola (RDPA 2024)"
                   >
                     <defs>
-                      <filter id="pnap-map-glow" x="-15%" y="-15%" width="130%" height="130%">
+                      <filter id="pnap-coast-glow" x="-18%" y="-18%" width="136%" height="136%">
                         <feDropShadow
                           dx="0"
                           dy="0"
-                          stdDeviation="4.5"
+                          stdDeviation="5"
                           floodColor="#38bdf8"
-                          floodOpacity="0.45"
+                          floodOpacity="0.65"
                         />
                       </filter>
+                      <filter id="pnap-gold-glow" x="-25%" y="-25%" width="150%" height="150%">
+                        <feDropShadow
+                          dx="0"
+                          dy="0"
+                          stdDeviation="6"
+                          floodColor="#fbbf24"
+                          floodOpacity="0.7"
+                        />
+                      </filter>
+                      <linearGradient id="pnap-province-navy" x1="0%" y1="0%" x2="100%" y2="100%">
+                        <stop offset="0%" stopColor="#0f3f85" />
+                        <stop offset="100%" stopColor="#07214a" />
+                      </linearGradient>
                       <linearGradient id="pnap-province-gold" x1="0%" y1="0%" x2="100%" y2="100%">
-                        <stop offset="0%" stopColor="#fde047" />
-                        <stop offset="52%" stopColor="#f59e0b" />
+                        <stop offset="0%" stopColor="#fef08a" />
+                        <stop offset="48%" stopColor="#f59e0b" />
                         <stop offset="100%" stopColor="#d97706" />
                       </linearGradient>
-                      <radialGradient id="pnap-beacon-glow" cx="50%" cy="50%" r="50%">
-                        <stop offset="0%" stopColor="#fef9c3" stopOpacity="1" />
-                        <stop offset="45%" stopColor="#fbbf24" stopOpacity="0.65" />
+                      <radialGradient id="pnap-beacon-flare" cx="50%" cy="50%" r="50%">
+                        <stop offset="0%" stopColor="#ffffff" stopOpacity="1" />
+                        <stop offset="28%" stopColor="#fef08a" stopOpacity="0.9" />
+                        <stop offset="62%" stopColor="#f59e0b" stopOpacity="0.4" />
                         <stop offset="100%" stopColor="#f59e0b" stopOpacity="0" />
                       </radialGradient>
                     </defs>
 
-                    <g filter="url(#pnap-map-glow)">
+                    {/* Contorno externo ciano luminoso */}
+                    <g filter="url(#pnap-coast-glow)" aria-hidden="true">
+                      {ANGOLA_PROJECTED_PROVINCES.map((prov) => (
+                        <path
+                          key={`glow-${prov.code}`}
+                          d={prov.pathD}
+                          fill="#082857"
+                          stroke="#38bdf8"
+                          strokeWidth="2.2"
+                          strokeLinejoin="round"
+                        />
+                      ))}
+                    </g>
+
+                    {/* Polígonos geográficos nítidos das 21 províncias */}
+                    <g>
                       {ANGOLA_PROJECTED_PROVINCES.map((prov) => {
                         const isHighlighted = prov.provinceId === highlightedProvinceId;
-                        const canHover = !activeSubject || activeSubject.provinceId === 'all';
+                        const canHover =
+                          isEvaluationTab || !activeSubject || activeSubject.provinceId === 'all';
+                        if (isHighlighted) return null;
                         return (
                           <path
                             key={prov.code}
                             d={prov.pathD}
-                            fill={isHighlighted ? 'url(#pnap-province-gold)' : '#0a2b5e'}
-                            fillOpacity={isHighlighted ? 0.96 : 0.84}
-                            stroke={isHighlighted ? '#fef08a' : '#60a5fa'}
-                            strokeWidth={isHighlighted ? 1.8 : 0.95}
+                            fill="url(#pnap-province-navy)"
+                            fillOpacity={0.92}
+                            stroke="#7dd3fc"
+                            strokeOpacity={0.62}
+                            strokeWidth={0.9}
                             strokeLinejoin="round"
                             className={
                               canHover
-                                ? 'cursor-pointer transition-colors duration-150 hover:fill-[#14448f]'
+                                ? 'cursor-pointer transition-colors duration-150 hover:fill-[#1752a6]'
                                 : 'transition-colors duration-150'
                             }
                             onMouseEnter={() => {
@@ -448,32 +710,64 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                             onMouseLeave={() => {
                               if (canHover) setHoveredProvinceId(null);
                             }}
-                          />
+                            onClick={() => {
+                              if (isEvaluationTab) {
+                                setEvalProvinceId(prov.provinceId);
+                                setEvalEstablishmentId('');
+                                setEvalPavilionId('');
+                                setEvalBlockId('');
+                              }
+                            }}
+                          >
+                            <title>{prov.name}</title>
+                          </path>
                         );
                       })}
                     </g>
 
+                    {/* Província em Destaque Dinâmico (Dourado + Ponto Luminoso) */}
                     {highlightedProvinceMeta && (
                       <g className="pointer-events-none">
-                        <circle
-                          cx={highlightedProvinceMeta.center[0]}
-                          cy={highlightedProvinceMeta.center[1]}
-                          r="22"
-                          fill="url(#pnap-beacon-glow)"
+                        <path
+                          d={highlightedProvinceMeta.pathD}
+                          fill="url(#pnap-province-gold)"
+                          stroke="#fef9c3"
+                          strokeWidth="1.5"
+                          strokeLinejoin="round"
+                          filter="url(#pnap-gold-glow)"
                         />
                         <circle
                           cx={highlightedProvinceMeta.center[0]}
-                          cy={highlightedProvinceMeta.center[1]}
-                          r="3.6"
-                          fill="#fef9c3"
-                          stroke="#f59e0b"
-                          strokeWidth="1.5"
+                          cy={highlightedProvinceMeta.center[1] - 6}
+                          r="22"
+                          fill="url(#pnap-beacon-flare)"
+                        />
+                        <path
+                          d={`M ${highlightedProvinceMeta.center[0]} ${
+                            highlightedProvinceMeta.center[1] - 15
+                          } L ${highlightedProvinceMeta.center[0] + 2} ${
+                            highlightedProvinceMeta.center[1] - 8
+                          } L ${highlightedProvinceMeta.center[0] + 9} ${
+                            highlightedProvinceMeta.center[1] - 6
+                          } L ${highlightedProvinceMeta.center[0] + 2} ${
+                            highlightedProvinceMeta.center[1] - 4
+                          } L ${highlightedProvinceMeta.center[0]} ${
+                            highlightedProvinceMeta.center[1] + 3
+                          } L ${highlightedProvinceMeta.center[0] - 2} ${
+                            highlightedProvinceMeta.center[1] - 4
+                          } L ${highlightedProvinceMeta.center[0] - 9} ${
+                            highlightedProvinceMeta.center[1] - 6
+                          } L ${highlightedProvinceMeta.center[0] - 2} ${
+                            highlightedProvinceMeta.center[1] - 8
+                          } Z`}
+                          fill="#ffffff"
                         />
                       </g>
                     )}
                   </svg>
                 </div>
-                <div className="text-[11px] font-medium text-sky-200/90 text-center tracking-wide">
+
+                <div className="text-[11px] font-medium text-sky-200/90 text-center tracking-wide -mt-1">
                   {activeSubject
                     ? activeSubject.provinceId === 'all'
                       ? `Âmbito Nacional · 21 Províncias · Foco: ${highlightedProvinceMeta?.name || 'Luanda'}`
@@ -482,9 +776,9 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                 </div>
               </div>
 
-              {/* Sub-coluna Cadeia de Comando (7 níveis institucionais) */}
-              <div className="space-y-2">
-                <h2 className="text-sm sm:text-[15px] font-extrabold tracking-[0.06em] text-[#f5b82e] uppercase mb-2.5">
+              {/* Sub-coluna Cadeia de Comando (7 níveis corrigidos) */}
+              <div className="space-y-1.5">
+                <h2 className="text-[15px] sm:text-base font-extrabold tracking-[0.06em] text-[#f5b82e] uppercase mb-2.5">
                   Cadeia de Comando
                 </h2>
 
@@ -493,29 +787,48 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                     const IconComponent = step.icon;
                     const isExactScope =
                       activeSubject && step.scopeLevel === activeSubject.hierarchyLevel;
-                    const isInherited =
+                    const isSubordinate =
                       activeSubject &&
                       activeScopeIndex !== -1 &&
                       idx > activeScopeIndex &&
                       activeSubject.inheritanceMode === 'INHERIT_NEW_CHILDREN';
+                    const isIsolatedChild =
+                      activeSubject &&
+                      activeScopeIndex !== -1 &&
+                      idx > activeScopeIndex &&
+                      activeSubject.inheritanceMode === 'EXPLICIT_ONLY';
                     const isOutOfLowerScope =
                       activeSubject && activeScopeIndex !== -1 && idx < activeScopeIndex;
 
                     return (
                       <React.Fragment key={step.id}>
                         <div
+                          title={
+                            isExactScope
+                              ? 'Nível selecionado para entrada direta'
+                              : isSubordinate
+                              ? 'Subestrutura acessível sob a jurisdição selecionada'
+                              : isIsolatedChild
+                              ? 'Secção confinada ao nível operacional ativo'
+                              : isOutOfLowerScope
+                              ? 'Escalão superior fora do âmbito deste perfil'
+                              : undefined
+                          }
                           className={`flex items-center gap-3 py-1.5 px-2 rounded-lg transition-colors ${
                             isExactScope
                               ? 'bg-[#f5b82e]/14 ring-1 ring-[#f5b82e]/50'
-                              : isInherited
+                              : isSubordinate
                               ? 'bg-emerald-500/8'
+                              : isIsolatedChild
+                              ? 'bg-sky-500/8'
                               : ''
                           }`}
                         >
-                          {/* Ícone Dourado */}
                           <div className="w-7 h-7 flex items-center justify-center shrink-0">
                             <IconComponent
                               className={`w-5 h-5 ${
+                                step.filledIcon ? 'fill-[#f5b82e] ' : ''
+                              }${
                                 isExactScope
                                   ? 'text-[#fde047]'
                                   : isOutOfLowerScope
@@ -525,11 +838,10 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                             />
                           </div>
 
-                          {/* Haste vertical dourada com ponto conector */}
                           <div className="relative flex flex-col items-center justify-center w-3 h-7 shrink-0">
                             <span
                               aria-hidden="true"
-                              className="w-[1.5px] h-full bg-gradient-to-b from-[#f5b82e]/30 via-[#f5b82e]/90 to-[#f5b82e]/30"
+                              className="w-[1.5px] h-full bg-gradient-to-b from-[#f5b82e]/30 via-[#f5b82e]/95 to-[#f5b82e]/30"
                             />
                             <span
                               aria-hidden="true"
@@ -539,7 +851,6 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                             />
                           </div>
 
-                          {/* Rótulo da Hierarquia */}
                           <div className="min-w-0 flex-1 flex items-center justify-between gap-2">
                             <span
                               className={`text-xs sm:text-[13px] leading-snug ${
@@ -557,9 +868,14 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                                 Ativo
                               </span>
                             )}
-                            {isInherited && (
+                            {isSubordinate && (
                               <span className="text-[10px] font-medium text-emerald-300 shrink-0 whitespace-nowrap">
-                                Herdado
+                                Subordinado
+                              </span>
+                            )}
+                            {isIsolatedChild && (
+                              <span className="text-[10px] font-medium text-sky-300 shrink-0 whitespace-nowrap">
+                                Isolado
                               </span>
                             )}
                           </div>
@@ -567,7 +883,7 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
 
                         {step.dividerAfter && (
                           <div className="pl-12 pr-2 py-0.5">
-                            <div className="h-px bg-gradient-to-r from-[#f5b82e]/50 via-[#f5b82e]/25 to-transparent" />
+                            <div className="h-px bg-gradient-to-r from-[#f5b82e]/55 via-[#f5b82e]/25 to-transparent" />
                           </div>
                         )}
                       </React.Fragment>
@@ -611,19 +927,32 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
           {/* Painel Direito: Terminal de Autenticação */}
           <section
             aria-label="Terminal de autenticação PNAP"
-            className="pnap-terminal-card rounded-2xl p-5 sm:p-7 flex flex-col justify-between"
+            className="order-1 lg:order-2 min-w-0 pnap-terminal-card rounded-2xl p-4 sm:p-7 flex flex-col justify-between"
           >
             {/* Cabeçalho do Terminal */}
             <div>
-              <div className="flex items-center gap-4">
-                <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-b from-blue-500/25 to-blue-800/20 border border-blue-400/40 flex items-center justify-center text-blue-400 shrink-0 shadow-[0_0_20px_rgba(37,99,235,0.28)]">
-                  <UserRound className="w-8 h-8 sm:w-9 sm:h-9 stroke-[1.9]" />
+              <div className="flex items-center gap-3.5 sm:gap-4">
+                {/* Silhueta limpa do utilizador sem caixa quadrada à volta */}
+                <div className="relative w-12 h-12 sm:w-14 sm:h-14 flex items-center justify-center shrink-0">
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-1 rounded-full bg-blue-500/20 blur-md"
+                  />
+                  <UserRound className="relative w-10 h-10 sm:w-12 sm:h-12 text-[#2563eb] fill-[#2563eb]/90 stroke-[1.6]" />
                 </div>
+
                 <div className="min-w-0 flex-1">
-                  <h1 className="text-xl sm:text-[26px] font-extrabold tracking-tight text-white leading-tight">
+                  <h1 className="text-xl sm:text-[28px] font-extrabold tracking-tight text-white leading-tight">
                     Acesso ao PNAP
                   </h1>
-                  {activeSubject ? (
+                  {isEvaluationTab && activeSubject ? (
+                    <p
+                      title="Modo de avaliação técnica com dados demonstrativos locais; Administração Central indisponível."
+                      className="text-xs sm:text-sm font-medium text-sky-200/90 mt-1 truncate"
+                    >
+                      {evalRoleDef.label} · {activeSubject.provinceName}
+                    </p>
+                  ) : activeSubject ? (
                     <div className="mt-1 space-y-0.5">
                       <p className="text-xs sm:text-sm font-medium text-slate-200 truncate">
                         Utilizador: {activeSubject.fullName}
@@ -635,18 +964,298 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                     </div>
                   ) : (
                     <p className="text-xs sm:text-sm text-slate-300 mt-1 truncate">
-                      Autenticação Institucional · Acesso Zero-Trust
+                      1.º vínculo com Google · Acesso seguinte por PIN
                     </p>
                   )}
                 </div>
               </div>
 
-              <div className="h-px pnap-gold-divider my-5" />
+              <div className="h-px pnap-gold-divider my-4 sm:my-5" />
             </div>
 
-            {/* Corpo Adaptativo conforme o estado real de autenticação */}
-            <div className="flex-1 flex flex-col justify-center">
-              {mode === 'BOOTING' && (
+            {/* Corpo Adaptativo conforme seleção progressiva ou autenticação oficial */}
+            <div className="flex-1 flex flex-col justify-center min-w-0">
+              {isEvaluationTab && evaluationPreviewUser && (
+                <div className="space-y-4 min-w-0">
+                  {/* PASSO 1: PROVÍNCIA */}
+                  {(evalDrillLevel === 'PROVINCE' || evalDrillLevel === 'ESTABLISHMENT') && (
+                    <div className="min-w-0">
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label
+                          htmlFor="pnap-eval-province"
+                          title="Selecione a província no seletor ou diretamente no mapa de Angola"
+                          className="text-xs font-semibold text-slate-200"
+                        >
+                          Província
+                        </label>
+                        {evalDrillLevel === 'ESTABLISHMENT' && (
+                          <button
+                            type="button"
+                            onClick={() => setEvalDrillLevel('PROVINCE')}
+                            title="Regressar ao nível de Direção Provincial"
+                            className="text-[11px] font-medium text-sky-300 hover:text-white flex items-center gap-1 cursor-pointer"
+                          >
+                            <ArrowLeft className="w-3 h-3" />
+                            <span>Direção Provincial</span>
+                          </button>
+                        )}
+                      </div>
+                      <div className="relative">
+                        <select
+                          id="pnap-eval-province"
+                          title="Selecione uma das 21 províncias (ou clique diretamente no mapa)"
+                          value={evalProvinceId}
+                          onChange={(e) => {
+                            setEvalProvinceId(e.target.value as ProvinceId);
+                            setEvalEstablishmentId('');
+                            setEvalPavilionId('');
+                            setEvalBlockId('');
+                          }}
+                          className="pnap-pin-input w-full appearance-none rounded-xl px-3.5 pr-9 py-2.5 text-xs sm:text-sm font-medium text-white bg-[#07193a] cursor-pointer text-ellipsis"
+                        >
+                          {provincesList.map((prov) => (
+                            <option key={prov.id} value={prov.id} className="bg-[#061736] text-white">
+                              {prov.name} ({prov.shortCode})
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown className="w-4 h-4 text-sky-300 pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* PASSO 2: ESTABELECIMENTO PRISIONAL E ESPECIALIDADE */}
+                  {evalDrillLevel === 'ESTABLISHMENT' && (
+                    <div className="space-y-3 min-w-0">
+                      <div className="min-w-0">
+                        <label
+                          htmlFor="pnap-eval-establishment"
+                          title="Escolha o estabelecimento prisional dentro da província selecionada"
+                          className="block text-xs font-semibold text-slate-200 mb-1.5"
+                        >
+                          Estabelecimento Prisional
+                        </label>
+                        <div className="relative">
+                          <select
+                            id="pnap-eval-establishment"
+                            title="Estabelecimento Prisional da jurisdição"
+                            value={resolvedEvalEstablishment?.establishmentId || ''}
+                            onChange={(e) => {
+                              setEvalEstablishmentId(e.target.value);
+                              setEvalPavilionId('');
+                              setEvalBlockId('');
+                            }}
+                            className="pnap-pin-input w-full appearance-none rounded-xl px-3.5 pr-9 py-2.5 text-xs sm:text-sm font-medium text-white bg-[#07193a] cursor-pointer text-ellipsis"
+                          >
+                            {evalEstablishments.map((est) => (
+                              <option
+                                key={est.establishmentId}
+                                value={est.establishmentId}
+                                className="bg-[#061736] text-white"
+                              >
+                                {est.name} ({est.code})
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown className="w-4 h-4 text-sky-300 pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
+                        </div>
+                      </div>
+
+                      <div className="min-w-0">
+                        <label
+                          htmlFor="pnap-eval-specialty"
+                          title="Cada especialidade acede apenas aos módulos e dados da sua competência"
+                          className="block text-xs font-semibold text-slate-200 mb-1.5"
+                        >
+                          Especialidade
+                        </label>
+                        <div className="relative">
+                          <select
+                            id="pnap-eval-specialty"
+                            title="Selecione o cargo ou especialidade técnica dentro do estabelecimento"
+                            value={evalEstablishmentRoleKey}
+                            onChange={(e) =>
+                              setEvalEstablishmentRoleKey(e.target.value as EvaluationRoleKey)
+                            }
+                            className="pnap-pin-input w-full appearance-none rounded-xl px-3.5 pr-9 py-2.5 text-xs sm:text-sm font-medium text-white bg-[#07193a] cursor-pointer text-ellipsis"
+                          >
+                            {EVALUATION_ESTABLISHMENT_ROLES.map((roleDef) => (
+                              <option
+                                key={roleDef.key}
+                                value={roleDef.key}
+                                className="bg-[#061736] text-white"
+                              >
+                                {roleDef.label}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown className="w-4 h-4 text-sky-300 pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* PASSO 3: PAVILHÃO / SECÇÃO */}
+                  {evalDrillLevel === 'PAVILION' && (
+                    <div className="space-y-3 min-w-0">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300 min-w-0">
+                        <span className="truncate">
+                          {PROVINCES_DATA[evalProvinceId]?.name} › {resolvedEvalEstablishment?.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setEvalDrillLevel('ESTABLISHMENT')}
+                          title="Regressar ao nível de Estabelecimento Prisional"
+                          className="text-sky-300 hover:text-white font-medium flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          <ArrowLeft className="w-3 h-3" />
+                          <span>Estabelecimento</span>
+                        </button>
+                      </div>
+
+                      <div className="min-w-0">
+                        <label
+                          htmlFor="pnap-eval-pavilion"
+                          title="O acesso fica restrito exclusivamente a este pavilhão e às suas secções internas"
+                          className="block text-xs font-semibold text-slate-200 mb-1.5"
+                        >
+                          Pavilhão / Secção
+                        </label>
+                        <div className="relative">
+                          <select
+                            id="pnap-eval-pavilion"
+                            title="Selecione o Pavilhão ou Secção"
+                            value={resolvedEvalPavilion?.pavilionId || ''}
+                            onChange={(e) => {
+                              setEvalPavilionId(e.target.value);
+                              setEvalBlockId('');
+                            }}
+                            className="pnap-pin-input w-full appearance-none rounded-xl px-3.5 pr-9 py-2.5 text-xs sm:text-sm font-medium text-white bg-[#07193a] cursor-pointer text-ellipsis"
+                          >
+                            {evalPavilions.map((pav) => (
+                              <option
+                                key={pav.pavilionId}
+                                value={pav.pavilionId}
+                                className="bg-[#061736] text-white"
+                              >
+                                {pav.name}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown className="w-4 h-4 text-sky-300 pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* PASSO 4: BLOCO */}
+                  {evalDrillLevel === 'BLOCK' && (
+                    <div className="space-y-3 min-w-0">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300 min-w-0">
+                        <span className="truncate">
+                          {resolvedEvalEstablishment?.code} › {resolvedEvalPavilion?.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setEvalDrillLevel('PAVILION')}
+                          title="Regressar à seleção de Pavilhão / Secção"
+                          className="text-sky-300 hover:text-white font-medium flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          <ArrowLeft className="w-3 h-3" />
+                          <span>Pavilhão</span>
+                        </button>
+                      </div>
+
+                      <div className="min-w-0">
+                        <label
+                          htmlFor="pnap-eval-block"
+                          title="O acesso fica restrito exclusivamente às celas pertencentes a este bloco"
+                          className="block text-xs font-semibold text-slate-200 mb-1.5"
+                        >
+                          Bloco
+                        </label>
+                        <div className="relative">
+                          <select
+                            id="pnap-eval-block"
+                            title="Selecione o Bloco"
+                            value={resolvedEvalBlock?.blockId || ''}
+                            onChange={(e) => setEvalBlockId(e.target.value)}
+                            className="pnap-pin-input w-full appearance-none rounded-xl px-3.5 pr-9 py-2.5 text-xs sm:text-sm font-medium text-white bg-[#07193a] cursor-pointer text-ellipsis"
+                          >
+                            {evalBlocks.map((blk) => (
+                              <option
+                                key={blk.blockId}
+                                value={blk.blockId}
+                                className="bg-[#061736] text-white"
+                              >
+                                {blk.name}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown className="w-4 h-4 text-sky-300 pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* AÇÃO PRINCIPAL POR NÍVEL + APROFUNDAMENTO PROGRESSIVO */}
+                  <div className="space-y-2.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      title="Acesso direto em avaliação técnica sem palavra-passe"
+                      onClick={() => onEnterEvaluationUser?.(evaluationPreviewUser)}
+                      className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-b from-[#1f75ff] to-[#1150cc] hover:from-[#3383ff] hover:to-[#185ce0] text-white text-sm sm:text-base font-bold flex items-center justify-center gap-2 shadow-[0_12px_28px_-8px_rgba(24,102,242,0.75)] transition-all cursor-pointer disabled:opacity-50"
+                    >
+                      <LogIn className="w-4 h-4 shrink-0" />
+                      <span className="truncate">
+                        {evalDrillLevel === 'PROVINCE'
+                          ? 'Entrar como Direção Provincial'
+                          : evalDrillLevel === 'ESTABLISHMENT'
+                          ? 'Entrar no Estabelecimento'
+                          : evalDrillLevel === 'PAVILION'
+                          ? 'Entrar como Chefe de Pavilhão'
+                          : 'Entrar como Chefe de Bloco'}
+                      </span>
+                    </button>
+
+                    {evalDrillLevel === 'PROVINCE' && evalEstablishments.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setEvalDrillLevel('ESTABLISHMENT')}
+                        title="Aprofundar para um Estabelecimento Prisional e Especialidade específica"
+                        className="w-full py-2.5 px-4 rounded-xl bg-[#071a3b] hover:bg-[#0d2754] border border-sky-400/30 text-sky-200 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <span className="truncate">+ Selecionar Estabelecimento / Especialidade</span>
+                      </button>
+                    )}
+
+                    {evalDrillLevel === 'ESTABLISHMENT' && evalPavilions.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setEvalDrillLevel('PAVILION')}
+                        title="Aprofundar para um Pavilhão / Secção específico"
+                        className="w-full py-2.5 px-4 rounded-xl bg-[#071a3b] hover:bg-[#0d2754] border border-sky-400/30 text-sky-200 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <span className="truncate">+ Selecionar Pavilhão</span>
+                      </button>
+                    )}
+
+                    {evalDrillLevel === 'PAVILION' && evalBlocks.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setEvalDrillLevel('BLOCK')}
+                        title="Aprofundar para um Bloco específico"
+                        className="w-full py-2.5 px-4 rounded-xl bg-[#071a3b] hover:bg-[#0d2754] border border-sky-400/30 text-sky-200 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <span className="truncate">+ Selecionar Bloco</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {!isEvaluationTab && mode === 'BOOTING' && (
                 <div className="py-10 flex flex-col items-center justify-center text-center space-y-3">
                   <RefreshCw className="w-7 h-7 text-sky-400 animate-spin" />
                   <div className="text-sm font-bold text-white">
@@ -658,7 +1267,7 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                 </div>
               )}
 
-              {mode === 'PIN_LOCKED' && activeSubject && (
+              {!isEvaluationTab && mode === 'PIN_LOCKED' && activeSubject && (
                 <form onSubmit={handleSubmitUnlock} className="space-y-5">
                   <p className="text-center text-sm sm:text-[15px] text-slate-100 leading-relaxed max-w-sm mx-auto">
                     Introduza o seu PIN numérico de {targetAutoSubmitLength} dígitos para aceder ao
@@ -681,7 +1290,6 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                     </div>
                   )}
 
-                  {/* Seis campos individuais de PIN com autofocus e submissão automática */}
                   <PinDigitBoxes
                     value={pinInput}
                     onChange={(val) => {
@@ -791,7 +1399,7 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                 </form>
               )}
 
-              {mode === 'GOOGLE_FIRST' && (
+              {!isEvaluationTab && mode === 'GOOGLE_FIRST' && (
                 <div className="space-y-4">
                   <p className="text-xs sm:text-sm text-slate-200 leading-relaxed text-center">
                     No primeiro acesso neste terminal, autentique-se com a sua conta Google
@@ -903,7 +1511,7 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                 </div>
               )}
 
-              {mode === 'PIN_SETUP' && (
+              {!isEvaluationTab && mode === 'PIN_SETUP' && (
                 <form onSubmit={handleSubmitSetup} className="space-y-4">
                   <div className="text-center">
                     <div className="text-[11px] font-bold uppercase tracking-wider text-[#f5b82e]">
@@ -1023,7 +1631,7 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                 </form>
               )}
 
-              {mode === 'PROVISIONING_DENIED' && (
+              {!isEvaluationTab && mode === 'PROVISIONING_DENIED' && (
                 <div className="space-y-4">
                   <div>
                     <div className="text-[11px] font-bold uppercase tracking-wider text-rose-400">
@@ -1098,44 +1706,111 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
             </div>
 
             {/* Rodapé do Terminal */}
-            <div className="pt-4 mt-5 border-t border-sky-400/20 flex items-center justify-center gap-3 text-slate-200">
-              <ShieldCheck className="w-5 h-5 text-slate-300 shrink-0" />
-              <p className="text-xs italic text-slate-300 leading-snug">
-                Acesso monitorizado. Todas as operações são registadas com rastreabilidade
-                institucional.
-              </p>
+            <div className="pt-4 mt-5 border-t border-sky-400/20 flex items-center justify-between gap-3 text-slate-200">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ShieldCheck className="w-5 h-5 text-slate-300 shrink-0" />
+                <p className="text-xs italic text-slate-300 leading-snug">
+                  Acesso monitorizado. Todas as operações são registadas com rastreabilidade
+                  institucional.
+                </p>
+              </div>
+              {evaluationEnabled && mode !== 'BOOTING' && !isChangingExistingPin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalError(null);
+                    setTerminalTab((prev) => (prev === 'EVALUATION' ? 'OFFICIAL' : 'EVALUATION'));
+                  }}
+                  title={
+                    isEvaluationTab
+                      ? 'Alternar para autenticação institucional com Google e PIN'
+                      : 'Regressar à seleção direta de avaliação técnica'
+                  }
+                  className="text-[11px] text-slate-500/80 hover:text-slate-300 transition-colors shrink-0 cursor-pointer whitespace-nowrap"
+                >
+                  {isEvaluationTab ? 'Acesso Oficial' : 'Avaliação'}
+                </button>
+              )}
             </div>
           </section>
         </main>
 
         {/* Rodapé Arquitetónico & Lema Institucional */}
-        <footer className="pt-1 pb-2 flex items-end justify-between gap-4">
-          {/* Silhueta vetorial institucional minimalista */}
-          <div className="hidden md:flex items-end gap-3 flex-1 min-w-0">
+        <footer className="relative pt-1 flex flex-col md:flex-row md:items-end justify-between gap-2">
+          <div className="hidden md:flex items-end flex-1 min-w-0">
+            {/* Silhueta arquitetónica institucional detalhada em traço dourado */}
             <svg
-              viewBox="0 0 280 56"
-              className="w-60 h-11 shrink-0 text-[#f5b82e]/70"
+              viewBox="0 0 430 74"
+              className="w-[340px] xl:w-[400px] h-[58px] shrink-0 text-[#f5b82e]"
               fill="none"
               stroke="currentColor"
-              strokeWidth="1.2"
+              strokeWidth="1.15"
               aria-hidden="true"
             >
-              <path d="M6 52 H274" strokeOpacity="0.6" />
-              <rect x="34" y="24" width="66" height="28" strokeOpacity="0.7" />
-              <rect x="100" y="14" width="80" height="38" strokeOpacity="0.9" />
-              <rect x="180" y="24" width="66" height="28" strokeOpacity="0.7" />
-              <path d="M96 14 L140 4 L184 14" strokeOpacity="0.9" />
-              <path d="M126 52 V34 A14 14 0 0 1 154 34 V52" strokeOpacity="0.9" />
-              <path d="M112 22 V46 M122 22 V46 M158 22 V46 M168 22 V46" strokeOpacity="0.55" />
-              <path d="M46 30 H88 M46 38 H88 M192 30 H234 M192 38 H234" strokeOpacity="0.45" />
-              <path d="M14 52 C14 42, 26 42, 28 52 M252 52 C254 42, 266 42, 266 52" strokeOpacity="0.45" />
+              {/* Degraus e linha de solo */}
+              <path d="M 4 68 H 426" strokeOpacity="0.8" />
+              <path d="M 142 64 H 288 M 150 61 H 280" strokeOpacity="0.55" />
+
+              {/* Vegetação / Arvoredo lateral esquerdo */}
+              <path
+                d="M 16 68 C 12 58, 22 48, 34 52 C 39 43, 55 44, 58 55 C 66 53, 74 60, 70 68"
+                strokeOpacity="0.72"
+              />
+              <path d="M 28 68 V 56 M 48 68 V 53" strokeOpacity="0.45" />
+
+              {/* Ala Esquerda */}
+              <rect x="74" y="29" width="88" height="39" strokeOpacity="0.82" />
+              <path d="M 70 29 H 164 M 74 26 H 162" strokeOpacity="0.6" />
+              {[82, 95, 108, 121, 134, 147].map((wx) => (
+                <g key={`lw-${wx}`} strokeOpacity="0.65">
+                  <rect x={wx} y="34" width="7" height="10" rx="1" />
+                  <rect x={wx} y="49" width="7" height="11" rx="1" />
+                </g>
+              ))}
+
+              {/* Corpo Central Monumental com Frontão */}
+              <rect x="162" y="19" width="106" height="49" strokeOpacity="0.95" />
+              <path d="M 157 19 L 215 4 L 273 19 Z" strokeOpacity="0.95" />
+              <path d="M 171 17 L 215 7 L 259 17" strokeOpacity="0.5" />
+              {/* Colunas e Portal em Arco */}
+              {[172, 184, 246, 258].map((cx) => (
+                <path key={`col-${cx}`} d={`M ${cx} 22 V 62`} strokeOpacity="0.72" />
+              ))}
+              <path d="M 203 64 V 44 A 12 12 0 0 1 227 44 V 64" strokeOpacity="0.95" />
+              <path d="M 193 64 V 47 A 8 8 0 0 1 200 39 M 237 64 V 47 A 8 8 0 0 0 230 39" strokeOpacity="0.65" />
+              <rect x="208" y="24" width="14" height="9" rx="1" strokeOpacity="0.65" />
+
+              {/* Ala Direita */}
+              <rect x="268" y="29" width="88" height="39" strokeOpacity="0.82" />
+              <path d="M 266 29 H 360 M 268 26 H 356" strokeOpacity="0.6" />
+              {[276, 289, 302, 315, 328, 341].map((wx) => (
+                <g key={`rw-${wx}`} strokeOpacity="0.65">
+                  <rect x={wx} y="34" width="7" height="10" rx="1" />
+                  <rect x={wx} y="49" width="7" height="11" rx="1" />
+                </g>
+              ))}
+
+              {/* Vegetação / Arvoredo lateral direito */}
+              <path
+                d="M 360 68 C 357 58, 366 52, 374 54 C 378 44, 394 45, 398 54 C 408 50, 418 58, 414 68"
+                strokeOpacity="0.72"
+              />
+              <path d="M 384 68 V 54 M 404 68 V 57" strokeOpacity="0.45" />
             </svg>
-            <div className="h-[1.5px] flex-1 bg-gradient-to-r from-[#f5b82e]/70 via-[#f5b82e]/40 to-[#f5b82e]/15 mb-2" />
+
+            {/* Linha Dourada Contínua até à Extremidade Direita */}
+            <div className="flex-1 flex flex-col justify-end mb-[5px]">
+              <div className="w-full text-right text-[11px] sm:text-xs font-semibold tracking-[0.28em] text-[#f5b82e] uppercase pb-2 pl-4">
+                Disciplina <span className="mx-2 text-[#f5b82e]/80">•</span> Segurança{' '}
+                <span className="mx-2 text-[#f5b82e]/80">•</span> Reinserção Social
+              </div>
+              <div className="h-[1.5px] w-full bg-gradient-to-r from-[#f5b82e]/85 via-[#f5b82e]/65 to-[#f5b82e]/15" />
+            </div>
           </div>
 
-          <div className="w-full md:w-auto text-center md:text-right text-[11px] sm:text-xs font-semibold tracking-[0.26em] text-[#f5b82e] uppercase mb-1 shrink-0">
-            Disciplina <span className="mx-1.5">•</span> Segurança{' '}
-            <span className="mx-1.5">•</span> Reinserção Social
+          {/* Mobile Motto */}
+          <div className="md:hidden w-full text-center text-[11px] font-semibold tracking-[0.22em] text-[#f5b82e] uppercase pt-2 border-t border-[#f5b82e]/30">
+            Disciplina · Segurança · Reinserção Social
           </div>
         </footer>
       </div>

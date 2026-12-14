@@ -77,7 +77,6 @@ export const PinDigitBoxes: React.FC<PinDigitBoxesProps> = ({
       return;
     }
 
-    // Se o utilizador colou ou preencheu vários dígitos num único campo
     if (clean.length > 1) {
       const merged = `${value.slice(0, index)}${clean}`.replace(/\D/g, '').slice(0, length);
       onChange(merged);
@@ -177,7 +176,7 @@ export const PinDigitBoxes: React.FC<PinDigitBoxesProps> = ({
             onChange={(e) => handleInputChange(idx, e.target.value)}
             onKeyDown={(e) => handleKeyDown(idx, e)}
             onPaste={(e) => handlePaste(idx, e)}
-            className={`pnap-pin-input h-12 sm:h-13 w-full rounded-xl text-center text-xl font-bold text-white caret-sky-300 font-pnap-mono tabular-nums disabled:opacity-50 ${
+            className={`pnap-pin-input h-14 sm:h-[58px] w-full rounded-xl text-center text-2xl font-bold text-white caret-sky-300 font-pnap-mono tabular-nums disabled:opacity-50 ${
               isFilled ? 'pnap-pin-input-filled' : ''
             }`}
           />

@@ -250,23 +250,24 @@ export function resolveScopeEnvelope(user: PnapUser | null | undefined): ScopeEn
     (pavIds.length > 0 || blkIds.length > 0 || cellIds.length > 0);
 
   let level: HierarchyScopeLevel = 'PAI_PROVINCIA';
-  let levelLabel = 'Província (Pai)';
+  let levelLabel = 'Direção Provincial';
 
   if (isGlobal) {
     level = 'AVO_NACIONAL';
-    levelLabel = 'Nacional · 21 Províncias (Avô)';
+    levelLabel = 'Direcção Geral · 21 Províncias';
   } else if (cellIds.length > 0) {
     level = 'TRINETO_CELA';
-    levelLabel = `Cela(s) Específica(s) (${cellIds.length}) · Trineto`;
+    levelLabel = cellIds.length === 1 ? 'Cela Prisional' : `Celas (${cellIds.length})`;
   } else if (blkIds.length > 0) {
     level = 'BISNETO_BLOCO';
-    levelLabel = `Bloco(s) Específico(s) (${blkIds.length}) · Bisneto`;
+    levelLabel = blkIds.length === 1 ? 'Bloco Prisional' : `Blocos (${blkIds.length})`;
   } else if (pavIds.length > 0) {
     level = 'NETO_PAVILHAO';
-    levelLabel = `Pavilhão(ões) Específico(s) (${pavIds.length}) · Neto`;
+    levelLabel =
+      pavIds.length === 1 ? 'Pavilhão / Secção' : `Pavilhões / Secções (${pavIds.length})`;
   } else if (a.assignedEstablishmentId) {
     level = 'FILHO_ESTABELECIMENTO';
-    levelLabel = 'Estabelecimento Prisional (Filho)';
+    levelLabel = 'Estabelecimento Prisional';
   }
 
   return {
