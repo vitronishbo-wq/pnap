@@ -55,6 +55,7 @@ import {
   getCellFreeSpots,
   suggestCompatibleTriageCells
 } from '../../utils/cellAllocation';
+import { evaluateBlockCrimeCompatibility } from '../../domain/blockAllocation';
 import {
   AlertTriangle,
   Brain,
@@ -1990,7 +1991,7 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
                     {triageSuggestions.compatibleCells.length > 0 && (
                       <div className="space-y-1">
                         <div className="text-[10px] text-slate-400 uppercase font-semibold">
-                          Sugestões Compatíveis (clique para selecionar)
+                          Sugestões Operacionais de Triagem (apoio não vinculativo — sem exclusão jurídica)
                         </div>
                         <div className="flex flex-wrap gap-1.5">
                           {triageSuggestions.compatibleCells.slice(0, 4).map((s) => (
@@ -2546,6 +2547,42 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
                         className="bg-[#10233f] border border-purple-800/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
                       />
                     </div>
+                    {(() => {
+                      const rehabCompat = evaluateBlockCrimeCompatibility({
+                        block: recommendedDefBlock,
+                        freeTextCrime: inmate?.legal.crimeCategory,
+                        freeTextArticle: inmate?.legal.penalCodeArticle,
+                        legacyCrimeFamily: adm.crimeFamily,
+                      });
+                      if (
+                        rehabCompat.status === 'NEUTRAL_SCREENING' &&
+                        (inmate?.legal.crimeCategory || inmate?.legal.penalCodeArticle)
+                      ) {
+                        return (
+                          <div className="rounded-xl bg-slate-900/70 border border-slate-700/60 px-2.5 py-1.5 text-[10px] text-slate-300">
+                            Registo histórico em texto livre (retrocompatível, sem correspondência CPA) — bloco pós-30d definido sem exclusão jurídica.
+                          </div>
+                        );
+                      }
+                      if (
+                        rehabCompat.status !== 'INCOMPATIBILITY_ALERT' &&
+                        !rehabCompat.isPendingQuarantined
+                      ) {
+                        return null;
+                      }
+                      return (
+                        <div className="rounded-xl bg-amber-950/40 border border-amber-700/60 px-2.5 py-1.5 text-[10px] text-amber-200 space-y-0.5">
+                          <div className="font-semibold text-amber-300">
+                            Apoio Operacional Não Vinculativo (sem exclusão jurídica · hardBlocked: false)
+                          </div>
+                          {rehabCompat.isPendingQuarantined && rehabCompat.pendingNotice && (
+                            <div>{rehabCompat.pendingNotice}</div>
+                          )}
+                          {rehabCompat.status === 'INCOMPATIBILITY_ALERT' &&
+                            rehabCompat.alertMessage && <div>{rehabCompat.alertMessage}</div>}
+                        </div>
+                      );
+                    })()}
                     <div className="flex flex-wrap gap-3 text-[11px] text-slate-200">
                       <label className="flex items-center gap-1.5 cursor-pointer">
                         <input

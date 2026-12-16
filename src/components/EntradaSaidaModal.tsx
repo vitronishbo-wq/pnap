@@ -56,8 +56,18 @@ import {
   type FurEvent
 } from '../utils/furStateMachine';
 import { InmateSmartFinder } from './shared/InmateSmartFinder';
+import { CpaCrimeCombobox } from './shared/CpaCrimeCombobox';
 import { ModalBackButton } from './shared/ModalBackButton';
 import { TransferWorkflowPanel } from './transfers/TransferWorkflowPanel';
+import {
+  BLOCK_EXCEPTION_REASON_LABELS,
+  DEFINITIVE_BLOCK_SHORT_LABELS,
+  evaluateBlockCrimeCompatibility,
+  isPhysicalBlockCompatibleWithCrime,
+  resolveOperationalGroupFromBlock,
+  type BlockCompatibilityExceptionReason,
+  type CpaSelectableOption,
+} from '../domain/blockAllocation';
 import { AdmissionWorkflowPanel } from './admissions/AdmissionWorkflowPanel';
 import { ReleaseWorkflowPanel } from './releases/ReleaseWorkflowPanel';
 import { ExitLicenseFormSection } from './licenses/ExitLicenseFormSection';
@@ -86,6 +96,7 @@ import {
   validateConditionalParoleEligibilityForExit,
   validateWarrantRequirementForRelease
 } from '../utils/exitWorkflow';
+import { evaluateInmatePenalDeadlinesSummary } from '../utils/penalDeadlinesEngine';
 import {
   EXIT_LICENSE_SHORT_LABELS,
   EXIT_LICENSE_STATUS_LABELS,
@@ -461,6 +472,12 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
   const [newCourt, setNewCourt] = useState('');
   const [newCrime, setNewCrime] = useState('');
   const [newPenalArticle, setNewPenalArticle] = useState('');
+  const [selectedCpaCrimeOption, setSelectedCpaCrimeOption] =
+    useState<CpaSelectableOption | null>(null);
+  const [crimeBlockFilterEnabled, setCrimeBlockFilterEnabled] = useState(false);
+  const [blockExceptionReason, setBlockExceptionReason] =
+    useState<BlockCompatibilityExceptionReason | ''>('');
+  const [blockExceptionJustification, setBlockExceptionJustification] = useState('');
   const [newSentenceYears, setNewSentenceYears] = useState(0);
   const [newSentenceMonths, setNewSentenceMonths] = useState(0);
   const [newAdmissionDate, setNewAdmissionDate] = useState(
@@ -586,6 +603,28 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       newPavilionId,
       newBlockId,
       newCellId
+    ]
+  );
+
+  const activeBlockFilterForCombobox =
+    crimeBlockFilterEnabled && newAllocationType === 'DEFINITIVA' ? selectedAdmBlk : undefined;
+
+  const crimeBlockCompatibility = useMemo(
+    () =>
+      evaluateBlockCrimeCompatibility({
+        block: newAllocationType === 'DEFINITIVA' ? selectedAdmBlk : null,
+        selectedOption: selectedCpaCrimeOption,
+        freeTextCrime: newCrime,
+        freeTextArticle: newPenalArticle,
+        legacyCrimeFamily: newCrimeFamily,
+      }),
+    [
+      newAllocationType,
+      selectedAdmBlk,
+      selectedCpaCrimeOption,
+      newCrime,
+      newPenalArticle,
+      newCrimeFamily,
     ]
   );
 
@@ -1192,6 +1231,10 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     setNewCourt('');
     setNewCrime('');
     setNewPenalArticle('');
+    setSelectedCpaCrimeOption(null);
+    setCrimeBlockFilterEnabled(true);
+    setBlockExceptionReason('');
+    setBlockExceptionJustification('');
     setNewSentenceYears(0);
     setNewSentenceMonths(0);
     setNewClothingItems('');
@@ -5493,21 +5536,60 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                           />
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                          <input
-                            type="text"
-                            value={newCrime}
-                            onChange={(e) => setNewCrime(e.target.value)}
-                            placeholder="Tipificação do Crime *"
-                            aria-label="Crime"
-                            className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
-                            required
-                          />
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-start">
+                          <div className="space-y-1">
+                            <CpaCrimeCombobox
+                              value={newCrime}
+                              articleValue={newPenalArticle}
+                              selectedBlock={activeBlockFilterForCombobox}
+                              selectedOption={selectedCpaCrimeOption}
+                              ariaLabel="Crime"
+                              placeholder="Tipificação do Crime (Catálogo CPA ou texto) *"
+                              required
+                              onChangeText={(text) => {
+                                setNewCrime(text);
+                                if (selectedCpaCrimeOption && text !== selectedCpaCrimeOption.officialName) {
+                                  setSelectedCpaCrimeOption(null);
+                                }
+                              }}
+                              onClearSelection={() => {
+                                setSelectedCpaCrimeOption(null);
+                                setNewPenalArticle('');
+                              }}
+                              onSelectOption={(opt) => {
+                                setSelectedCpaCrimeOption(opt);
+                                setNewCrime(opt.officialName);
+                                setNewPenalArticle(opt.articleValue);
+                                setNewCrimeFamily(opt.legacyCrimeFamily);
+                                setBlockExceptionReason('');
+                                setBlockExceptionJustification('');
+                              }}
+                            />
+                            {newAllocationType === 'DEFINITIVA' &&
+                              resolveOperationalGroupFromBlock(selectedAdmBlk) && (
+                                <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400 px-1">
+                                  <span>
+                                    {crimeBlockFilterEnabled
+                                      ? `Filtro operacional ativo (${selectedAdmBlk?.name}) — não exclui outros blocos`
+                                      : 'Catálogo completo visível (sem filtro de bloco)'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setCrimeBlockFilterEnabled((prev) => !prev)}
+                                    className="text-blue-300 hover:text-blue-200 underline cursor-pointer shrink-0"
+                                  >
+                                    {crimeBlockFilterEnabled
+                                      ? 'Ver todos os crimes'
+                                      : 'Sugerir do bloco'}
+                                  </button>
+                                </div>
+                              )}
+                          </div>
                           <input
                             type="text"
                             value={newPenalArticle}
                             onChange={(e) => setNewPenalArticle(e.target.value)}
-                            placeholder="Artigo Penal (ex: Art. 402º CPA)"
+                            placeholder="Artigo Penal (ex: Art. 402.º CPA)"
                             aria-label="Artigo Penal"
                             className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
                           />
@@ -5710,11 +5792,33 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                             disabled={admissionBlocks.length === 0}
                           >
                             {admissionBlocks.length > 0 ? (
-                              admissionBlocks.map((b) => (
-                                <option key={b.blockId} value={b.blockId}>
-                                  {b.name}
-                                </option>
-                              ))
+                              admissionBlocks.map((b) => {
+                                const hasCrimeSignal = Boolean(
+                                  selectedCpaCrimeOption || newCrime.trim() || newPenalArticle.trim()
+                                );
+                                const blkGroup = resolveOperationalGroupFromBlock(b);
+                                const isCompatible =
+                                  !hasCrimeSignal ||
+                                  !blkGroup ||
+                                  isPhysicalBlockCompatibleWithCrime(b, {
+                                    selectedOption: selectedCpaCrimeOption,
+                                    freeTextCrime: newCrime,
+                                    freeTextArticle: newPenalArticle,
+                                    legacyCrimeFamily: newCrimeFamily,
+                                  });
+                                const tag =
+                                  hasCrimeSignal && blkGroup
+                                    ? isCompatible
+                                      ? ' · Compatível'
+                                      : ' · Alerta Triagem'
+                                    : '';
+                                return (
+                                  <option key={b.blockId} value={b.blockId}>
+                                    {b.name}
+                                    {tag}
+                                  </option>
+                                );
+                              })
                             ) : (
                               <option value="">Sem blocos no pavilhão</option>
                             )}
@@ -5782,6 +5886,101 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                           aria-label="Motivo de alocação provisória"
                           className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
                         />
+                      </div>
+                    )}
+
+                    {crimeBlockCompatibility.status === 'NEUTRAL_SCREENING' &&
+                      (newCrime.trim() || newPenalArticle.trim()) && (
+                        <div className="p-2 rounded-xl bg-slate-900/70 border border-slate-700/60 text-[10px] text-slate-300">
+                          Registo sem correspondência direta no catálogo CPA (texto livre retrocompatível) — alocação operacional avaliada sem exclusão jurídica.
+                        </div>
+                      )}
+
+                    {(crimeBlockCompatibility.status === 'INCOMPATIBILITY_ALERT' ||
+                      crimeBlockCompatibility.isPendingQuarantined) && (
+                      <div className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-700/60 space-y-2 text-[11px] text-amber-200">
+                        <div className="text-[10px] uppercase tracking-wider font-semibold text-amber-300">
+                          Apoio Operacional Não Vinculativo (sem exclusão jurídica · hardBlocked: false)
+                        </div>
+                        {crimeBlockCompatibility.isPendingQuarantined &&
+                          crimeBlockCompatibility.pendingNotice && (
+                            <div>{crimeBlockCompatibility.pendingNotice}</div>
+                          )}
+                        {crimeBlockCompatibility.status === 'INCOMPATIBILITY_ALERT' && (
+                          <>
+                            <div>{crimeBlockCompatibility.alertMessage}</div>
+                            {crimeBlockCompatibility.recommendedDefinitiveBlocks.length > 0 && (() => {
+                              const suggestedBlockInPav =
+                                newAllocationType === 'DEFINITIVA'
+                                  ? admissionBlocks.find((b) =>
+                                      isPhysicalBlockCompatibleWithCrime(b, {
+                                        selectedOption: selectedCpaCrimeOption,
+                                        freeTextCrime: newCrime,
+                                        freeTextArticle: newPenalArticle,
+                                        legacyCrimeFamily: newCrimeFamily,
+                                      })
+                                    )
+                                  : undefined;
+                              return (
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-amber-300/90">
+                                  <span>
+                                    Sugestão operacional de bloco:{' '}
+                                    {crimeBlockCompatibility.recommendedDefinitiveBlocks
+                                      .map((b) => DEFINITIVE_BLOCK_SHORT_LABELS[b])
+                                      .join(', ')}
+                                  </span>
+                                  {suggestedBlockInPav && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const firstFree =
+                                          suggestedBlockInPav.cells?.find(
+                                            (c) => getCellFreeSpots(c) > 0
+                                          ) || suggestedBlockInPav.cells?.[0];
+                                        setNewBlockId(suggestedBlockInPav.blockId);
+                                        setNewCellId(firstFree?.cellId || '');
+                                        setBlockExceptionReason('');
+                                        setBlockExceptionJustification('');
+                                      }}
+                                      className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/60 text-amber-200 hover:bg-amber-500/30 font-semibold cursor-pointer"
+                                    >
+                                      Aplicar sugestão ({suggestedBlockInPav.name})
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <select
+                                value={blockExceptionReason}
+                                onChange={(e) =>
+                                  setBlockExceptionReason(
+                                    e.target.value as BlockCompatibilityExceptionReason | ''
+                                  )
+                                }
+                                aria-label="Motivo de exceção de bloco"
+                                className="bg-[#10233f] border border-amber-700/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] cursor-pointer"
+                              >
+                                <option value="">
+                                  Exceção operacional (opcional): selecionar motivo
+                                </option>
+                                {crimeBlockCompatibility.exceptionReasonsAllowed.map((reason) => (
+                                  <option key={reason} value={reason}>
+                                    {BLOCK_EXCEPTION_REASON_LABELS[reason]}
+                                  </option>
+                                ))}
+                              </select>
+                              <input
+                                type="text"
+                                value={blockExceptionJustification}
+                                onChange={(e) => setBlockExceptionJustification(e.target.value)}
+                                placeholder="Justificação técnica / segurança (opcional)"
+                                aria-label="Justificação da exceção de bloco"
+                                className="bg-[#10233f] border border-amber-700/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-400"
+                              />
+                            </div>
+                          </>
+                        )}
                       </div>
                     )}
 
@@ -6107,6 +6306,20 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                     extinguishProcessId
                   )
                 : { valid: true };
+            const exitPenalSummary =
+              exitModality === 'LIBERDADE_CONDICIONAL' && selectedExitInmate
+                ? evaluateInmatePenalDeadlinesSummary(
+                    selectedExitInmate,
+                    exitInmateProcesses,
+                    exitDate
+                  )
+                : null;
+            const targetLcProcess =
+              exitModality === 'LIBERDADE_CONDICIONAL'
+                ? activeProcesses.find((p) => p.processId === extinguishProcessId) ||
+                  activeProcesses[0] ||
+                  null
+                : null;
             const { remainingActive: chainedProcesses } = detectOtherActiveProcesses(
               exitInmateProcesses,
               extinguishProcessId
@@ -6224,6 +6437,111 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                     {actionPerm.reason}
                   </div>
                 )}
+
+                {exitModality === 'LIBERDADE_CONDICIONAL' && selectedExitInmate && exitPenalSummary && (() => {
+                  const targetRaw = targetLcProcess as
+                    | (JudicialProcess & { vitimaMenor14Anos?: boolean })
+                    | null;
+                  const judicialGrantState =
+                    targetLcProcess?.decisaoJudicialLc?.estado ||
+                    targetLcProcess?.liberdadeCondicional?.decisaoJudicialEstado ||
+                    'PENDENTE';
+                  const hasConsent = Boolean(
+                    targetLcProcess?.consentimentoReclusoLc === true ||
+                      targetLcProcess?.liberdadeCondicional?.consentimentoRecluso === true
+                  );
+                  const warnings = exitPenalSummary.primaryLiquidation?.eligibilityWarnings || [];
+                  const hasAgeWarning = warnings.some((w) => w.code === 'AGE_VERIFICATION_UNDER_14');
+                  return (
+                    <div className="bg-[#0b192c] border border-blue-800/70 rounded-xl p-3 space-y-2 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-blue-200">
+                          Separação Cálculo vs. Concessão Judicial (Arts. 59.º–63.º CPA)
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`px-2 py-0.5 rounded font-bold text-[10px] border ${
+                              exitPenalSummary.primaryLiquidation?.lcRuleApplied === 'VEDADA_ART_63'
+                                ? 'bg-rose-950/70 border-rose-600/70 text-rose-200'
+                                : exitPenalSummary.canInstructLc
+                                ? 'bg-cyan-950/70 border-cyan-600/70 text-cyan-200'
+                                : 'bg-slate-800 border-slate-600 text-slate-300'
+                            }`}
+                          >
+                            {exitPenalSummary.primaryLiquidation?.lcRuleApplied === 'VEDADA_ART_63'
+                              ? 'Vedada no Cálculo (Art. 63.º)'
+                              : exitPenalSummary.canInstructLc
+                              ? `Elegível no Cálculo (${exitPenalSummary.primaryLiquidation?.marcoLcAplicavel || 'LC'})`
+                              : 'Não Elegível no Cálculo'}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded font-bold text-[10px] border ${
+                              judicialGrantState === 'CONCEDIDA'
+                                ? 'bg-emerald-950/70 border-emerald-600/70 text-emerald-200'
+                                : 'bg-amber-950/70 border-amber-600/70 text-amber-200'
+                            }`}
+                          >
+                            {judicialGrantState === 'CONCEDIDA'
+                              ? 'Concessão Judicial: CONCEDIDA'
+                              : `Aguardando Concessão Judicial (${judicialGrantState})`}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-3 text-[10px] text-slate-300">
+                        <span>
+                          Consentimento Recluso (Art. 59.º, n.º 1):{' '}
+                          <strong className={hasConsent ? 'text-emerald-300' : 'text-amber-300'}>
+                            {hasConsent ? 'REGISTADO' : 'PENDENTE'}
+                          </strong>
+                        </span>
+                        {(targetRaw?.vitimaMenor14Anos !== undefined || hasAgeWarning) && (
+                          <span>
+                            Vítima &lt; 14 anos (leitura processual):{' '}
+                            <strong
+                              className={
+                                targetRaw?.vitimaMenor14Anos ? 'text-rose-300' : 'text-amber-300'
+                              }
+                            >
+                              {targetRaw?.vitimaMenor14Anos === true
+                                ? 'CONFIRMADO NOS AUTOS (Art. 63.º, n.º 1, al. d))'
+                                : 'Verificação etária pendente nos autos'}
+                            </strong>
+                          </span>
+                        )}
+                        {exitPenalSummary.legacyTextCrime && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-600 text-slate-200">
+                            Texto livre retrocompatível (sem código CPA)
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="text-[10px] text-slate-400">
+                        Cálculo técnico (Elegível no Cálculo) nunca autoriza saída por si só: exige decisão judicial CONCEDIDA, consentimento expresso e validação do fluxo de soltura.
+                      </div>
+
+                      {warnings.length > 0 && (
+                        <div className="space-y-1 pt-1 border-t border-blue-900/50">
+                          {warnings.map((w, idx) => (
+                            <div
+                              key={`${w.code}-${idx}`}
+                              className={`px-2 py-1 rounded text-[10px] border ${
+                                w.severity === 'CRITICAL_CHECK'
+                                  ? 'bg-rose-950/40 border-rose-700/60 text-rose-200'
+                                  : w.severity === 'WARNING'
+                                  ? 'bg-amber-950/40 border-amber-700/60 text-amber-200'
+                                  : 'bg-slate-900/70 border-slate-700 text-slate-300'
+                              }`}
+                            >
+                              {w.legalRef ? <strong>[{w.legalRef}] </strong> : null}
+                              {w.message}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {exitModality === 'LIBERDADE_CONDICIONAL' && !lcEligibility.valid && (
                   <div className="bg-rose-950/60 border border-rose-700/60 rounded-xl p-3 text-[11px] text-rose-200 font-semibold">

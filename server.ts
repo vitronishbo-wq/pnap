@@ -100,6 +100,7 @@ import {
   hasFirebaseMfaClaim,
   isRecentAuthentication,
   parseMasterAdminEmails,
+  validateAdminSecondFactorProof,
   type AdminVerificationMethod
 } from './server/adminAuth';
 import { createFirestoreAuditLogger } from './server/audit';
@@ -512,7 +513,12 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       const existingRaw = snap.data() as PnapUser & { security?: UserSecurityRecord };
 
       if (existingRaw.security?.pinHash) {
-        const recentGoogle = isRecentAuthentication(decoded, 15 * 60);
+        const nowSeconds = Math.floor(Date.now() / 1000);
+        const signInProvider = (decoded.firebase as { sign_in_provider?: string } | undefined)
+          ?.sign_in_provider;
+        const recentGoogle =
+          signInProvider !== 'custom' &&
+          isRecentAuthentication(decoded, nowSeconds, 15 * 60);
         const matchesCurrent = currentPin ? verifyOperationalPin(currentPin, existingRaw.security) : false;
         if (!recentGoogle && !matchesCurrent) {
           res.status(403).json({
@@ -864,7 +870,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         isMasterAllowlisted: eligibility.isMasterAllowlisted,
         hasAdminDoc: eligibility.hasAdminDoc,
         hasMfaClaim: hasFirebaseMfaClaim(decoded),
-        recentAuthValid: isRecentAuthentication(decoded)
+        recentAuthValid: isRecentAuthentication(decoded, Math.floor(Date.now() / 1000), 15 * 60)
       });
     } catch (err) {
       handleServerError(err, res, 'Erro ao gerar desafio de verificação administrativa.');
@@ -935,26 +941,23 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         return;
       }
 
-      if (verificationMethod === 'WEBAUTHN_PASSKEY' && !credentialId) {
-        res.status(400).json({
-          error: 'MISSING_WEBAUTHN_CREDENTIAL',
-          message: 'Credencial de passkey individual não fornecida.'
-        });
-        return;
-      }
-
-      if (verificationMethod === 'FIREBASE_MFA' && !hasFirebaseMfaClaim(decoded)) {
-        res.status(403).json({
-          error: 'MFA_CLAIM_REQUIRED',
-          message: 'A sessão atual não contém segundo factor MFA validado pelo Firebase.'
-        });
-        return;
-      }
-
-      if (verificationMethod === 'REAUTH_GOOGLE' && !isRecentAuthentication(decoded)) {
-        res.status(401).json({
-          error: 'RECENT_REAUTH_REQUIRED',
-          message: 'Confirme novamente a conta Google institucional para completar a segunda verificação.'
+      const secondFactor = validateAdminSecondFactorProof({
+        verificationMethod,
+        decoded,
+        credentialId,
+        webAuthnProof: req.body?.webAuthnProof
+      });
+      if (!secondFactor.valid) {
+        await logBlockedAttempt(
+          req,
+          user,
+          'BLOCKED_ADMIN_SECOND_FACTOR',
+          'pnap/admin/verify-access',
+          `Segunda verificação administrativa recusada (${verificationMethod} / ${secondFactor.code}).`
+        );
+        res.status(secondFactor.statusCode).json({
+          error: secondFactor.code,
+          message: secondFactor.message
         });
         return;
       }

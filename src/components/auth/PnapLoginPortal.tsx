@@ -1203,19 +1203,19 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                     <button
                       type="button"
                       disabled={busy}
-                      title="Acesso direto em avaliação técnica sem palavra-passe"
+                      title="Acesso direto em modo Login/Teste para validação técnica (sem palavra-passe)"
                       onClick={() => onEnterEvaluationUser?.(evaluationPreviewUser)}
-                      className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-b from-[#1f75ff] to-[#1150cc] hover:from-[#3383ff] hover:to-[#185ce0] text-white text-sm sm:text-base font-bold flex items-center justify-center gap-2 shadow-[0_12px_28px_-8px_rgba(24,102,242,0.75)] transition-all cursor-pointer disabled:opacity-50"
+                      className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-b from-[#fde047] via-[#f5b82e] to-[#d97706] hover:from-[#fef08a] hover:via-[#facc15] hover:to-[#ea8c00] border border-[#fef08a]/65 text-[#041229] text-sm sm:text-base font-extrabold flex items-center justify-center gap-2 shadow-[0_12px_28px_-8px_rgba(245,184,46,0.6)] transition-all cursor-pointer disabled:opacity-50"
                     >
-                      <LogIn className="w-4 h-4 shrink-0" />
+                      <LogIn className="w-4 h-4 shrink-0 stroke-[2.4]" />
                       <span className="truncate">
                         {evalDrillLevel === 'PROVINCE'
-                          ? 'Entrar como Direção Provincial'
+                          ? 'Login/Teste · Direção Provincial'
                           : evalDrillLevel === 'ESTABLISHMENT'
-                          ? 'Entrar no Estabelecimento'
+                          ? 'Login/Teste · Estabelecimento'
                           : evalDrillLevel === 'PAVILION'
-                          ? 'Entrar como Chefe de Pavilhão'
-                          : 'Entrar como Chefe de Bloco'}
+                          ? 'Login/Teste · Pavilhão'
+                          : 'Login/Teste · Bloco'}
                       </span>
                     </button>
 

@@ -44,9 +44,12 @@ jobs:
         run: bun run build
         env:
           VITE_API_BASE_URL: https://pnap-api.onrender.com
+          VITE_ENABLE_EVALUATION_MODE: "false"
 
-      - name: 8. Build do Backend Express (server.js)
-        run: bun run build:server
+      - name: 8. Build do Backend Express (server.js) para Render
+        run: |
+          bun run build:render
+          test -s server.js
 
       - name: 9. Salvar artefatos compilados (dist) para o deploy
         uses: actions/upload-artifact@v4
@@ -87,7 +90,7 @@ jobs:
           npx -y firebase-tools deploy --only hosting:gov,hosting:angola,hosting:principal,firestore:rules --project gen-lang-client-0559607571 --non-interactive
 
   # ============================================================================
-  # ETAPA 3: Disparar Deploy do Backend Express no Render
+  # ETAPA 3: Disparar Deploy do Backend Express no Render e Validar /health
   # ============================================================================
   deploy-render:
     name: Deploy Backend no Render
@@ -95,8 +98,23 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Acionar Deploy Hook do Render
+      - name: 1. Acionar Deploy Hook do Render
         env:
           RENDER_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
         run: |
           curl -fsS -X POST "$RENDER_HOOK_URL"
+
+      - name: 2. Verificar saúde do serviço (/health)
+        env:
+          RENDER_HEALTH_URL: ${{ secrets.RENDER_HEALTHCHECK_URL || 'https://pnap-api.onrender.com/health' }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl -fsS "$RENDER_HEALTH_URL" | grep -q '"status":"ok"'; then
+              echo "Healthcheck /health OK na tentativa $attempt."
+              exit 0
+            fi
+            echo "A aguardar arranque do backend ($attempt/12)..."
+            sleep 10
+          done
+          echo "Falha no healthcheck /health após deploy no Render."
+          exit 1

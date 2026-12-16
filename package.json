@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "dev:server": "tsx server.ts",
-    "build": "vite build",
+    "build": "vite build && npm run build:server",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js",
+    "build:render": "npm run build:server",
     "start": "node server.js",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

@@ -1,4 +1,5 @@
 import type {
+  CrimeFamilyCode,
   CumuloValidationResult,
   DetentionInterval,
   EscapeInterval,
@@ -15,6 +16,43 @@ import type {
   SuccessiveExecutionEvaluation,
   SuccessiveExecutionStep
 } from '../types/pnap';
+import {
+  classifyCrimeForParoleEligibility,
+  evaluateProcessParoleEligibility,
+  evaluateRevokedParoleEffect,
+  evaluateSuccessiveParoleEligibility,
+  type EligibilityWarning,
+  type ParoleProcessInput,
+  type ProcessParoleEligibilityEvaluation
+} from '../domain/penalEligibility';
+import { findCpaEntryFromFreeText } from '../domain/penalClassification';
+
+export type SentenceLiquidationResult = SentenceLiquidationEvaluation & {
+  readonly legacyTextCrime: boolean;
+  readonly requiresJudicialGrant: true;
+  readonly cpaPendingQuarantine: boolean;
+  readonly resolvedCpaArticleNumber: number | null;
+  readonly requiresTwoThirdsByArt59_4: boolean;
+  readonly eligibilityWarnings: readonly EligibilityWarning[];
+  readonly paroleEligibility: ProcessParoleEligibilityEvaluation;
+};
+
+export type SuccessiveExecutionResult = SuccessiveExecutionEvaluation & {
+  readonly blockedByArt60_4: boolean;
+  readonly blockedByArt60_4Reason?: string;
+  readonly fiveSixthsCapAllowed: boolean;
+  readonly fiveSixthsCapBlockedReason?: string;
+  readonly requiresJudicialGrant: true;
+  readonly legacyTextCrime: boolean;
+  readonly eligibilityWarnings: readonly EligibilityWarning[];
+};
+
+export type InmatePenalDeadlinesSummaryResult = InmatePenalDeadlinesSummary & {
+  readonly primaryLiquidation?: SentenceLiquidationResult;
+  readonly successiveEvaluation?: SuccessiveExecutionResult;
+  readonly legacyTextCrime: boolean;
+  readonly requiresJudicialGrant: true;
+};
 
 /**
  * Regra operacional interna configurável (não prazo legal estatutário):
@@ -599,12 +637,86 @@ export const NEXT_PHASE_BY_MILESTONE: Record<
   }
 };
 
+function mapEligibilityRuleToLegacyRule(
+  elig: ProcessParoleEligibilityEvaluation
+): SentenceLiquidationEvaluation['lcRuleApplied'] {
+  const frac = elig.calculatedEligibility.earliestEligibleFraction;
+  if (frac === 'VEDADA_ART_63') return 'VEDADA_ART_63';
+  if (frac === 'NAO_APLICA') return 'PENA_ATE_6M_NAO_APLICA';
+  if (frac === '5/6') return 'FIVE_SIXTHS_GT_6Y';
+  if (frac === '2/3') return 'GRAVE_2_3';
+  return 'NORMAL_MAX_HALF_6M';
+}
+
+type ExtendedJudicialProcessFields = JudicialProcess & {
+  cpaArticleNumber?: number;
+  vitimaMenor14Anos?: boolean;
+  penaEmCumuloJuridico?: boolean;
+  art331AtentadoVida?: boolean;
+  art329RebeliaoArmada?: boolean;
+  art330SabotagemPerigoTerritorialIndependencia?: boolean;
+  crimeContraSegurancaEstadoManual?: boolean;
+  crimeTerrorismoEspecial?: boolean;
+};
+
+function buildParoleInputFromProcess(
+  proc: JudicialProcess,
+  overrides?: Partial<ParoleProcessInput>,
+  fallbackFamily?: CrimeFamilyCode | string | null
+): ParoleProcessInput {
+  const rawProc = proc as ExtendedJudicialProcessFields;
+  const isCumulo = Boolean(
+    rawProc.penaEmCumuloJuridico ||
+      (proc.absorbedProcessIds && proc.absorbedProcessIds.length > 0)
+  );
+  return {
+    processId: proc.processId,
+    processNumber: proc.processNumber,
+    startDate: proc.startDate,
+    penaAnos: proc.totalSentenceYears,
+    penaMeses: proc.totalSentenceMonths,
+    penaDias: proc.totalSentenceDays,
+    penaAplicadaAnos: proc.totalSentenceYears,
+    penaAplicadaMeses: proc.totalSentenceMonths,
+    penaAplicadaDias: proc.totalSentenceDays,
+    penaEmCumuloJuridico: isCumulo,
+    diasDetracao: proc.diasDetracao,
+    diasFuga: proc.diasFuga,
+    diasPerdao: proc.diasPerdao,
+    articleNumber: rawProc.cpaArticleNumber ?? null,
+    crimeText: proc.crimeCategory,
+    penalArticleText: proc.penalCodeArticle,
+    legacyCrimeFamily: fallbackFamily,
+    art331AtentadoVida: rawProc.art331AtentadoVida,
+    art329RebeliaoArmada: rawProc.art329RebeliaoArmada,
+    art330SabotagemPerigoTerritorialIndependencia:
+      rawProc.art330SabotagemPerigoTerritorialIndependencia,
+    crimeContraSegurancaEstadoManual: rawProc.crimeContraSegurancaEstadoManual,
+    crimeTerrorismoEspecial: rawProc.crimeTerrorismoEspecial,
+    vitimaMenor14Anos: rawProc.vitimaMenor14Anos,
+    crimeInadmissivelLcManual: proc.crimeInadmissivelLc,
+    crimePerigoComumManual: proc.crimeGraveTwoThirds,
+    jaBeneficiouLcAntes: Boolean(proc.jaBeneficiouLcAntes || proc.revokedAt),
+    execucaoResultaDeRevogacaoLc: Boolean(
+      proc.decisaoJudicialLc?.estado === 'REVOGADA' || proc.estadoLc === 'REVOGADA'
+    ),
+    reincidente: proc.reincidente,
+    consentimentoReclusoLc: proc.consentimentoReclusoLc,
+    decisaoJudicialLcEstado: proc.decisaoJudicialLc?.estado,
+    paroleExitDate: proc.paroleDate,
+    paroleRevokedAt: proc.revokedAt,
+    pausedForEscape: proc.processPhaseStatus === 'SUSPENSO_EVASAO',
+    escapePausedAt: proc.escapePausedAt,
+    ...overrides
+  };
+}
+
 /**
- * ALGORITMO B: LIQUIDAÇÃO DA PENA & FRAÇÕES (Arts. 59.º, 60.º, 63.º, 80.º CPA — Lei n.º 38/20)
+ * ALGORITMO B: LIQUIDAÇÃO DA PENA & FRAÇÕES (Arts. 59.º, 60.º, 62.º, 63.º, 80.º CPA — Lei n.º 38/20)
  * - Desconto obrigatório de detenção, prisão preventiva e domiciliária (sem sobreposição)
- * - Marcos separados: 1/2 (piso 6m), 2/3, 5/6 (pena individual > 6 anos sem benefício prévio)
- * - Recálculo do remanescente em caso de revogação de LC (tempo fora em LC não conta como pena cumprida)
- * - Janela operacional interna configurável (padrão 60d) separada da concessão judicial
+ * - Delegação substantiva de elegibilidade, frações (1/2, 2/3, 5/6), piso 6m e Art. 63.º para `penalEligibility.ts`
+ * - Recálculo do remanescente em caso de revogação de LC (Art. 62.º CPA — tempo fora em LC não conta)
+ * - Retrocompatibilidade para processos históricos em texto livre (`legacyTextCrime: true`)
  */
 export function computeSentenceLiquidation(
   input: {
@@ -614,15 +726,33 @@ export function computeSentenceLiquidation(
     penaAnos: number;
     penaMeses: number;
     penaDias?: number;
+    penaAplicadaAnos?: number;
+    penaAplicadaMeses?: number;
+    penaAplicadaDias?: number;
+    penaEmCumuloJuridico?: boolean;
     diasDetracao?: number;
     detractionIntervals?: DetentionInterval[];
     diasFuga?: number;
     diasPerdao?: number;
+    cpaArticleNumber?: number | null;
+    articleNumber?: number | null;
+    crimeText?: string;
+    penalArticleText?: string;
+    legacyCrimeFamily?: CrimeFamilyCode | string | null;
+    art331AtentadoVida?: boolean;
+    art329RebeliaoArmada?: boolean;
+    art330SabotagemPerigoTerritorialIndependencia?: boolean;
+    crimeContraSegurancaEstadoManual?: boolean;
+    crimeTerrorismoEspecial?: boolean;
+    vitimaMenor14Anos?: boolean;
     crimeInadmissivelLc?: boolean;
     crimeGraveTwoThirds?: boolean;
     jaBeneficiouLcAntes?: boolean;
+    execucaoResultaDeRevogacaoLc?: boolean;
     reincidente?: boolean;
     consentimentoReclusoLc?: boolean;
+    prognoseFavoravel?: boolean;
+    defesaOrdemPazSocialCompativel?: boolean;
     decisaoJudicialLcEstado?: 'PENDENTE' | 'CONCEDIDA' | 'NEGADA' | 'REVOGADA';
     paroleExitDate?: string;
     paroleRevokedAt?: string;
@@ -631,7 +761,7 @@ export function computeSentenceLiquidation(
     escapePausedAt?: string;
   },
   referenceDateIso?: string
-): SentenceLiquidationEvaluation {
+): SentenceLiquidationResult {
   const startDate = normalizeIsoDateOnly(input.startDate);
   const penaAnos = Math.max(0, Math.floor(Number(input.penaAnos) || 0));
   const rawMeses = Math.max(0, Math.floor(Number(input.penaMeses) || 0));
@@ -663,16 +793,68 @@ export function computeSentenceLiquidation(
   );
   const diasFuga = Math.max(0, Math.floor(Number(input.diasFuga) || 0));
 
-  // Tempo fora em Liberdade Condicional revogada NÃO conta como cumprimento de pena
+  const resolvedArticleNum = input.cpaArticleNumber ?? input.articleNumber ?? null;
+  const paroleEligibility = evaluateProcessParoleEligibility(
+    {
+      processId: input.processId,
+      processNumber: input.processNumber,
+      startDate,
+      penaAnos,
+      penaMeses,
+      penaDias,
+      penaAplicadaAnos: input.penaAplicadaAnos ?? penaAnos,
+      penaAplicadaMeses: input.penaAplicadaMeses ?? penaMeses,
+      penaAplicadaDias: input.penaAplicadaDias ?? penaDias,
+      penaEmCumuloJuridico: input.penaEmCumuloJuridico,
+      diasDetracao,
+      diasFuga,
+      diasPerdao,
+      articleNumber: resolvedArticleNum,
+      crimeText: input.crimeText,
+      penalArticleText: input.penalArticleText,
+      legacyCrimeFamily: input.legacyCrimeFamily,
+      art331AtentadoVida: input.art331AtentadoVida,
+      art329RebeliaoArmada: input.art329RebeliaoArmada,
+      art330SabotagemPerigoTerritorialIndependencia:
+        input.art330SabotagemPerigoTerritorialIndependencia,
+      crimeContraSegurancaEstadoManual: input.crimeContraSegurancaEstadoManual,
+      crimeTerrorismoEspecial: input.crimeTerrorismoEspecial,
+      vitimaMenor14Anos: input.vitimaMenor14Anos,
+      crimeInadmissivelLcManual: input.crimeInadmissivelLc,
+      crimePerigoComumManual: input.crimeGraveTwoThirds,
+      jaBeneficiouLcAntes: input.jaBeneficiouLcAntes,
+      execucaoResultaDeRevogacaoLc: input.execucaoResultaDeRevogacaoLc,
+      reincidente: input.reincidente,
+      consentimentoReclusoLc: input.consentimentoReclusoLc,
+      prognoseFavoravel: input.prognoseFavoravel,
+      defesaOrdemPazSocialCompativel: input.defesaOrdemPazSocialCompativel,
+      decisaoJudicialLcEstado: input.decisaoJudicialLcEstado,
+      paroleExitDate: input.paroleExitDate,
+      paroleRevokedAt: input.paroleRevokedAt,
+      pausedForEscape: input.pausedForEscape,
+      escapePausedAt: input.escapePausedAt
+    },
+    referenceDateIso
+  );
+
+  // Tempo fora em Liberdade Condicional revogada NÃO conta como cumprimento de pena (Art. 62.º CPA)
   let diasForaEmLcRevogada = 0;
   let revokedParoleRemainingDays: number | undefined;
   if (input.paroleExitDate?.trim() && input.paroleRevokedAt?.trim()) {
-    const pExit = normalizeIsoDateOnly(input.paroleExitDate);
-    const pRev = normalizeIsoDateOnly(input.paroleRevokedAt);
-    diasForaEmLcRevogada = Math.max(0, diffDaysIso(pExit, pRev));
-    const servedBeforeParole =
-      Math.max(0, diffDaysIso(startDate, pExit) - diasFuga) + diasDetracao;
-    revokedParoleRemainingDays = Math.max(0, totalDiasPena - servedBeforeParole);
+    const revEffect = evaluateRevokedParoleEffect({
+      startDate,
+      penaAnos,
+      penaMeses,
+      penaDias,
+      diasDetracao,
+      diasFuga,
+      diasPerdao,
+      paroleExitDate: input.paroleExitDate,
+      paroleRevokedAt: input.paroleRevokedAt,
+      crimeClassification: paroleEligibility.crimeClassification
+    });
+    diasForaEmLcRevogada = revEffect.daysOutOnParoleNotCounted;
+    revokedParoleRemainingDays = revEffect.remainingDaysToServe;
   }
 
   const calcMarco = (fraction: number): string =>
@@ -680,11 +862,6 @@ export function computeSentenceLiquidation(
       startDate,
       Math.round(totalDiasPena * fraction) - diasDetracao + diasFuga + diasForaEmLcRevogada
     );
-
-  const dataTermoPena = addDaysIso(
-    startDate,
-    totalDiasPena - diasDetracao + diasFuga + diasForaEmLcRevogada
-  );
 
   const isExactOrUnderSixMonths =
     penaAnos === 0 &&
@@ -694,67 +871,18 @@ export function computeSentenceLiquidation(
     totalDiasPena > 180 && !isExactOrUnderSixMonths ? calcMarco(0.25) : null;
 
   const pausedForEscape = Boolean(input.pausedForEscape);
-  const refIso = pausedForEscape && input.escapePausedAt
-    ? normalizeIsoDateOnly(input.escapePausedAt)
-    : normalizeIsoDateOnly(referenceDateIso);
+  const refIso = paroleEligibility.referenceDate;
 
   const eligibleLicense14Today = Boolean(
     !pausedForEscape && dataLicenca14 && refIso >= dataLicenca14
   );
 
-  // Piso de 6 meses na LC já descontada a detração
-  const sixMonthsPlusDate = addMonthsIso(startDate, 6);
-  const sixMonthFloorDays = Math.max(180, diffDaysIso(startDate, sixMonthsPlusDate));
-  const floor6mDate = addDaysIso(sixMonthsPlusDate, -diasDetracao + diasFuga + diasForaEmLcRevogada);
-
-  const sixYearsDays = diffDaysIso(startDate, addYearsIso(startDate, 6));
-  const penaSuperior6Anos = totalDiasPena > sixYearsDays;
-
-  const elapsedSinceStart = Math.max(0, diffDaysIso(startDate, refIso) - diasForaEmLcRevogada);
-  const effectiveServedDays = Math.max(0, elapsedSinceStart - diasFuga) + diasDetracao;
-
-  const rawHalf = totalDiasPena > sixMonthFloorDays ? calcMarco(0.5) : null;
-  const rawTwoThirds = totalDiasPena > sixMonthFloorDays ? calcMarco(2 / 3) : null;
-  const rawFiveSixths = penaSuperior6Anos ? calcMarco(5 / 6) : null;
-
-  const dataLc12 = rawHalf ? (rawHalf >= floor6mDate ? rawHalf : floor6mDate) : null;
-  const dataLc23 = rawTwoThirds ? (rawTwoThirds >= floor6mDate ? rawTwoThirds : floor6mDate) : null;
-  const dataLc56Individual = rawFiveSixths
-    ? rawFiveSixths >= floor6mDate
-      ? rawFiveSixths
-      : floor6mDate
-    : null;
-
-  let dataLc: string | null = null;
-  let lcRuleApplied: SentenceLiquidationEvaluation['lcRuleApplied'] = 'NORMAL_MAX_HALF_6M';
-  let marcoLcAplicavel: SentenceLiquidationEvaluation['marcoLcAplicavel'] = '1/2';
-  let lcBlockedReason: string | undefined;
-
-  if (input.crimeInadmissivelLc) {
-    dataLc = null;
-    lcRuleApplied = 'VEDADA_ART_63';
-    marcoLcAplicavel = 'VEDADA_ART_63';
-    lcBlockedReason =
-      'Liberdade Condicional vedada pelo Art. 63.º CP (genocídio, homicídio qualificado, crime sexual c/ menor <14 ou segurança do Estado).';
-  } else if (totalDiasPena <= sixMonthFloorDays) {
-    dataLc = null;
-    lcRuleApplied = 'PENA_ATE_6M_NAO_APLICA';
-    marcoLcAplicavel = 'NAO_APLICA';
-    lcBlockedReason =
-      'Pena igual ou inferior a 6 meses não comporta Liberdade Condicional (piso mínimo efetivo de 6 meses — Art. 59.º CP).';
-  } else if (penaSuperior6Anos) {
-    dataLc = dataLc56Individual;
-    lcRuleApplied = 'FIVE_SIXTHS_GT_6Y';
-    marcoLcAplicavel = '5/6';
-  } else if (input.crimeGraveTwoThirds || input.reincidente || input.jaBeneficiouLcAntes) {
-    dataLc = dataLc23;
-    lcRuleApplied = 'GRAVE_2_3';
-    marcoLcAplicavel = '2/3';
-  } else {
-    dataLc = dataLc12;
-    lcRuleApplied = 'NORMAL_MAX_HALF_6M';
-    marcoLcAplicavel = '1/2';
-  }
+  const dataLc12 = paroleEligibility.milestones.dateHalf;
+  const dataLc23 = paroleEligibility.milestones.dateTwoThirds;
+  const dataLc56Individual = paroleEligibility.milestones.dateFiveSixths;
+  const marcoLcAplicavel = paroleEligibility.calculatedEligibility.earliestEligibleFraction;
+  const dataLc = paroleEligibility.calculatedEligibility.earliestEligibleDate;
+  const lcRuleApplied = mapEligibilityRuleToLegacyRule(paroleEligibility);
 
   const decisaoJudicialLcEstado = input.decisaoJudicialLcEstado || 'PENDENTE';
   const hasActiveLcRevocation = decisaoJudicialLcEstado === 'REVOGADA';
@@ -770,33 +898,27 @@ export function computeSentenceLiquidation(
       dataLc !== null &&
       daysToLc !== null &&
       daysToLc <= lcPrepWindowDays &&
-      !input.crimeInadmissivelLc
+      !paroleEligibility.crimeClassification.inadmissibleArt63
   );
 
-  const consentimentoReclusoExigido = dataLc !== null && !input.crimeInadmissivelLc;
+  const consentimentoReclusoExigido =
+    dataLc !== null && !paroleEligibility.crimeClassification.inadmissibleArt63;
   const consentimentoReclusoRegistado = Boolean(input.consentimentoReclusoLc);
 
+  // Elegibilidade temporal para instrução administrativa (decisão concessória é exclusiva do Tribunal)
   const eligibleLcToday = Boolean(
     !pausedForEscape &&
       !hasActiveLcRevocation &&
-      dataLc !== null &&
-      refIso >= dataLc &&
-      effectiveServedDays >= sixMonthFloorDays
+      !paroleEligibility.crimeClassification.inadmissibleArt63 &&
+      paroleEligibility.calculatedEligibility.temporalThresholdReached &&
+      paroleEligibility.calculatedEligibility.floor6MonthsMet &&
+      paroleEligibility.calculatedEligibility.substantiveRequirementsMet
   );
 
-  if (hasActiveLcRevocation && !lcBlockedReason) {
+  let lcBlockedReason = paroleEligibility.calculatedEligibility.blockedReason;
+  if (hasActiveLcRevocation) {
     lcBlockedReason =
-      'Liberdade Condicional revogada (Art. 64.º CPA): tempo decorrido em liberdade não é descontado na pena e nova concessão exige decisão judicial expressa.';
-  } else if (!eligibleLcToday && !lcBlockedReason && dataLc !== null) {
-    if (pausedForEscape) {
-      lcBlockedReason = 'Processo suspenso por evasão ativa.';
-    } else if (effectiveServedDays < sixMonthFloorDays) {
-      lcBlockedReason = `Piso mínimo de 6 meses de cumprimento efetivo não atingido (${effectiveServedDays}/${sixMonthFloorDays} dias c/ detração).`;
-    } else {
-      lcBlockedReason = `Fração legal (${marcoLcAplicavel}) só é atingida em ${dataLc}.`;
-    }
-  } else if (eligibleLcToday && consentimentoReclusoExigido && !consentimentoReclusoRegistado) {
-    lcBlockedReason = 'Elegibilidade calculada atingida, mas exige consentimento expresso do recluso (Art. 59.º CP) e decisão do Tribunal.';
+      'Liberdade Condicional revogada (Art. 62.º CPA): tempo decorrido em liberdade não é descontado na pena e nova concessão exige apreciação judicial sobre o remanescente (Art. 60.º, n.º 4 exclui execução sucessiva).';
   }
 
   return {
@@ -813,9 +935,9 @@ export function computeSentenceLiquidation(
     diasDetracao,
     diasDomiciliaria,
     diasFuga,
-    effectiveServedDays,
-    sixMonthFloorDays,
-    dataTermoPena,
+    effectiveServedDays: paroleEligibility.effectiveServedDays,
+    sixMonthFloorDays: paroleEligibility.sixMonthFloorDays,
+    dataTermoPena: paroleEligibility.dataTermoPena,
     dataLicenca14,
     eligibleLicense14Today,
     dataLc12,
@@ -834,20 +956,27 @@ export function computeSentenceLiquidation(
     lcRuleApplied,
     ...(lcBlockedReason ? { lcBlockedReason } : {}),
     ...(dataLc23 ? { twoThirdsDate: dataLc23 } : {}),
-    pausedForEscape
+    pausedForEscape,
+    legacyTextCrime: paroleEligibility.crimeClassification.isOutOfCatalog,
+    requiresJudicialGrant: true,
+    cpaPendingQuarantine: paroleEligibility.crimeClassification.isPendingQuarantined,
+    resolvedCpaArticleNumber: paroleEligibility.crimeClassification.resolvedArticleNumber,
+    requiresTwoThirdsByArt59_4: paroleEligibility.requiresTwoThirdsByArt59_4,
+    eligibilityWarnings: paroleEligibility.warnings,
+    paroleEligibility
   };
 }
 
 /**
- * EXECUÇÃO SUCESSIVA (Múltiplas Penas sem Cúmulo — Art. 60.º CP)
- * Interrompe contagem da Pena 1 em data_lc(Pena 1) -> inicia Pena 2.
- * Teto máximo obrigatório para apreciação de LC = 5/6 da soma das penas.
+ * EXECUÇÃO SUCESSIVA (Múltiplas Penas sem Cúmulo — Art. 60.º CPA)
+ * Delega para `evaluateSuccessiveParoleEligibility` (interrupção 1/2 ou 2/3, teto 5/6 se > 6 anos sem
+ * aproveitamento prévio e exclusão total se resultante de revogação — Art. 60.º, n.º 4 e Art. 62.º CPA).
  */
 export function computeSuccessiveExecutionPlan(
   processes: JudicialProcess[],
   inmate?: Inmate,
   referenceDateIso?: string
-): SuccessiveExecutionEvaluation {
+): SuccessiveExecutionResult {
   const activeCondemned = processes
     .filter(
       (p) =>
@@ -870,7 +999,12 @@ export function computeSuccessiveExecutionPlan(
       fiveSixthsCapDate: null,
       fiveSixthsCapReached: false,
       combinedEndDate: null,
-      hasInadmissibleLcCrime: false
+      hasInadmissibleLcCrime: false,
+      blockedByArt60_4: false,
+      fiveSixthsCapAllowed: false,
+      requiresJudicialGrant: true,
+      legacyTextCrime: false,
+      eligibilityWarnings: []
     };
   }
 
@@ -901,81 +1035,71 @@ export function computeSuccessiveExecutionPlan(
     (p) => p.decisaoJudicialLc?.estado === 'REVOGADA' || p.estadoLc === 'REVOGADA'
   );
 
-  const steps: SuccessiveExecutionStep[] = [];
-  let rollingStart = normalizeIsoDateOnly(
-    activeCondemned[0].startDate || inmate?.admission?.sentenceCountStartDate || inmate?.admission?.admissionDate
-  );
-  let sumTotalDiasPena = 0;
-  let totalPardonDays = 0;
-  let hasInadmissibleLcCrime = false;
+  const fallbackAnchor =
+    activeCondemned[0].startDate ||
+    inmate?.admission?.sentenceCountStartDate ||
+    inmate?.admission?.admissionDate ||
+    refIso;
+  const fallbackFamily = inmate?.admission?.crimeFamily;
 
-  activeCondemned.forEach((proc, idx) => {
-    const isFirst = idx === 0;
-    const stepDetraction = isFirst ? uniqueDetraction.totalUniqueDays : 0;
-    const stepEscape = isFirst ? totalEscapeDays : 0;
-    const liq = computeSentenceLiquidation(
+  const paroleInputs: ParoleProcessInput[] = activeCondemned.map((proc, idx) =>
+    buildParoleInputFromProcess(
+      proc,
       {
-        processId: proc.processId,
-        processNumber: proc.processNumber,
-        startDate: rollingStart,
-        penaAnos: proc.totalSentenceYears,
-        penaMeses: proc.totalSentenceMonths,
-        penaDias: proc.totalSentenceDays,
-        diasDetracao: stepDetraction,
-        diasFuga: stepEscape,
-        diasPerdao: proc.diasPerdao,
-        crimeInadmissivelLc: proc.crimeInadmissivelLc,
-        crimeGraveTwoThirds: proc.crimeGraveTwoThirds,
-        jaBeneficiouLcAntes: Boolean(proc.jaBeneficiouLcAntes || proc.revokedAt),
-        reincidente: proc.reincidente,
-        consentimentoReclusoLc: proc.consentimentoReclusoLc,
-        decisaoJudicialLcEstado: proc.decisaoJudicialLc?.estado,
-        paroleExitDate: proc.paroleDate,
-        paroleRevokedAt: proc.revokedAt,
-        pausedForEscape
+        startDate: normalizeIsoDateOnly(proc.startDate || fallbackAnchor),
+        diasDetracao: idx === 0 ? uniqueDetraction.totalUniqueDays : 0,
+        diasFuga: idx === 0 ? totalEscapeDays : 0,
+        pausedForEscape: pausedForEscape || proc.processPhaseStatus === 'SUSPENSO_EVASAO'
       },
-      refIso
-    );
-    if (proc.crimeInadmissivelLc) hasInadmissibleLcCrime = true;
-    sumTotalDiasPena += liq.totalDiasPena;
-    totalPardonDays += liq.diasPerdao;
+      fallbackFamily
+    )
+  );
 
-    const stopReason: 'DATA_LC' | 'TERMO_PENA' = liq.dataLc ? 'DATA_LC' : 'TERMO_PENA';
-    const stopAtDate = liq.dataLc || liq.dataTermoPena;
+  const succEval = evaluateSuccessiveParoleEligibility(paroleInputs, refIso);
 
-    steps.push({
-      processId: proc.processId,
-      processNumber: proc.processNumber,
-      startDate: rollingStart,
-      stopAtDate,
-      stopReason,
-      totalDiasPena: liq.totalDiasPena,
-      dataLc: liq.dataLc,
-      dataTermoPena: liq.dataTermoPena
-    });
+  const totalPardonDays = activeCondemned.reduce(
+    (sum, proc) => sum + Math.max(0, Math.floor(Number(proc.diasPerdao) || 0)),
+    0
+  );
 
-    rollingStart = stopAtDate;
+  const steps: SuccessiveExecutionStep[] = succEval.steps.map((s, idx) => ({
+    processId: s.processId || activeCondemned[idx].processId,
+    processNumber: s.processNumber || activeCondemned[idx].processNumber,
+    startDate: s.startDate,
+    stopAtDate: s.stopAtDate,
+    stopReason:
+      s.stopReason === 'INTERRUPCAO_1_2_ART_60_1_A' ||
+      s.stopReason === 'INTERRUPCAO_2_3_ART_60_1_B'
+        ? 'DATA_LC'
+        : 'TERMO_PENA',
+    totalDiasPena: s.totalDiasPena,
+    dataLc: s.requiresTwoThirdsByArt59_4 ? s.dataLc23 : s.dataLc12,
+    dataTermoPena: s.dataTermoPena
+  }));
+
+  const anyLegacyTextCrime = paroleInputs.some((pi) => {
+    const cls = classifyCrimeForParoleEligibility(pi);
+    return cls.isOutOfCatalog;
   });
 
-  const earliestStart = steps[0].startDate;
-  const sixYearsFromEarliestDays = diffDaysIso(earliestStart, addYearsIso(earliestStart, 6));
-  const sumExceeds6Years = sumTotalDiasPena > sixYearsFromEarliestDays;
-  const fiveSixthsCapDate =
-    sumExceeds6Years &&
-    sumTotalDiasPena > 0 &&
-    !hasActiveLcRevocation &&
-    !hasInadmissibleLcCrime
-      ? addDaysIso(
-          earliestStart,
-          Math.round(sumTotalDiasPena * (5 / 6)) -
-            uniqueDetraction.totalUniqueDays +
-            totalEscapeDays +
-            totalRevokedParoleDaysOut
-        )
-      : null;
+  const earliestStart = normalizeIsoDateOnly(fallbackAnchor);
+  const rawSumDays = activeCondemned.reduce((acc, proc) => {
+    const pStart = normalizeIsoDateOnly(proc.startDate || earliestStart);
+    const pAnos = Math.max(0, Math.floor(Number(proc.totalSentenceYears) || 0));
+    const pMeses = Math.max(0, Math.floor(Number(proc.totalSentenceMonths) || 0));
+    const pDias = Math.max(0, Math.floor(Number(proc.totalSentenceDays) || 0));
+    const endBruta = addDaysIso(addMonthsIso(addYearsIso(pStart, pAnos), pMeses), pDias);
+    const days = Math.max(0, diffDaysIso(pStart, endBruta) - Math.max(0, Math.floor(Number(proc.diasPerdao) || 0)));
+    return acc + days;
+  }, 0);
 
-  const combinedEndDate =
-    sumTotalDiasPena > 0
+  const sumTotalDiasPena = succEval.blockedByArt60_4 ? rawSumDays : succEval.sumTotalDiasPena;
+  const sixYearsDays = diffDaysIso(earliestStart, addYearsIso(earliestStart, 6));
+  const sumExceeds6Years = succEval.blockedByArt60_4
+    ? rawSumDays > sixYearsDays
+    : succEval.sumExceeds6Years;
+  const combinedEndDate = succEval.blockedByArt60_4
+    ? sumTotalDiasPena > 0
       ? addDaysIso(
           earliestStart,
           sumTotalDiasPena -
@@ -983,16 +1107,8 @@ export function computeSuccessiveExecutionPlan(
             totalEscapeDays +
             totalRevokedParoleDaysOut
         )
-      : null;
-
-  const fiveSixthsCapReached = Boolean(
-    !pausedForEscape &&
-      !hasActiveLcRevocation &&
-      !hasInadmissibleLcCrime &&
-      sumExceeds6Years &&
-      fiveSixthsCapDate &&
-      refIso >= fiveSixthsCapDate
-  );
+      : null
+    : succEval.combinedEndDate;
 
   return {
     isSuccessive: true,
@@ -1002,17 +1118,26 @@ export function computeSuccessiveExecutionPlan(
     uniqueDetractionDays: uniqueDetraction.totalUniqueDays,
     totalEscapeDays,
     totalPardonDays,
-    fiveSixthsCapDate,
-    fiveSixthsCapReached,
+    fiveSixthsCapDate: succEval.fiveSixthsCapDate,
+    fiveSixthsCapReached: succEval.fiveSixthsCapReached,
     combinedEndDate,
-    hasInadmissibleLcCrime,
+    hasInadmissibleLcCrime: succEval.hasInadmissibleLcCrime,
     hasActiveLcRevocation,
-    totalRevokedParoleDaysOut
+    totalRevokedParoleDaysOut,
+    blockedByArt60_4: succEval.blockedByArt60_4,
+    ...(succEval.blockedByArt60_4Reason ? { blockedByArt60_4Reason: succEval.blockedByArt60_4Reason } : {}),
+    fiveSixthsCapAllowed: succEval.fiveSixthsCapAllowed,
+    ...(succEval.fiveSixthsCapBlockedReason
+      ? { fiveSixthsCapBlockedReason: succEval.fiveSixthsCapBlockedReason }
+      : {}),
+    requiresJudicialGrant: true,
+    legacyTextCrime: anyLegacyTextCrime,
+    eligibilityWarnings: succEval.warnings
   };
 }
 
 /**
- * Recálculo por revogação de Liberdade Condicional (Art. 64.º CPA):
+ * Recálculo por revogação de Liberdade Condicional (Art. 62.º CPA):
  * O tempo decorrido em liberdade condicional revogada NÃO conta como cumprimento de pena.
  */
 export function computeRevokedParoleLiquidation(
@@ -1023,29 +1148,51 @@ export function computeRevokedParoleLiquidation(
   remainingDays: number;
   daysOutOnParoleNotCounted: number;
   newDataTermoPena: string;
-  evaluation: SentenceLiquidationEvaluation;
+  legalBasis: 'Art. 62.º CPA e Art. 60.º, n.º 4 CPA';
+  evaluation: SentenceLiquidationResult;
 } {
   const pExit = normalizeIsoDateOnly(paroleExitDate);
   const pRev = normalizeIsoDateOnly(paroleRevokedAt);
-  const daysOutOnParoleNotCounted = Math.max(0, diffDaysIso(pExit, pRev));
+
+  const uniqueDetraction =
+    input.detractionIntervals && input.detractionIntervals.length > 0
+      ? mergeCalendarIntervalsAndCountUniqueDays(input.detractionIntervals).totalUniqueDays
+      : 0;
+  const resolvedDetraction = Math.max(
+    uniqueDetraction,
+    Math.max(0, Math.floor(Number(input.diasDetracao) || 0))
+  );
+
   const evaluation = computeSentenceLiquidation(
     {
       ...input,
       jaBeneficiouLcAntes: true,
+      execucaoResultaDeRevogacaoLc: true,
       paroleExitDate: pExit,
       paroleRevokedAt: pRev,
       decisaoJudicialLcEstado: 'REVOGADA'
     },
     pRev
   );
-  const remainingDays =
-    evaluation.revokedParoleRemainingDays ??
-    Math.max(0, evaluation.totalDiasPena - evaluation.effectiveServedDays);
-  const newDataTermoPena = addDaysIso(pRev, remainingDays);
+
+  const revEffect = evaluateRevokedParoleEffect({
+    startDate: input.startDate,
+    penaAnos: input.penaAnos,
+    penaMeses: input.penaMeses,
+    penaDias: input.penaDias,
+    diasDetracao: resolvedDetraction,
+    diasFuga: input.diasFuga,
+    diasPerdao: input.diasPerdao,
+    paroleExitDate: pExit,
+    paroleRevokedAt: pRev,
+    crimeClassification: evaluation.paroleEligibility.crimeClassification
+  });
+
   return {
-    remainingDays,
-    daysOutOnParoleNotCounted,
-    newDataTermoPena,
+    remainingDays: revEffect.remainingDaysToServe,
+    daysOutOnParoleNotCounted: revEffect.daysOutOnParoleNotCounted,
+    newDataTermoPena: revEffect.newEndOfSentenceDate,
+    legalBasis: revEffect.legalBasis,
     evaluation
   };
 }
@@ -1151,7 +1298,7 @@ export function evaluateInmatePenalDeadlinesSummary(
   processes: JudicialProcess[] = [],
   referenceDateIso?: string,
   lcPrepWindowDays = DEFAULT_LC_OPERATIONAL_PREP_DAYS
-): InmatePenalDeadlinesSummary {
+): InmatePenalDeadlinesSummaryResult {
   const refIso = normalizeIsoDateOnly(referenceDateIso);
   const activeProcs = processes.filter(
     (p) => p.isActive && p.legalStatus !== 'EXTINTO' && p.processPhaseStatus !== 'ABSORVIDO_CUMULO'
@@ -1223,10 +1370,15 @@ export function evaluateInmatePenalDeadlinesSummary(
       : Math.max(0, Math.floor(Number(inmate.legal?.diasPerdao) || 0));
 
   const pausedForEscape = inmate.custodyState === 'EVADIDO';
+  const inmateCrimeFamily = inmate.admission?.crimeFamily;
 
-  let primaryLiquidation: SentenceLiquidationEvaluation | undefined;
+  let primaryLiquidation: SentenceLiquidationResult | undefined;
   if (condemnedProcs.length > 0) {
-    const leadProc = condemnedProcs[0];
+    const leadProc = condemnedProcs[0] as ExtendedJudicialProcessFields;
+    const leadIsCumulo = Boolean(
+      leadProc.penaEmCumuloJuridico ||
+        (leadProc.absorbedProcessIds && leadProc.absorbedProcessIds.length > 0)
+    );
     primaryLiquidation = computeSentenceLiquidation(
       {
         processId: leadProc.processId,
@@ -1239,13 +1391,31 @@ export function evaluateInmatePenalDeadlinesSummary(
         penaAnos: leadProc.totalSentenceYears,
         penaMeses: leadProc.totalSentenceMonths,
         penaDias: leadProc.totalSentenceDays,
+        penaAplicadaAnos: leadProc.totalSentenceYears,
+        penaAplicadaMeses: leadProc.totalSentenceMonths,
+        penaAplicadaDias: leadProc.totalSentenceDays,
+        penaEmCumuloJuridico: leadIsCumulo,
         diasDetracao: leadProc.diasDetracao ?? uniqueDetraction.totalUniqueDays,
         detractionIntervals: leadProc.detractionIntervals,
         diasFuga: leadProc.diasFuga ?? totalEscapeDays,
         diasPerdao: leadProc.diasPerdao ?? inmate.legal?.diasPerdao,
+        cpaArticleNumber: leadProc.cpaArticleNumber ?? null,
+        crimeText: leadProc.crimeCategory || inmate.legal?.crimeCategory,
+        penalArticleText: leadProc.penalCodeArticle || inmate.legal?.penalCodeArticle,
+        legacyCrimeFamily: inmateCrimeFamily,
+        art331AtentadoVida: leadProc.art331AtentadoVida,
+        art329RebeliaoArmada: leadProc.art329RebeliaoArmada,
+        art330SabotagemPerigoTerritorialIndependencia:
+          leadProc.art330SabotagemPerigoTerritorialIndependencia,
+        crimeContraSegurancaEstadoManual: leadProc.crimeContraSegurancaEstadoManual,
+        crimeTerrorismoEspecial: leadProc.crimeTerrorismoEspecial,
+        vitimaMenor14Anos: leadProc.vitimaMenor14Anos,
         crimeInadmissivelLc: leadProc.crimeInadmissivelLc ?? inmate.legal?.crimeInadmissivelLc,
         crimeGraveTwoThirds: leadProc.crimeGraveTwoThirds ?? inmate.legal?.crimeGraveTwoThirds,
         jaBeneficiouLcAntes: leadProc.jaBeneficiouLcAntes,
+        execucaoResultaDeRevogacaoLc: Boolean(
+          leadProc.decisaoJudicialLc?.estado === 'REVOGADA' || leadProc.estadoLc === 'REVOGADA'
+        ),
         reincidente: leadProc.reincidente,
         consentimentoReclusoLc: leadProc.consentimentoReclusoLc,
         decisaoJudicialLcEstado: leadProc.decisaoJudicialLc?.estado,
@@ -1262,8 +1432,39 @@ export function evaluateInmatePenalDeadlinesSummary(
   const successiveEvaluation = computeSuccessiveExecutionPlan(effectiveProcs, inmate, refIso);
 
   const anyArt63Inadmissible =
-    condemnedProcs.some((p) => Boolean(p.crimeInadmissivelLc)) ||
-    Boolean(inmate.legal?.crimeInadmissivelLc);
+    condemnedProcs.some((p) => {
+      const raw = p as ExtendedJudicialProcessFields;
+      const cls = classifyCrimeForParoleEligibility({
+        articleNumber: raw.cpaArticleNumber ?? null,
+        crimeText: p.crimeCategory,
+        penalArticleText: p.penalCodeArticle,
+        legacyCrimeFamily: inmateCrimeFamily,
+        penaAplicadaAnos: p.totalSentenceYears,
+        penaAplicadaMeses: p.totalSentenceMonths,
+        penaAplicadaDias: p.totalSentenceDays,
+        penaEmCumuloJuridico: Boolean(
+          raw.penaEmCumuloJuridico || (p.absorbedProcessIds && p.absorbedProcessIds.length > 0)
+        ),
+        art331AtentadoVida: raw.art331AtentadoVida,
+        art329RebeliaoArmada: raw.art329RebeliaoArmada,
+        art330SabotagemPerigoTerritorialIndependencia:
+          raw.art330SabotagemPerigoTerritorialIndependencia,
+        crimeContraSegurancaEstadoManual: raw.crimeContraSegurancaEstadoManual,
+        crimeTerrorismoEspecial: raw.crimeTerrorismoEspecial,
+        vitimaMenor14Anos: raw.vitimaMenor14Anos,
+        crimeInadmissivelLcManual: p.crimeInadmissivelLc
+      });
+      return cls.inadmissibleArt63;
+    }) ||
+    classifyCrimeForParoleEligibility({
+      crimeText: inmate.legal?.crimeCategory,
+      penalArticleText: inmate.legal?.penalCodeArticle,
+      legacyCrimeFamily: inmateCrimeFamily,
+      penaAplicadaAnos: inmate.legal?.totalSentenceYears,
+      penaAplicadaMeses: inmate.legal?.totalSentenceMonths,
+      penaAplicadaDias: inmate.legal?.totalSentenceDays,
+      crimeInadmissivelLcManual: inmate.legal?.crimeInadmissivelLc
+    }).inadmissibleArt63;
 
   const badges: InmatePenalDeadlinesSummary['badges'] = [];
 
@@ -1293,6 +1494,7 @@ export function evaluateInmatePenalDeadlinesSummary(
       : null;
   const successiveLcEligible = Boolean(
     successiveEvaluation.isSuccessive &&
+      !successiveEvaluation.blockedByArt60_4 &&
       !anyArt63Inadmissible &&
       !successiveEvaluation.hasInadmissibleLcCrime &&
       !hasActiveLcRevocation &&
@@ -1324,9 +1526,10 @@ export function evaluateInmatePenalDeadlinesSummary(
   if (successiveEvaluation.isSuccessive) {
     badges.push({
       code: 'SUCESSIVA_5_6',
-      label: successiveEvaluation.sumExceeds6Years && successiveEvaluation.fiveSixthsCapDate
-        ? `SUCESSIVA (5/6: ${successiveEvaluation.fiveSixthsCapDate})`
-        : 'EXECUÇÃO SUCESSIVA (ART. 60.º)',
+      label:
+        successiveEvaluation.sumExceeds6Years && successiveEvaluation.fiveSixthsCapDate
+          ? `SUCESSIVA (5/6: ${successiveEvaluation.fiveSixthsCapDate})`
+          : 'EXECUÇÃO SUCESSIVA (ART. 60.º)',
       tone: successiveEvaluation.fiveSixthsCapReached ? 'warn' : 'info'
     });
   }
@@ -1334,9 +1537,10 @@ export function evaluateInmatePenalDeadlinesSummary(
   const resolvedLcBlockReason = anyArt63Inadmissible
     ? 'Liberdade Condicional vedada pelo Art. 63.º CP em processo condenatório ativo.'
     : hasActiveLcRevocation
-    ? 'Liberdade Condicional revogada (Art. 64.º CPA): exige cumprimento do remanescente sem contagem do tempo fora e nova decisão judicial.'
+    ? 'Liberdade Condicional revogada (Art. 62.º CPA): exige cumprimento do remanescente sem contagem do tempo fora, exclui execução sucessiva (Art. 60.º, n.º 4 CPA) e requer nova decisão judicial.'
     : successiveEvaluation.isSuccessive && !successiveLcEligible
-    ? `Execução sucessiva (Art. 60.º CP): LC só após cumprimento sucessivo das frações${
+    ? successiveEvaluation.blockedByArt60_4Reason ||
+      `Execução sucessiva (Art. 60.º CP): LC só após cumprimento sucessivo das frações${
         successiveEvaluation.sumExceeds6Years && successiveEvaluation.fiveSixthsCapDate
           ? ` ou teto 5/6 (${successiveEvaluation.fiveSixthsCapDate})`
           : ''
@@ -1358,6 +1562,10 @@ export function evaluateInmatePenalDeadlinesSummary(
     badges.push({ code: 'AGUARDA_TRANSITO', label: 'AGUARDA TRÂNSITO / GUIA', tone: 'warn' });
   }
 
+  const fallbackLegacyTextCrime =
+    primaryLiquidation?.legacyTextCrime ??
+    !findCpaEntryFromFreeText(inmate.legal?.crimeCategory, inmate.legal?.penalCodeArticle);
+
   return {
     referenceDate: refIso,
     badges,
@@ -1374,6 +1582,8 @@ export function evaluateInmatePenalDeadlinesSummary(
     awaitingTransitOrGuide,
     mustGenerateExcessPpOficio: preventiveEvaluations.some((p) => p.canGenerateExcessOficio),
     excessPpBlocked: preventiveEvaluations.some((p) => p.tacitMaintenanceBlocked),
-    needsDirectorRedAlert: preventiveEvaluations.some((p) => p.requiresDirectorRedAlert)
+    needsDirectorRedAlert: preventiveEvaluations.some((p) => p.requiresDirectorRedAlert),
+    legacyTextCrime: fallbackLegacyTextCrime,
+    requiresJudicialGrant: true
   };
 }

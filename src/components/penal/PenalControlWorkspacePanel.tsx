@@ -53,6 +53,26 @@ import {
 import { resolveCustodyFromInmate } from '../../utils/furStateMachine';
 import { inmateToNationalIndexItem, normalizeSearchText } from '../../utils/inmateSearch';
 import { InmateSmartFinder } from '../shared/InmateSmartFinder';
+import { CpaCrimeCombobox } from '../shared/CpaCrimeCombobox';
+import {
+  DEFINITIVE_BLOCK_SHORT_LABELS,
+  evaluateBlockCrimeCompatibility,
+  type CpaSelectableOption,
+} from '../../domain/blockAllocation';
+import { classifyCrimeForParoleEligibility } from '../../domain/penalEligibility';
+import type { DefinitiveBlockCode } from '../../types/pnap';
+
+type ProcessWithClassificationFields = JudicialProcess & {
+  cpaArticleNumber?: number | null;
+  art331AtentadoVida?: boolean;
+  art329RebeliaoArmada?: boolean;
+  art330SabotagemPerigoTerritorialIndependencia?: boolean;
+  crimeContraSegurancaEstadoManual?: boolean;
+  crimeTerrorismoEspecial?: boolean;
+  vitimaMenor14Anos?: boolean;
+  penaEmCumuloJuridico?: boolean;
+  estadoLc?: string;
+};
 
 export type PenalControlTab =
   | 'PREVENTIVOS'
@@ -144,6 +164,9 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
   const [addJudge, setAddJudge] = useState('');
   const [addCrime, setAddCrime] = useState('');
   const [addArticle, setAddArticle] = useState('');
+  const [addSelectedCpaOption, setAddSelectedCpaOption] =
+    useState<CpaSelectableOption | null>(null);
+  const [addScreenBlock, setAddScreenBlock] = useState<DefinitiveBlockCode | ''>('');
   const [addStatus, setAddStatus] = useState<Exclude<LegalStatus, 'EXTINTO'>>('PREVENTIVO');
   const [addRole, setAddRole] = useState<ProcessRole>('PRINCIPAL');
   const [addMedida, setAddMedida] = useState<MedidaCoacaoType>('PRISAO_PREVENTIVA');
@@ -161,8 +184,6 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
   const [addDetStart, setAddDetStart] = useState('');
   const [addDetEnd, setAddDetEnd] = useState('');
   const [addDetKind, setAddDetKind] = useState<NonNullable<DetentionInterval['kind']>>('DETENCAO');
-  const [addInadmissivel, setAddInadmissivel] = useState(false);
-  const [addGrave23, setAddGrave23] = useState(false);
   const [addJaBeneficiou, setAddJaBeneficiou] = useState(false);
   const [addReincidente, setAddReincidente] = useState(false);
   const [addGuiaRef, setAddGuiaRef] = useState('');
@@ -196,8 +217,6 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
   const [adjDetEnd, setAdjDetEnd] = useState('');
   const [adjDetKind, setAdjDetKind] = useState<NonNullable<DetentionInterval['kind']>>('DOMICILIARIA');
   const [adjDetDays, setAdjDetDays] = useState('');
-  const [adjInadmissivel, setAdjInadmissivel] = useState(false);
-  const [adjGrave23, setAdjGrave23] = useState(false);
   const [adjJaBeneficiou, setAdjJaBeneficiou] = useState(false);
   const [adjReincidente, setAdjReincidente] = useState(false);
   const [adjDispatchRef, setAdjDispatchRef] = useState('');
@@ -369,6 +388,7 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
         const ppEval = computePreventiveDetentionEvaluation(proc, inm, todayIso);
         const isCondOrTrans =
           proc.legalStatus === 'CONDENADO' || proc.legalStatus === 'TRANSITO_EM_JULGADO';
+        const rawProc = proc as ProcessWithClassificationFields;
         const liqEval =
           isCondOrTrans &&
           (proc.totalSentenceYears > 0 || proc.totalSentenceMonths > 0 || (proc.totalSentenceDays || 0) > 0)
@@ -380,13 +400,33 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                   penaAnos: proc.totalSentenceYears,
                   penaMeses: proc.totalSentenceMonths,
                   penaDias: proc.totalSentenceDays,
+                  penaAplicadaAnos: proc.totalSentenceYears,
+                  penaAplicadaMeses: proc.totalSentenceMonths,
+                  penaAplicadaDias: proc.totalSentenceDays,
+                  penaEmCumuloJuridico: Boolean(
+                    rawProc.penaEmCumuloJuridico || (proc.absorbedProcessIds && proc.absorbedProcessIds.length > 0)
+                  ),
                   diasDetracao: proc.diasDetracao,
                   detractionIntervals: proc.detractionIntervals,
                   diasFuga: proc.diasFuga,
                   diasPerdao: proc.diasPerdao,
+                  cpaArticleNumber: rawProc.cpaArticleNumber ?? null,
+                  crimeText: proc.crimeCategory || inm.legal?.crimeCategory,
+                  penalArticleText: proc.penalCodeArticle || inm.legal?.penalCodeArticle,
+                  legacyCrimeFamily: inm.admission?.crimeFamily,
+                  art331AtentadoVida: rawProc.art331AtentadoVida,
+                  art329RebeliaoArmada: rawProc.art329RebeliaoArmada,
+                  art330SabotagemPerigoTerritorialIndependencia:
+                    rawProc.art330SabotagemPerigoTerritorialIndependencia,
+                  crimeContraSegurancaEstadoManual: rawProc.crimeContraSegurancaEstadoManual,
+                  crimeTerrorismoEspecial: rawProc.crimeTerrorismoEspecial,
+                  vitimaMenor14Anos: rawProc.vitimaMenor14Anos,
                   crimeInadmissivelLc: proc.crimeInadmissivelLc,
                   crimeGraveTwoThirds: proc.crimeGraveTwoThirds,
                   jaBeneficiouLcAntes: proc.jaBeneficiouLcAntes,
+                  execucaoResultaDeRevogacaoLc: Boolean(
+                    proc.decisaoJudicialLc?.estado === 'REVOGADA' || rawProc.estadoLc === 'REVOGADA'
+                  ),
                   reincidente: proc.reincidente,
                   consentimentoReclusoLc: proc.consentimentoReclusoLc,
                   decisaoJudicialLcEstado: proc.decisaoJudicialLc?.estado,
@@ -481,6 +521,33 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
     setAddInmate(full);
   };
 
+  const addCrimeBlockAssessment = useMemo(
+    () =>
+      evaluateBlockCrimeCompatibility({
+        block: addScreenBlock || null,
+        selectedOption: addSelectedCpaOption,
+        freeTextCrime: addCrime,
+        freeTextArticle: addArticle,
+      }),
+    [addScreenBlock, addSelectedCpaOption, addCrime, addArticle]
+  );
+
+  const addParoleClassification = useMemo(
+    () =>
+      classifyCrimeForParoleEligibility({
+        articleNumber: addSelectedCpaOption?.articleNumber ?? null,
+        entry: addSelectedCpaOption?.entry ?? null,
+        rule: addSelectedCpaOption?.rule ?? null,
+        crimeText: addCrime,
+        penalArticleText: addArticle,
+        legacyCrimeFamily: addSelectedCpaOption?.legacyCrimeFamily ?? addInmate?.admission?.crimeFamily,
+        penaAplicadaAnos: Math.max(0, parseInt(addYears || '0', 10) || 0),
+        penaAplicadaMeses: Math.max(0, parseInt(addMonths || '0', 10) || 0),
+        penaAplicadaDias: Math.max(0, parseInt(addDays || '0', 10) || 0),
+      }),
+    [addSelectedCpaOption, addCrime, addArticle, addInmate?.admission?.crimeFamily, addYears, addMonths, addDays]
+  );
+
   const handleCreateProcess = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!addInmate) {
@@ -520,8 +587,6 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
       totalSentenceMonths: Math.max(0, parseInt(addMonths || '0', 10) || 0),
       totalSentenceDays: Math.max(0, parseInt(addDays || '0', 10) || 0),
       detractionIntervals,
-      crimeInadmissivelLc: addInadmissivel,
-      crimeGraveTwoThirds: addGrave23,
       jaBeneficiouLcAntes: addJaBeneficiou,
       reincidente: addReincidente,
       guiaExecucaoRef: addGuiaRef.trim() || undefined,
@@ -657,8 +722,6 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
     setAdjDetStart('');
     setAdjDetEnd('');
     setAdjDetDays('');
-    setAdjInadmissivel(Boolean(proc.crimeInadmissivelLc));
-    setAdjGrave23(Boolean(proc.crimeGraveTwoThirds));
     setAdjJaBeneficiou(Boolean(proc.jaBeneficiouLcAntes));
     setAdjReincidente(Boolean(proc.reincidente));
     setAdjDispatchRef('');
@@ -689,8 +752,6 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
             }
           }
         : {}),
-      crimeInadmissivelLc: adjInadmissivel,
-      crimeGraveTwoThirds: adjGrave23,
       jaBeneficiouLcAntes: adjJaBeneficiou,
       reincidente: adjReincidente,
       dispatchRef: adjDispatchRef.trim(),
@@ -895,6 +956,7 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
   const liqModalPreview = useMemo(() => {
     if (!liqTarget) return null;
     const { inmate, proc } = liqTarget;
+    const rawProc = proc as ProcessWithClassificationFields;
     const allProcs = workspace.processesByInmate[inmate.inmateId] || [proc];
     const single = computeSentenceLiquidation(
       {
@@ -904,13 +966,33 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
         penaAnos: proc.totalSentenceYears,
         penaMeses: proc.totalSentenceMonths,
         penaDias: proc.totalSentenceDays,
+        penaAplicadaAnos: proc.totalSentenceYears,
+        penaAplicadaMeses: proc.totalSentenceMonths,
+        penaAplicadaDias: proc.totalSentenceDays,
+        penaEmCumuloJuridico: Boolean(
+          rawProc.penaEmCumuloJuridico || (proc.absorbedProcessIds && proc.absorbedProcessIds.length > 0)
+        ),
         diasDetracao: proc.diasDetracao,
         detractionIntervals: proc.detractionIntervals,
         diasFuga: proc.diasFuga,
         diasPerdao: proc.diasPerdao,
+        cpaArticleNumber: rawProc.cpaArticleNumber ?? null,
+        crimeText: proc.crimeCategory || inmate.legal?.crimeCategory,
+        penalArticleText: proc.penalCodeArticle || inmate.legal?.penalCodeArticle,
+        legacyCrimeFamily: inmate.admission?.crimeFamily,
+        art331AtentadoVida: rawProc.art331AtentadoVida,
+        art329RebeliaoArmada: rawProc.art329RebeliaoArmada,
+        art330SabotagemPerigoTerritorialIndependencia:
+          rawProc.art330SabotagemPerigoTerritorialIndependencia,
+        crimeContraSegurancaEstadoManual: rawProc.crimeContraSegurancaEstadoManual,
+        crimeTerrorismoEspecial: rawProc.crimeTerrorismoEspecial,
+        vitimaMenor14Anos: rawProc.vitimaMenor14Anos,
         crimeInadmissivelLc: proc.crimeInadmissivelLc,
         crimeGraveTwoThirds: proc.crimeGraveTwoThirds,
         jaBeneficiouLcAntes: proc.jaBeneficiouLcAntes,
+        execucaoResultaDeRevogacaoLc: Boolean(
+          proc.decisaoJudicialLc?.estado === 'REVOGADA' || rawProc.estadoLc === 'REVOGADA'
+        ),
         reincidente: proc.reincidente,
         consentimentoReclusoLc: proc.consentimentoReclusoLc,
         decisaoJudicialLcEstado: proc.decisaoJudicialLc?.estado,
@@ -969,12 +1051,12 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
 
         <div className="bg-[#10233f] border border-blue-900/50 rounded-2xl p-3">
           <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
-            Elegíveis Liberdade Condicional
+            Elegíveis no Cálculo (LC)
           </div>
           <div className="flex items-baseline justify-between mt-1">
             <span className="text-xl font-bold text-white tabular-nums">{kpis.elegiveisLc}</span>
             <span className="text-[10px] font-semibold text-slate-400">
-              Janela {lcPrepDays}d (op.)
+              Aguardam Concessão Judicial · {lcPrepDays}d
             </span>
           </div>
         </div>
@@ -1022,6 +1104,9 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                 setAddInmate(null);
                 setAddProcNum('');
                 setAddCrime('');
+                setAddArticle('');
+                setAddSelectedCpaOption(null);
+                setAddScreenBlock('');
                 setAddDetentionTitleRef('');
                 setShowAddProcModal(true);
               }}
@@ -1247,6 +1332,16 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                                 Parecer Reab. LC: {rehabOpinion.estado}
                               </div>
                             )}
+                            {liqEval.legacyTextCrime && (
+                              <div className="text-[10px] text-slate-400">
+                                Texto livre retrocompatível (sem CPA)
+                              </div>
+                            )}
+                            {liqEval.eligibilityWarnings.some((w) => w.severity === 'CRITICAL_CHECK') && (
+                              <div className="text-[10px] text-amber-300">
+                                Requer verificação factual/etária nos autos
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <div className="text-[10px] text-slate-400">
@@ -1278,11 +1373,26 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                               NO PRAZO ({ppEval.daysRemaining}d)
                             </span>
                           )
-                        ) : liqEval?.inLcPrepWindow || liqEval?.eligibleLcToday ? (
+                        ) : liqEval?.paroleEligibility.crimeClassification.inadmissibleArt63 ||
+                          liqEval?.lcRuleApplied === 'VEDADA_ART_63' ? (
+                          <span className="px-2 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-600/70 text-[10px] font-bold">
+                            VEDADA ART. 63.º
+                          </span>
+                        ) : liqEval?.decisaoJudicialLcEstado === 'REVOGADA' ? (
+                          <span className="px-2 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-600/70 text-[10px] font-bold">
+                            LC REVOGADA (ART. 62.º)
+                          </span>
+                        ) : liqEval?.decisaoJudicialLcEstado === 'CONCEDIDA' ? (
                           <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-600/70 text-[10px] font-bold">
-                            {liqEval.decisaoJudicialLcEstado === 'CONCEDIDA'
-                              ? 'LC CONCEDIDA'
-                              : 'INSTRUIR LC'}
+                            CONCESSÃO JUDICIAL: CONCEDIDA
+                          </span>
+                        ) : liqEval?.eligibleLcToday ? (
+                          <span className="px-2 py-0.5 rounded bg-cyan-950 text-cyan-200 border border-cyan-600/70 text-[10px] font-bold">
+                            ELEGÍVEL NO CÁLCULO · AGUARDANDO CONCESSÃO
+                          </span>
+                        ) : liqEval?.inLcPrepWindow ? (
+                          <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-200 border border-amber-600/70 text-[10px] font-bold">
+                            JANELA PREP. · AGUARDANDO CONCESSÃO
                           </span>
                         ) : summary.awaitingTransitOrGuide ? (
                           <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-600/70 text-[10px] font-bold">
@@ -1523,21 +1633,69 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                 className="bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white"
                 required
               />
-              <input
-                type="text"
-                value={addCrime}
-                onChange={(e) => setAddCrime(e.target.value)}
-                placeholder="Tipologia Criminal *"
-                className="bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white"
-                required
-              />
+              <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-2 items-start">
+                <select
+                  value={addScreenBlock}
+                  onChange={(e) =>
+                    setAddScreenBlock(e.target.value as DefinitiveBlockCode | '')
+                  }
+                  aria-label="Filtro de sugestão por bloco (opcional)"
+                  className="bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white text-xs cursor-pointer"
+                >
+                  <option value="">Filtro Bloco: Todos (Catálogo CPA)</option>
+                  {(Object.keys(DEFINITIVE_BLOCK_SHORT_LABELS) as DefinitiveBlockCode[]).map(
+                    (blk) => {
+                      const recommended =
+                        addCrimeBlockAssessment.recommendedDefinitiveBlocks.includes(blk);
+                      return (
+                        <option key={blk} value={blk}>
+                          {DEFINITIVE_BLOCK_SHORT_LABELS[blk]}
+                          {recommended ? ' (Sugestão Op.)' : ''}
+                        </option>
+                      );
+                    }
+                  )}
+                </select>
+                <div className="sm:col-span-2">
+                  <CpaCrimeCombobox
+                    value={addCrime}
+                    articleValue={addArticle}
+                    selectedBlock={addScreenBlock || null}
+                    selectedOption={addSelectedCpaOption}
+                    ariaLabel="Tipologia Criminal"
+                    placeholder="Tipologia Criminal (Catálogo CPA ou texto livre) *"
+                    required
+                    inputClassName="w-full bg-[#10233f] border border-blue-800 rounded-xl pl-8 pr-14 py-2 text-white text-xs placeholder:text-slate-500 focus:outline-none focus:border-blue-400"
+                    onChangeText={(text) => {
+                      setAddCrime(text);
+                      if (addSelectedCpaOption && text !== addSelectedCpaOption.officialName) {
+                        setAddSelectedCpaOption(null);
+                      }
+                    }}
+                    onClearSelection={() => {
+                      setAddSelectedCpaOption(null);
+                      setAddArticle('');
+                    }}
+                    onSelectOption={(opt) => {
+                      setAddSelectedCpaOption(opt);
+                      setAddCrime(opt.officialName);
+                      setAddArticle(opt.articleValue);
+                    }}
+                  />
+                </div>
+              </div>
               <input
                 type="text"
                 value={addArticle}
                 onChange={(e) => setAddArticle(e.target.value)}
                 placeholder="Artigo CPA / Legislação"
-                className="bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white"
+                className="bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white sm:col-span-2"
               />
+              {addCrimeBlockAssessment.status === 'INCOMPATIBILITY_ALERT' && (
+                <div className="sm:col-span-2 px-3 py-2 rounded-xl bg-amber-950/40 border border-amber-700/60 text-[11px] text-amber-200">
+                  Apoio operacional não vinculativo (hardBlocked: false — não impede registo): {addCrimeBlockAssessment.alertMessage}
+                </div>
+              )}
               <select
                 value={addStatus}
                 onChange={(e) => setAddStatus(e.target.value as Exclude<LegalStatus, 'EXTINTO'>)}
@@ -1694,24 +1852,6 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                     />
                     <span>Recurso Pendente (mantém RECORRENTE)</span>
                   </label>
-                  <label className="flex items-center gap-1.5 text-rose-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={addInadmissivel}
-                      onChange={(e) => setAddInadmissivel(e.target.checked)}
-                      className="accent-rose-500"
-                    />
-                    <span>Vedado LC (Art. 63.º)</span>
-                  </label>
-                  <label className="flex items-center gap-1.5 text-amber-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={addGrave23}
-                      onChange={(e) => setAddGrave23(e.target.checked)}
-                      className="accent-amber-500"
-                    />
-                    <span>2/3 Crime Grave (Art. 59.º)</span>
-                  </label>
                   <label className="flex items-center gap-1.5 text-slate-200 cursor-pointer">
                     <input
                       type="checkbox"
@@ -1726,9 +1866,52 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                       checked={addReincidente}
                       onChange={(e) => setAddReincidente(e.target.checked)}
                     />
-                    <span>Reincidente</span>
+                    <span>Reincidente (prognose auxiliar)</span>
                   </label>
                 </div>
+
+                {(addCrime.trim() || addArticle.trim()) && (
+                  <div className="bg-[#0b192c] border border-blue-900/70 rounded-xl p-2.5 space-y-1.5 text-[10px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-blue-200">
+                        Enquadramento Automático CPA (Somente Leitura)
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded font-bold border ${
+                          addParoleClassification.inadmissibleArt63
+                            ? 'bg-rose-950/70 border-rose-600/70 text-rose-200'
+                            : addParoleClassification.inadmissibilityStatus === 'REQUIRES_FACTUAL_OR_LITERAL_CHECK'
+                            ? 'bg-amber-950/70 border-amber-600/70 text-amber-200'
+                            : 'bg-emerald-950/70 border-emerald-600/70 text-emerald-200'
+                        }`}
+                      >
+                        {addParoleClassification.inadmissibleArt63
+                          ? 'Vedado LC (Art. 63.º CPA)'
+                          : addParoleClassification.inadmissibilityStatus === 'REQUIRES_FACTUAL_OR_LITERAL_CHECK'
+                          ? 'Verificação Factual / Etária Pendente'
+                          : addParoleClassification.isCrimeAgainstPersonsOrCommonDanger
+                          ? 'Admissível · Fração Base 2/3 (Art. 59.º, n.º 4)'
+                          : 'Admissível · Fração Base 1/2 (Art. 59.º, n.º 2)'}
+                      </span>
+                    </div>
+                    {addParoleClassification.isOutOfCatalog && (
+                      <div className="text-slate-300">
+                        Modo retrocompatível: tipificação em texto livre fora do catálogo CPA — sem qualificação automática arbitrária.
+                      </div>
+                    )}
+                    {addParoleClassification.requiresAgeVerificationUnder14 && (
+                      <div className="text-amber-300">
+                        Vítima &lt; 14 anos: leitura exclusiva de prova factual validada nos autos (Art. 63.º, n.º 1, al. d) CPA).
+                      </div>
+                    )}
+                    {addParoleClassification.warnings.map((w, idx) => (
+                      <div key={`${w.code}-${idx}`} className="text-amber-200/90">
+                        {w.legalRef ? <strong>[{w.legalRef}] </strong> : null}
+                        {w.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2124,13 +2307,103 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
               </span>
             </div>
 
+            <div className="bg-[#10233f] p-2.5 rounded-xl border border-blue-900/60 space-y-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-blue-200">
+                  Separação Cálculo vs. Concessão Judicial (requiresJudicialGrant)
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  <span
+                    className={`px-2 py-0.5 rounded font-bold text-[10px] border ${
+                      liqModalPreview.single.paroleEligibility.crimeClassification.inadmissibleArt63 ||
+                      liqModalPreview.single.lcRuleApplied === 'VEDADA_ART_63'
+                        ? 'bg-rose-950/70 border-rose-600/70 text-rose-200'
+                        : liqModalPreview.single.eligibleLcToday
+                        ? 'bg-cyan-950/70 border-cyan-600/70 text-cyan-200'
+                        : 'bg-slate-800 border-slate-600 text-slate-300'
+                    }`}
+                  >
+                    {liqModalPreview.single.paroleEligibility.crimeClassification.inadmissibleArt63 ||
+                    liqModalPreview.single.lcRuleApplied === 'VEDADA_ART_63'
+                      ? 'Vedada no Cálculo (Art. 63.º)'
+                      : liqModalPreview.single.eligibleLcToday
+                      ? `Elegível no Cálculo (${liqModalPreview.single.marcoLcAplicavel})`
+                      : 'Não Elegível no Cálculo'}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded font-bold text-[10px] border ${
+                      liqModalPreview.single.decisaoJudicialLcEstado === 'CONCEDIDA'
+                        ? 'bg-emerald-950/70 border-emerald-600/70 text-emerald-200'
+                        : liqModalPreview.single.decisaoJudicialLcEstado === 'REVOGADA'
+                        ? 'bg-rose-950/70 border-rose-600/70 text-rose-200'
+                        : 'bg-amber-950/70 border-amber-600/70 text-amber-200'
+                    }`}
+                  >
+                    {liqModalPreview.single.decisaoJudicialLcEstado === 'CONCEDIDA'
+                      ? 'Concessão Judicial: CONCEDIDA'
+                      : `Aguardando Concessão Judicial (${liqModalPreview.single.decisaoJudicialLcEstado})`}
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-3 text-[10px] text-slate-300">
+                <span>
+                  Vítima &lt; 14 anos (leitura processual):{' '}
+                  <strong
+                    className={
+                      (liqTarget.proc as ProcessWithClassificationFields).vitimaMenor14Anos
+                        ? 'text-rose-300'
+                        : 'text-slate-200'
+                    }
+                  >
+                    {(liqTarget.proc as ProcessWithClassificationFields).vitimaMenor14Anos === true
+                      ? 'CONFIRMADO NOS AUTOS'
+                      : 'Não declarado nos autos'}
+                  </strong>
+                </span>
+                {liqModalPreview.single.legacyTextCrime && (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-600 text-slate-200">
+                    Texto livre retrocompatível (sem CPA)
+                  </span>
+                )}
+              </div>
+              <div className="text-[10px] text-slate-400">
+                O cálculo técnico nunca autoriza soltura: requer decisão judicial CONCEDIDA, consentimento expresso (Art. 59.º, n.º 1) e validação no fluxo de saída.
+              </div>
+              {liqModalPreview.single.eligibilityWarnings.length > 0 && (
+                <div className="space-y-1 pt-1 border-t border-blue-900/50">
+                  {liqModalPreview.single.eligibilityWarnings.map((w, idx) => (
+                    <div
+                      key={`${w.code}-${idx}`}
+                      className={`px-2 py-1 rounded text-[10px] border ${
+                        w.severity === 'CRITICAL_CHECK'
+                          ? 'bg-rose-950/40 border-rose-700/60 text-rose-200'
+                          : w.severity === 'WARNING'
+                          ? 'bg-amber-950/40 border-amber-700/60 text-amber-200'
+                          : 'bg-slate-900/70 border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      {w.legalRef ? <strong>[{w.legalRef}] </strong> : null}
+                      {w.message}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {liqModalPreview.successive.isSuccessive && (
-              <div className="bg-indigo-950/50 border border-indigo-700/60 rounded-xl p-2.5 text-[11px] text-indigo-200 tabular-nums">
-                Execução Sucessiva (Art. 63.º CPA): {liqModalPreview.successive.steps.length} penas · Soma{' '}
-                {liqModalPreview.successive.sumTotalDiasPena}d
-                {liqModalPreview.successive.sumExceeds6Years &&
-                  ` (>6 anos) · Marco 5/6 acumulado: ${liqModalPreview.successive.fiveSixthsCapDate}`}{' '}
-                · Termo Final: {liqModalPreview.successive.combinedEndDate}
+              <div className="bg-indigo-950/50 border border-indigo-700/60 rounded-xl p-2.5 text-[11px] text-indigo-200 tabular-nums space-y-1">
+                <div>
+                  Execução Sucessiva (Art. 60.º CPA): {liqModalPreview.successive.steps.length} penas · Soma{' '}
+                  {liqModalPreview.successive.sumTotalDiasPena}d
+                  {liqModalPreview.successive.sumExceeds6Years &&
+                    ` (>6 anos) · Marco 5/6 acumulado: ${liqModalPreview.successive.fiveSixthsCapDate}`}{' '}
+                  · Termo Final: {liqModalPreview.successive.combinedEndDate}
+                </div>
+                {liqModalPreview.successive.blockedByArt60_4Reason && (
+                  <div className="text-rose-200 text-[10px]">
+                    {liqModalPreview.successive.blockedByArt60_4Reason}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2143,7 +2416,7 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
 
             {canEdit && (
               <div className="bg-[#10233f] p-3 rounded-xl border border-blue-900/60 space-y-2">
-                <div className="font-bold text-slate-200">Ajustar Detração / Perdão / Tipificação (Auditável)</div>
+                <div className="font-bold text-slate-200">Ajustar Detração / Perdão / Histórico LC (Auditável)</div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
                     type="number"
@@ -2186,22 +2459,6 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                   />
                 </div>
                 <div className="flex flex-wrap gap-3 text-[11px]">
-                  <label className="flex items-center gap-1.5 text-rose-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={adjInadmissivel}
-                      onChange={(e) => setAdjInadmissivel(e.target.checked)}
-                    />
-                    <span>Vedado LC (Art. 63.º)</span>
-                  </label>
-                  <label className="flex items-center gap-1.5 text-amber-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={adjGrave23}
-                      onChange={(e) => setAdjGrave23(e.target.checked)}
-                    />
-                    <span>2/3 (Crime Grave)</span>
-                  </label>
                   <label className="flex items-center gap-1.5 text-slate-200 cursor-pointer">
                     <input
                       type="checkbox"
@@ -2216,7 +2473,7 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                       checked={adjReincidente}
                       onChange={(e) => setAdjReincidente(e.target.checked)}
                     />
-                    <span>Reincidente</span>
+                    <span>Reincidente (prognose auxiliar)</span>
                   </label>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -2381,24 +2638,52 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
               </label>
             )}
 
-            {decType === 'LC_DECISAO' && (
-              <div className="space-y-1.5">
-                {!decTarget.proc.consentimentoReclusoLc && decLcEstado === 'CONCEDIDA' && (
-                  <div className="text-[11px] text-amber-200 bg-amber-950/60 border border-amber-700/70 rounded-xl px-2.5 py-1.5">
-                    Art. 59.º CPA: registe o consentimento expresso do recluso antes de homologar LC concedida.
-                  </div>
-                )}
-                <select
-                  value={decLcEstado}
-                  onChange={(e) => setDecLcEstado(e.target.value as typeof decLcEstado)}
-                  className="w-full bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white"
-                >
-                  <option value="CONCEDIDA">Concedida pelo Tribunal</option>
-                  <option value="NEGADA">Negada pelo Tribunal</option>
-                  <option value="PENDENTE">Pendente no TEP</option>
-                </select>
-              </div>
-            )}
+            {decType === 'LC_DECISAO' && (() => {
+              const decRaw = decTarget.proc as ProcessWithClassificationFields;
+              const decClass = classifyCrimeForParoleEligibility({
+                articleNumber: decRaw.cpaArticleNumber ?? null,
+                crimeText: decTarget.proc.crimeCategory || decTarget.inmate.legal?.crimeCategory,
+                penalArticleText: decTarget.proc.penalCodeArticle || decTarget.inmate.legal?.penalCodeArticle,
+                legacyCrimeFamily: decTarget.inmate.admission?.crimeFamily,
+                penaAplicadaAnos: decTarget.proc.totalSentenceYears,
+                penaAplicadaMeses: decTarget.proc.totalSentenceMonths,
+                penaAplicadaDias: decTarget.proc.totalSentenceDays,
+                penaEmCumuloJuridico: Boolean(
+                  decRaw.penaEmCumuloJuridico || (decTarget.proc.absorbedProcessIds && decTarget.proc.absorbedProcessIds.length > 0)
+                ),
+                art331AtentadoVida: decRaw.art331AtentadoVida,
+                art329RebeliaoArmada: decRaw.art329RebeliaoArmada,
+                art330SabotagemPerigoTerritorialIndependencia:
+                  decRaw.art330SabotagemPerigoTerritorialIndependencia,
+                crimeContraSegurancaEstadoManual: decRaw.crimeContraSegurancaEstadoManual,
+                crimeTerrorismoEspecial: decRaw.crimeTerrorismoEspecial,
+                vitimaMenor14Anos: decRaw.vitimaMenor14Anos,
+                crimeInadmissivelLcManual: decTarget.proc.crimeInadmissivelLc,
+              });
+              return (
+                <div className="space-y-1.5">
+                  {decClass.inadmissibleArt63 && (
+                    <div className="text-[11px] text-rose-200 bg-rose-950/60 border border-rose-700/70 rounded-xl px-2.5 py-1.5">
+                      Inadmissibilidade Art. 63.º CPA: {decClass.art63Basis || 'Crime vedado para Liberdade Condicional'}.
+                    </div>
+                  )}
+                  {!decTarget.proc.consentimentoReclusoLc && decLcEstado === 'CONCEDIDA' && (
+                    <div className="text-[11px] text-amber-200 bg-amber-950/60 border border-amber-700/70 rounded-xl px-2.5 py-1.5">
+                      Art. 59.º, n.º 1 CPA: registe o consentimento expresso do recluso antes de homologar LC concedida.
+                    </div>
+                  )}
+                  <select
+                    value={decLcEstado}
+                    onChange={(e) => setDecLcEstado(e.target.value as typeof decLcEstado)}
+                    className="w-full bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white"
+                  >
+                    <option value="CONCEDIDA">Concedida pelo Tribunal (TEP)</option>
+                    <option value="NEGADA">Negada pelo Tribunal</option>
+                    <option value="PENDENTE">Pendente no TEP (Aguardando Concessão)</option>
+                  </select>
+                </div>
+              );
+            })()}
 
             {decType === 'REVOGACAO_LC' && (
               <div className="space-y-1">

@@ -22,15 +22,17 @@ export function assertDevSandboxOnly(operationName: string): void {
 
 /**
  * Flag única centralizada de controlo do Modo de Avaliação Técnica (Sem Senha).
- * Para desligar o modo de avaliação em qualquer ambiente após aprovação da DGSP/DNT,
- * basta definir VITE_ENABLE_EVALUATION_MODE="false" sem alterar código de autenticação.
+ * Assume `false` por omissão (fail-closed em produção) e só ativa quando
+ * `VITE_ENABLE_EVALUATION_MODE === "true"` de forma explícita.
  */
-export function isEvaluationModeEnabled(): boolean {
-  const raw = import.meta.env?.VITE_ENABLE_EVALUATION_MODE;
-  if (raw === undefined || raw === null || String(raw).trim() === '') {
-    return true;
+export function isEvaluationModeEnabled(rawOverride?: unknown): boolean {
+  const raw =
+    rawOverride !== undefined
+      ? rawOverride
+      : import.meta.env?.VITE_ENABLE_EVALUATION_MODE;
+  if (raw === undefined || raw === null) {
+    return false;
   }
-  const normalized = String(raw).trim().toLowerCase();
-  return !['false', '0', 'off', 'no'].includes(normalized);
+  return String(raw).trim().toLowerCase() === 'true';
 }
 

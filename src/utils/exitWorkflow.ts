@@ -19,6 +19,7 @@ import {
   evaluateInmatePenalDeadlinesSummary,
   todayIsoDate
 } from './penalDeadlinesEngine';
+import { classifyCrimeForParoleEligibility } from '../domain/penalEligibility';
 
 export interface ExitActionPermission {
   allowed: boolean;
@@ -818,10 +819,11 @@ export function scanPreventiveDetentionAlerts(
 }
 
 /**
- * Validação estrita para instrução/execução de Liberdade Condicional (Art. 59.º, 60.º, 63.º e 64.º CPA):
- * - Bloqueia crimes inadmissíveis (Art. 63.º CPA)
- * - Bloqueia se houver revogação ativa de LC (Art. 64.º CPA)
+ * Validação estrita para instrução/execução de Liberdade Condicional (Arts. 59.º, 60.º, 62.º e 63.º CPA):
+ * - Bloqueia crimes inadmissíveis (Art. 63.º CPA via catálogo CPA e sinalização factual/manual)
+ * - Bloqueia se houver revogação ativa de LC (Art. 62.º CPA e Art. 60.º, n.º 4 CPA)
  * - Garante piso efetivo mínimo de 6 meses (já descontada a detração) e fração legal atingida
+ * - Respeita `requiresJudicialGrant: true` (nunca autoriza saída apenas por cálculo automático)
  * - Exige consentimento expresso do recluso E decisão judicial concessória (CONCEDIDA)
  */
 export function validateConditionalParoleEligibilityForExit(
@@ -829,7 +831,13 @@ export function validateConditionalParoleEligibilityForExit(
   processes: JudicialProcess[],
   referenceDateIso?: string,
   targetProcessId?: string
-): { valid: boolean; reason?: string } {
+): {
+  valid: boolean;
+  reason?: string;
+  requiresJudicialGrant?: true;
+  legacyTextCrime?: boolean;
+  aOrdemCustodyHoldCount?: number;
+} {
   const activeCondemned = processes.filter(
     (p) =>
       p.isActive &&
@@ -838,6 +846,9 @@ export function validateConditionalParoleEligibilityForExit(
       (p.legalStatus === 'CONDENADO' || p.legalStatus === 'TRANSITO_EM_JULGADO')
   );
 
+  const summary = evaluateInmatePenalDeadlinesSummary(inmate, processes, referenceDateIso);
+  const requiresJudicialGrant = summary.requiresJudicialGrant;
+
   if (
     activeCondemned.some(
       (p) => p.decisaoJudicialLc?.estado === 'REVOGADA' || p.estadoLc === 'REVOGADA'
@@ -845,22 +856,78 @@ export function validateConditionalParoleEligibilityForExit(
   ) {
     return {
       valid: false,
+      requiresJudicialGrant,
+      legacyTextCrime: summary.legacyTextCrime,
       reason:
-        'Bloqueio Art. 64.º CPA: existe revogação de Liberdade Condicional ativa; nova concessão depende de cumprimento do remanescente e nova decisão judicial.'
+        'Bloqueio Art. 62.º CPA (e Art. 60.º, n.º 4): existe revogação de Liberdade Condicional ativa; o tempo passado em liberdade condicional não é descontado e nova concessão depende de cumprimento do remanescente e nova decisão judicial.'
     };
   }
 
-  const summary = evaluateInmatePenalDeadlinesSummary(inmate, processes, referenceDateIso);
+  const targetProc =
+    (targetProcessId ? activeCondemned.find((p) => p.processId === targetProcessId) : undefined) ||
+    activeCondemned[0];
+
+  if (targetProc) {
+    const rawTarget = targetProc as JudicialProcess & {
+      cpaArticleNumber?: number;
+      vitimaMenor14Anos?: boolean;
+      penaEmCumuloJuridico?: boolean;
+      art331AtentadoVida?: boolean;
+      art329RebeliaoArmada?: boolean;
+      art330SabotagemPerigoTerritorialIndependencia?: boolean;
+      crimeContraSegurancaEstadoManual?: boolean;
+      crimeTerrorismoEspecial?: boolean;
+    };
+    const isTargetCumulo = Boolean(
+      rawTarget.penaEmCumuloJuridico ||
+        (targetProc.absorbedProcessIds && targetProc.absorbedProcessIds.length > 0)
+    );
+    const targetCrimeClass = classifyCrimeForParoleEligibility({
+      articleNumber: rawTarget.cpaArticleNumber ?? null,
+      crimeText: targetProc.crimeCategory || inmate.legal?.crimeCategory,
+      penalArticleText: targetProc.penalCodeArticle || inmate.legal?.penalCodeArticle,
+      legacyCrimeFamily: inmate.admission?.crimeFamily,
+      penaAplicadaAnos: targetProc.totalSentenceYears ?? inmate.legal?.totalSentenceYears,
+      penaAplicadaMeses: targetProc.totalSentenceMonths ?? inmate.legal?.totalSentenceMonths,
+      penaAplicadaDias: targetProc.totalSentenceDays ?? inmate.legal?.totalSentenceDays,
+      penaEmCumuloJuridico: isTargetCumulo,
+      art331AtentadoVida: rawTarget.art331AtentadoVida,
+      art329RebeliaoArmada: rawTarget.art329RebeliaoArmada,
+      art330SabotagemPerigoTerritorialIndependencia:
+        rawTarget.art330SabotagemPerigoTerritorialIndependencia,
+      crimeContraSegurancaEstadoManual: rawTarget.crimeContraSegurancaEstadoManual,
+      crimeTerrorismoEspecial: rawTarget.crimeTerrorismoEspecial,
+      vitimaMenor14Anos: rawTarget.vitimaMenor14Anos,
+      crimeInadmissivelLcManual: targetProc.crimeInadmissivelLc ?? inmate.legal?.crimeInadmissivelLc
+    });
+    if (targetCrimeClass.inadmissibleArt63) {
+      return {
+        valid: false,
+        requiresJudicialGrant,
+        legacyTextCrime: targetCrimeClass.isOutOfCatalog,
+        reason:
+          targetCrimeClass.art63Basis ||
+          'Liberdade Condicional vedada pelo Art. 63.º CPA.'
+      };
+    }
+  }
+
   if (summary.primaryLiquidation) {
     if (summary.primaryLiquidation.lcRuleApplied === 'VEDADA_ART_63') {
       return {
         valid: false,
-        reason: summary.primaryLiquidation.lcBlockedReason
+        requiresJudicialGrant,
+        legacyTextCrime: summary.legacyTextCrime,
+        reason:
+          summary.primaryLiquidation.lcBlockedReason ||
+          'Liberdade Condicional vedada pelo Art. 63.º CPA.'
       };
     }
     if (summary.primaryLiquidation.totalDiasPena > 0 && !summary.canInstructLc) {
       return {
         valid: false,
+        requiresJudicialGrant,
+        legacyTextCrime: summary.legacyTextCrime,
         reason:
           summary.lcBlockReason ||
           'Requisitos legais da Liberdade Condicional (Art. 59.º CPA / piso mínimo de 6 meses) ainda não atingidos.'
@@ -869,32 +936,65 @@ export function validateConditionalParoleEligibilityForExit(
   } else if (inmate.legal.crimeInadmissivelLc) {
     return {
       valid: false,
+      requiresJudicialGrant,
+      legacyTextCrime: summary.legacyTextCrime,
       reason: 'Liberdade Condicional vedada pelo Art. 63.º CP.'
     };
   }
 
-  const targetProc =
-    (targetProcessId ? activeCondemned.find((p) => p.processId === targetProcessId) : undefined) ||
-    activeCondemned[0];
+  // Separação obrigatória: cálculo técnico nunca autoriza soltura sem decisão judicial expressa
+  if (requiresJudicialGrant && !targetProc) {
+    return {
+      valid: false,
+      requiresJudicialGrant: true,
+      legacyTextCrime: summary.legacyTextCrime,
+      reason:
+        'Bloqueio Art. 59.º CPA (requiresJudicialGrant): saída em Liberdade Condicional exige processo condenatório ativo com decisão judicial concessória (CONCEDIDA) registada; cálculo técnico não autoriza soltura.'
+    };
+  }
+
   if (targetProc) {
-    if (targetProc.consentimentoReclusoLc !== true) {
+    const hasConsent =
+      targetProc.consentimentoReclusoLc === true ||
+      targetProc.liberdadeCondicional?.consentimentoRecluso === true;
+    if (!hasConsent) {
       return {
         valid: false,
+        requiresJudicialGrant,
+        legacyTextCrime: summary.legacyTextCrime,
         reason:
-          'Bloqueio Art. 59.º CPA: saída em Liberdade Condicional exige consentimento expresso do recluso registado no processo.'
+          'Bloqueio Art. 59.º, n.º 1 CPA: saída em Liberdade Condicional exige consentimento expresso do recluso registado no processo.'
       };
     }
-    if (targetProc.decisaoJudicialLc?.estado !== 'CONCEDIDA') {
+    const judicialDecisionState =
+      targetProc.decisaoJudicialLc?.estado ||
+      targetProc.liberdadeCondicional?.decisaoJudicialEstado ||
+      'PENDENTE';
+    if (requiresJudicialGrant && judicialDecisionState !== 'CONCEDIDA') {
       return {
         valid: false,
-        reason: `Bloqueio Art. 59.º CPA: saída em Liberdade Condicional exige decisão judicial concessória (CONCEDIDA); estado atual: ${
-          targetProc.decisaoJudicialLc?.estado || 'PENDENTE'
-        }.`
+        requiresJudicialGrant: true,
+        legacyTextCrime: summary.legacyTextCrime,
+        reason: `Bloqueio Art. 59.º CPA (requiresJudicialGrant): saída em Liberdade Condicional exige decisão judicial concessória (CONCEDIDA) do Tribunal; estado atual: ${judicialDecisionState}.`
       };
     }
   }
 
-  return { valid: true };
+  const aOrdemCustodyHoldCount = processes.filter(
+    (p) =>
+      p.isActive &&
+      p.legalStatus !== 'EXTINTO' &&
+      p.processId !== targetProc?.processId &&
+      p.processRole === 'A_ORDEM' &&
+      hasValidDetentionTitle(p).valid
+  ).length;
+
+  return {
+    valid: true,
+    requiresJudicialGrant: true,
+    legacyTextCrime: summary.legacyTextCrime,
+    aOrdemCustodyHoldCount
+  };
 }
 
 /**

@@ -57,16 +57,101 @@ export async function checkAdminFirestoreRecord(
   };
 }
 
-export function isRecentAuthentication(decoded: DecodedIdToken, nowSeconds = Math.floor(Date.now() / 1000)): boolean {
-  if (typeof decoded.auth_time !== 'number') {
+export function isRecentAuthentication(
+  decoded: DecodedIdToken,
+  nowSeconds = Math.floor(Date.now() / 1000),
+  maxAgeSeconds = RECENT_AUTH_MAX_AGE_SECONDS
+): boolean {
+  if (typeof decoded.auth_time !== 'number' || !Number.isFinite(decoded.auth_time)) {
     return false;
   }
-  return nowSeconds - decoded.auth_time <= RECENT_AUTH_MAX_AGE_SECONDS;
+  if (!Number.isFinite(nowSeconds) || !Number.isFinite(maxAgeSeconds) || maxAgeSeconds <= 0) {
+    return false;
+  }
+  const ageSeconds = nowSeconds - decoded.auth_time;
+  return ageSeconds >= -5 && ageSeconds <= maxAgeSeconds;
 }
 
 export function hasFirebaseMfaClaim(decoded: DecodedIdToken): boolean {
   const firebaseClaim = decoded.firebase as { sign_in_second_factor?: string } | undefined;
   return Boolean(firebaseClaim && typeof firebaseClaim.sign_in_second_factor === 'string' && firebaseClaim.sign_in_second_factor.length > 0);
+}
+
+export interface AdminSecondFactorValidationInput {
+  verificationMethod: AdminVerificationMethod;
+  decoded: DecodedIdToken;
+  credentialId?: string;
+  webAuthnProof?: {
+    authenticatorData?: string;
+    clientDataJSON?: string;
+    signature?: string;
+    registeredPublicKeyPem?: string;
+  };
+  nowSeconds?: number;
+}
+
+export function validateAdminSecondFactorProof(
+  input: AdminSecondFactorValidationInput
+): { valid: true } | { valid: false; statusCode: number; code: string; message: string } {
+  const { verificationMethod, decoded, webAuthnProof, nowSeconds = Math.floor(Date.now() / 1000) } = input;
+  const signInProvider = (decoded.firebase as { sign_in_provider?: string } | undefined)?.sign_in_provider;
+
+  if (verificationMethod === 'WEBAUTHN_PASSKEY') {
+    const hasCryptoProof = Boolean(
+      webAuthnProof?.authenticatorData?.trim() &&
+        webAuthnProof?.clientDataJSON?.trim() &&
+        webAuthnProof?.signature?.trim()
+    );
+    if (!hasCryptoProof || !webAuthnProof?.registeredPublicKeyPem?.trim()) {
+      return {
+        valid: false,
+        statusCode: 403,
+        code: hasCryptoProof
+          ? 'WEBAUTHN_PUBLIC_KEY_NOT_REGISTERED'
+          : 'WEBAUTHN_CRYPTO_PROOF_REQUIRED',
+        message:
+          'Verificação WEBAUTHN_PASSKEY recusada: não é aceite credentialId isolado sem prova criptográfica validada contra chave pública registada no servidor. Utilize Reautenticação Google ou MFA Firebase.'
+      };
+    }
+    return {
+      valid: false,
+      statusCode: 403,
+      code: 'WEBAUTHN_SERVER_VERIFICATION_DISABLED',
+      message:
+        'Verificação criptográfica WebAuthn ainda não provisionada no servidor. Utilize Reautenticação Google ou MFA Firebase.'
+    };
+  }
+
+  if (verificationMethod === 'FIREBASE_MFA') {
+    if (!hasFirebaseMfaClaim(decoded)) {
+      return {
+        valid: false,
+        statusCode: 403,
+        code: 'MFA_CLAIM_REQUIRED',
+        message: 'A sessão atual não contém segundo factor MFA validado pelo Firebase.'
+      };
+    }
+    return { valid: true };
+  }
+
+  if (verificationMethod === 'REAUTH_GOOGLE') {
+    if (signInProvider === 'custom' || !isRecentAuthentication(decoded, nowSeconds, RECENT_AUTH_MAX_AGE_SECONDS)) {
+      return {
+        valid: false,
+        statusCode: 401,
+        code: 'RECENT_REAUTH_REQUIRED',
+        message: 'Confirme novamente a conta Google institucional para completar a segunda verificação.'
+      };
+    }
+    return { valid: true };
+  }
+
+  return {
+    valid: false,
+    statusCode: 400,
+    code: 'INVALID_VERIFICATION_METHOD',
+    message: 'Método de segunda verificação individual inválido.'
+  };
 }
 
 export function createAdminChallengeStore() {

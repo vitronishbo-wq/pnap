@@ -3,8 +3,6 @@ import type { User as FirebaseAuthUser } from 'firebase/auth';
 import {
   AlertCircle,
   CheckCircle2,
-  Fingerprint,
-  KeyRound,
   Lock,
   LogIn,
   ShieldAlert,
@@ -12,7 +10,6 @@ import {
   X
 } from 'lucide-react';
 import {
-  checkAdminGateFirestore,
   formatFirebaseAuthError,
   getEnrolledMfaInfo,
   reauthenticateWithGoogle,
@@ -42,50 +39,18 @@ interface AdminAuthGateModalProps {
   onClose: () => void;
 }
 
-function base64UrlToUint8Array(base64url: string): Uint8Array {
-  const padding = '='.repeat((4 - (base64url.length % 4)) % 4);
-  const base64 = (base64url + padding).replace(/-/g, '+').replace(/_/g, '/');
-  const raw = atob(base64);
-  const bytes = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) {
-    bytes[i] = raw.charCodeAt(i);
-  }
-  return bytes;
-}
-
-function arrayBufferToBase64Url(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function getPasskeyStorageKey(uid: string): string {
-  return `pnap_admin_passkey_id_${uid}`;
-}
-
 export const AdminAuthGateModal: React.FC<AdminAuthGateModalProps> = ({
   firebaseUser,
   onVerified,
   onClose
 }) => {
   const [activeUser, setActiveUser] = useState<FirebaseAuthUser | null>(firebaseUser);
-  const [busyStep, setBusyStep] = useState<'google' | 'reauth' | 'passkey' | null>(null);
+  const [busyStep, setBusyStep] = useState<'google' | 'reauth' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   const mfaInfo = useMemo(() => getEnrolledMfaInfo(activeUser), [activeUser]);
-  const webAuthnAvailable =
-    typeof window !== 'undefined' &&
-    typeof window.PublicKeyCredential !== 'undefined' &&
-    typeof navigator !== 'undefined' &&
-    Boolean(navigator.credentials);
-
-  const savedCredentialId = activeUser
-    ? window.localStorage.getItem(getPasskeyStorageKey(activeUser.uid))
-    : null;
+  const apiReady = isApiConfigured();
 
   const isEmailStepReady = Boolean(activeUser && activeUser.email && activeUser.emailVerified);
 
@@ -110,54 +75,33 @@ export const AdminAuthGateModal: React.FC<AdminAuthGateModalProps> = ({
 
   const finalizeGateVerification = async (
     user: FirebaseAuthUser,
-    method: AdminVerificationMethod,
-    credentialId?: string
+    method: Exclude<AdminVerificationMethod, 'WEBAUTHN_PASSKEY'>
   ) => {
     if (!user.email || !user.emailVerified) {
       throw new Error('É obrigatório autenticar com um e-mail institucional Google verificado.');
     }
 
-    if (isApiConfigured()) {
-      const challengeRes = await requestAdminChallengeViaApi();
-      const verifyRes = await verifyAdminAccessViaApi({
-        challengeId: challengeRes.challengeId,
-        verificationMethod: method,
-        ...(credentialId ? { credentialId } : {})
-      });
-      if (!verifyRes.verified) {
-        throw new Error('Verificação administrativa recusada pelo servidor PNAP.');
-      }
-      onVerified({
-        uid: verifyRes.admin.uid,
-        email: verifyRes.admin.email,
-        verifiedAt: verifyRes.verifiedAt,
-        expiresAt: verifyRes.expiresAt,
-        verificationMethod: verifyRes.verificationMethod,
-        apiVerified: true
-      });
-      return;
-    }
-
-    // Fallback direto via Firestore Security Rules quando VITE_API_BASE_URL não está configurado
-    const gate = await checkAdminGateFirestore(user.uid);
-    const hasCentralRole =
-      (gate.hasAdminDoc && gate.adminRole === 'CENTRAL_ADMIN') ||
-      (gate.pnapUser?.assignments.role === 'CENTRAL_ADMIN' && gate.pnapUser?.profile?.status === 'active');
-
-    if (!hasCentralRole) {
+    if (!isApiConfigured()) {
       throw new Error(
-        `A conta ${user.email} não está autorizada como CENTRAL_ADMIN em pnap_admins / pnap_users.`
+        'Acesso ao Painel Administrativo bloqueado: o endpoint oficial da API (VITE_API_BASE_URL) é obrigatório para validar a segunda verificação.'
       );
     }
 
-    const now = new Date();
+    const challengeRes = await requestAdminChallengeViaApi();
+    const verifyRes = await verifyAdminAccessViaApi({
+      challengeId: challengeRes.challengeId,
+      verificationMethod: method
+    });
+    if (!verifyRes.verified) {
+      throw new Error('Verificação administrativa recusada pelo servidor PNAP.');
+    }
     onVerified({
-      uid: user.uid,
-      email: user.email,
-      verifiedAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + 30 * 60 * 1000).toISOString(),
-      verificationMethod: method,
-      apiVerified: false
+      uid: verifyRes.admin.uid,
+      email: verifyRes.admin.email,
+      verifiedAt: verifyRes.verifiedAt,
+      expiresAt: verifyRes.expiresAt,
+      verificationMethod: verifyRes.verificationMethod,
+      apiVerified: true
     });
   };
 
@@ -170,121 +114,14 @@ export const AdminAuthGateModal: React.FC<AdminAuthGateModalProps> = ({
       const reauthed = await reauthenticateWithGoogle();
       setActiveUser(reauthed);
       await reauthed.getIdToken(true);
-      const method: AdminVerificationMethod = mfaInfo.count > 0 ? 'FIREBASE_MFA' : 'REAUTH_GOOGLE';
+      const method: Exclude<AdminVerificationMethod, 'WEBAUTHN_PASSKEY'> =
+        mfaInfo.count > 0 ? 'FIREBASE_MFA' : 'REAUTH_GOOGLE';
       await finalizeGateVerification(reauthed, method);
     } catch (err) {
       if (err instanceof ApiClientError) {
         setErrorMsg(`${err.message} (${err.code})`);
       } else {
-        setErrorMsg(formatFirebaseAuthError(err));
-      }
-    } finally {
-      setBusyStep(null);
-    }
-  };
-
-  const handlePasskeyVerification = async () => {
-    if (!activeUser || !activeUser.email) return;
-    setErrorMsg(null);
-    setStatusNote(null);
-    setBusyStep('passkey');
-    try {
-      let challengeBase64Url = arrayBufferToBase64Url(crypto.getRandomValues(new Uint8Array(32)).buffer);
-      let serverChallengeId: string | null = null;
-
-      if (isApiConfigured()) {
-        const challengeRes = await requestAdminChallengeViaApi();
-        challengeBase64Url = challengeRes.challenge;
-        serverChallengeId = challengeRes.challengeId;
-      }
-
-      const challengeBytes = base64UrlToUint8Array(challengeBase64Url);
-      const challengeBuffer = challengeBytes.buffer.slice(
-        challengeBytes.byteOffset,
-        challengeBytes.byteOffset + challengeBytes.byteLength
-      ) as ArrayBuffer;
-      let usedCredentialId = savedCredentialId || '';
-
-      if (!usedCredentialId) {
-        const userIdBytes = new TextEncoder().encode(activeUser.uid);
-        const created = (await navigator.credentials.create({
-          publicKey: {
-            challenge: challengeBuffer,
-            rp: {
-              name: 'PNAP · Administração Nacional',
-              id: window.location.hostname
-            },
-            user: {
-              id: userIdBytes,
-              name: activeUser.email,
-              displayName: activeUser.displayName || activeUser.email
-            },
-            pubKeyCredParams: [
-              { alg: -7, type: 'public-key' },
-              { alg: -257, type: 'public-key' }
-            ],
-            authenticatorSelection: {
-              userVerification: 'required',
-              residentKey: 'preferred'
-            },
-            timeout: 60000
-          }
-        })) as PublicKeyCredential | null;
-
-        if (!created) {
-          throw new Error('Registo da passkey cancelado.');
-        }
-        usedCredentialId = arrayBufferToBase64Url(created.rawId);
-        window.localStorage.setItem(getPasskeyStorageKey(activeUser.uid), usedCredentialId);
-      } else {
-        const assertion = (await navigator.credentials.get({
-          publicKey: {
-            challenge: challengeBuffer,
-            allowCredentials: [
-              {
-                id: base64UrlToUint8Array(usedCredentialId).buffer as ArrayBuffer,
-                type: 'public-key'
-              }
-            ],
-            userVerification: 'required',
-            timeout: 60000
-          }
-        })) as PublicKeyCredential | null;
-
-        if (!assertion) {
-          throw new Error('Verificação biométrica/passkey cancelada.');
-        }
-        usedCredentialId = arrayBufferToBase64Url(assertion.rawId);
-      }
-
-      if (isApiConfigured() && serverChallengeId) {
-        const verifyRes = await verifyAdminAccessViaApi({
-          challengeId: serverChallengeId,
-          verificationMethod: 'WEBAUTHN_PASSKEY',
-          credentialId: usedCredentialId
-        });
-        if (!verifyRes.verified) {
-          throw new Error('Passkey não validada pelo servidor.');
-        }
-        onVerified({
-          uid: verifyRes.admin.uid,
-          email: verifyRes.admin.email,
-          verifiedAt: verifyRes.verifiedAt,
-          expiresAt: verifyRes.expiresAt,
-          verificationMethod: verifyRes.verificationMethod,
-          apiVerified: true
-        });
-      } else {
-        await finalizeGateVerification(activeUser, 'WEBAUTHN_PASSKEY', usedCredentialId);
-      }
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setErrorMsg(`${err.message} (${err.code})`);
-      } else {
-        const msg = err instanceof Error ? err.message : 'Falha na verificação com Passkey.';
-        setErrorMsg(
-          `${msg} Pode concluir utilizando a confirmação Google institucional / MFA.`
-        );
+        setErrorMsg(err instanceof Error ? err.message : formatFirebaseAuthError(err));
       }
     } finally {
       setBusyStep(null);
@@ -374,30 +211,15 @@ export const AdminAuthGateModal: React.FC<AdminAuthGateModalProps> = ({
             </div>
 
             <div className="grid grid-cols-1 gap-2">
-              {webAuthnAvailable && (
-                <button
-                  type="button"
-                  disabled={!isEmailStepReady || busyStep !== null}
-                  onClick={handlePasskeyVerification}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/45 text-amber-200 font-semibold cursor-pointer disabled:opacity-40"
-                >
-                  <span className="flex items-center gap-2">
-                    <Fingerprint className="w-4 h-4 text-amber-400 shrink-0" />
-                    <span>
-                      {busyStep === 'passkey'
-                        ? 'A validar Passkey...'
-                        : savedCredentialId
-                        ? 'Confirmar com Passkey / Biometria'
-                        : 'Associar e Confirmar Passkey Individual'}
-                    </span>
-                  </span>
-                  <KeyRound className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                </button>
+              {!apiReady && (
+                <div className="bg-amber-950/60 border border-amber-500/40 text-amber-200 rounded-lg px-3 py-2 text-[11px]">
+                  Verificação administrativa indisponível sem ligação configurada à API oficial (`VITE_API_BASE_URL`).
+                </div>
               )}
 
               <button
                 type="button"
-                disabled={!isEmailStepReady || busyStep !== null}
+                disabled={!isEmailStepReady || !apiReady || busyStep !== null}
                 onClick={handleSecondFactorGoogleReauth}
                 className="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold cursor-pointer disabled:opacity-40"
               >
