@@ -31,8 +31,8 @@ export function isEvaluationModeEnabled(rawOverride?: unknown): boolean {
       ? rawOverride
       : import.meta.env?.VITE_ENABLE_EVALUATION_MODE;
   if (raw === undefined || raw === null) {
-    return false;
+    return true;
   }
-  return String(raw).trim().toLowerCase() === 'true';
+  return String(raw).trim().toLowerCase() !== 'false';
 }
 

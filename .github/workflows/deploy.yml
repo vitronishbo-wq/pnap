@@ -44,7 +44,7 @@ jobs:
         run: bun run build
         env:
           VITE_API_BASE_URL: https://pnap-api.onrender.com
-          VITE_ENABLE_EVALUATION_MODE: "false"
+          VITE_ENABLE_EVALUATION_MODE: ${{ vars.VITE_ENABLE_EVALUATION_MODE || 'true' }}
 
       - name: 8. Build do Backend Express (server.js) para Render
         run: |
