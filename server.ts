@@ -275,6 +275,10 @@ export interface ServerDependencies {
   revokeUserRefreshTokens?: (uid: string) => Promise<void>;
   lookupAuthUidByEmail?: (email: string) => Promise<string | null>;
   mintCustomToken?: (uid: string) => Promise<string>;
+  pinUnlockRateLimit?: {
+    windowMs?: number;
+    maxAttemptsPerIp?: number;
+  };
 }
 
 export function parseAllowedOrigins(rawFrontendUrl = process.env.FRONTEND_URL): string[] {
@@ -344,6 +348,30 @@ function emptyProvinceStats(provinceId: ProvinceId): ProvinceStatistics {
     maleCount: 0,
     femaleCount: 0
   };
+}
+
+function extractInmateSubUnit(inmate: Pick<Inmate, 'pavilionId' | 'blockId' | 'cellId'>) {
+  return {
+    pavilionId: inmate.pavilionId,
+    blockId: inmate.blockId,
+    cellId: inmate.cellId
+  };
+}
+
+function redactResultPayload<T extends Record<string, unknown>>(
+  payload: T,
+  role: PnapUser['assignments']['role']
+): T {
+  const next: Record<string, unknown> = { ...payload };
+  if (next.inmate && typeof next.inmate === 'object') {
+    next.inmate = redactInmateClinicalData(next.inmate as Inmate, role);
+  }
+  if (Array.isArray(next.inmates)) {
+    next.inmates = (next.inmates as Inmate[]).map((item) =>
+      redactInmateClinicalData(item, role)
+    );
+  }
+  return next as T;
 }
 
 function handleServerError(err: unknown, res: Response, fallbackMessage: string) {
@@ -418,6 +446,23 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
   );
 
   app.use(express.json({ limit: '1mb' }));
+
+  const pinUnlockIpBuckets = new Map<string, number[]>();
+  const pinUnlockWindowMs = deps.pinUnlockRateLimit?.windowMs ?? 15 * 60 * 1000;
+  const pinUnlockMaxAttempts = deps.pinUnlockRateLimit?.maxAttemptsPerIp ?? 10;
+
+  async function isInmateSubUnitAllowedById(
+    db: Firestore,
+    user: PnapUser,
+    inmateId?: string
+  ): Promise<boolean> {
+    if (!inmateId || !resolveScopeEnvelope(user).hasSubEstablishmentConfinement) {
+      return true;
+    }
+    const snap = await db.collection('pnap_inmates').doc(inmateId).get();
+    if (!snap.exists) return true;
+    return isInmateInUserScope(user, snap.data() as Inmate);
+  }
 
   const requirePnapAuth = createRequirePnapAuth({
     getVerifier: deps.getVerifier,
@@ -671,6 +716,47 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
   });
 
   app.post('/api/pnap/auth/pin/unlock-session', async (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req);
+    const nowMs = Date.now();
+    if (pinUnlockIpBuckets.size > 1000) {
+      for (const [key, stamps] of pinUnlockIpBuckets.entries()) {
+        const alive = stamps.filter((t) => nowMs - t < pinUnlockWindowMs);
+        if (alive.length === 0) pinUnlockIpBuckets.delete(key);
+        else pinUnlockIpBuckets.set(key, alive);
+      }
+    }
+    const recentAttempts = (pinUnlockIpBuckets.get(clientIp) || []).filter(
+      (t) => nowMs - t < pinUnlockWindowMs
+    );
+    if (recentAttempts.length >= pinUnlockMaxAttempts) {
+      const oldestMs = recentAttempts[0] ?? nowMs;
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((pinUnlockWindowMs - (nowMs - oldestMs)) / 1000)
+      );
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      await deps
+        .writeAuditLog({
+          userId: String(req.body?.uid || 'anonymous').trim().slice(0, 128) || 'anonymous',
+          userName: 'Terminal PNAP (Bloqueado por Rate Limit)',
+          userRole: 'OPERATIONAL_OFFICER',
+          userScopeProvince: 'UNKNOWN',
+          action: 'BLOCKED_PIN_RATE_LIMIT',
+          targetResource: 'pnap/auth/pin/unlock-session',
+          details: `Limite de pedidos de desbloqueio por PIN excedido para IP ${clientIp} (${recentAttempts.length}/${pinUnlockMaxAttempts}).`,
+          ipAddress: clientIp,
+          jurisdictionStatus: 'BLOCKED_ATTEMPT'
+        })
+        .catch(() => undefined);
+      res.status(429).json({
+        error: 'PIN_RATE_LIMIT_EXCEEDED',
+        retryAfterSeconds,
+        message: 'Muitas tentativas de desbloqueio neste terminal. Aguarde antes de tentar novamente ou autentique-se com Google.'
+      });
+      return;
+    }
+    pinUnlockIpBuckets.set(clientIp, [...recentAttempts, nowMs]);
+
     const uid = String(req.body?.uid || '').trim();
     const rawPin = String(req.body?.pin || '');
     if (!uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
@@ -683,25 +769,48 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       return;
     }
 
+    const denyUniform = () => {
+      res.status(401).json({
+        error: 'PIN_UNLOCK_DENIED',
+        message: 'Credenciais inválidas ou desbloqueio indisponível. Autentique-se com Google.'
+      });
+    };
+
     try {
       const db = deps.getDb();
       const userRef = db.collection('pnap_users').doc(uid);
       const snap = await userRef.get();
       if (!snap.exists) {
-        res.status(404).json({ error: 'USER_NOT_PROVISIONED_IN_PNAP', message: 'Conta não provisionada.' });
+        denyUniform();
         return;
       }
       const rawDoc = snap.data() as PnapUser & { security?: UserSecurityRecord };
-      if (rawDoc.profile?.status !== 'active') {
-        res.status(403).json({ error: 'ACCOUNT_SUSPENDED', message: 'Conta PNAP suspensa ou inativa.' });
+      const hasValidAssignments =
+        Boolean(rawDoc.assignments) &&
+        isValidUserRole(rawDoc.assignments.role) &&
+        (rawDoc.assignments.role === 'CENTRAL_ADMIN' ||
+          rawDoc.assignments.assignedProvinceId === 'all' ||
+          isValidProvinceId(rawDoc.assignments.assignedProvinceId));
+      if (rawDoc.profile?.status !== 'active' || !hasValidAssignments) {
+        await deps
+          .writeAuditLog({
+            userId: rawDoc.uid || uid,
+            userName: rawDoc.profile?.fullName || uid,
+            userRole: isValidUserRole(rawDoc.assignments?.role) ? rawDoc.assignments.role : 'OPERATIONAL_OFFICER',
+            userScopeProvince: rawDoc.assignments?.assignedProvinceId || 'UNKNOWN',
+            action: 'BLOCKED_PIN_ATTEMPT',
+            targetResource: `pnap/users/${uid}/pin`,
+            details: 'Tentativa de desbloqueio por PIN em conta suspensa ou com atribuição inválida.',
+            ipAddress: clientIp,
+            jurisdictionStatus: 'BLOCKED_ATTEMPT'
+          })
+          .catch(() => undefined);
+        denyUniform();
         return;
       }
       const sec = rawDoc.security;
       if (!sec?.pinHash) {
-        res.status(409).json({
-          error: 'PIN_NOT_CONFIGURED',
-          message: 'PIN operacional ainda não configurado. Autentique-se com Google.'
-        });
+        denyUniform();
         return;
       }
 
@@ -739,19 +848,20 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             action: 'BLOCKED_PIN_ATTEMPT',
             targetResource: `pnap/users/${uid}/pin`,
             details: `Tentativa falhada de desbloqueio por PIN (${nextFailed}/${PIN_MAX_FAILED_ATTEMPTS}).`,
-            ipAddress: extractClientIp(req),
+            ipAddress: clientIp,
             jurisdictionStatus: 'BLOCKED_ATTEMPT'
           })
           .catch(() => undefined);
 
-        res.status(shouldLock ? 423 : 401).json({
-          error: shouldLock ? 'PIN_LOCKED' : 'INVALID_PIN',
-          attemptsRemaining: Math.max(0, PIN_MAX_FAILED_ATTEMPTS - nextFailed),
-          ...(lockedUntil ? { lockedUntil } : {}),
-          message: shouldLock
-            ? 'Limite de 5 tentativas excedido. Autentique-se com Google ou aguarde 15 minutos.'
-            : `PIN incorreto. Restam ${Math.max(0, PIN_MAX_FAILED_ATTEMPTS - nextFailed)} tentativa(s).`
-        });
+        if (shouldLock) {
+          res.status(423).json({
+            error: 'PIN_LOCKED',
+            ...(lockedUntil ? { lockedUntil } : {}),
+            message: 'Limite de 5 tentativas excedido. Autentique-se com Google ou aguarde 15 minutos.'
+          });
+          return;
+        }
+        denyUniform();
         return;
       }
 
@@ -778,7 +888,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           action: 'PIN_SESSION_UNLOCKED',
           targetResource: `pnap/users/${uid}/pin`,
           details: `Sessão restaurada via PIN operacional (${clearedSec.pinLength} dígitos).`,
-          ipAddress: extractClientIp(req),
+          ipAddress: clientIp,
           jurisdictionStatus: 'AUTHORIZED'
         })
         .catch(() => undefined);
@@ -1454,6 +1564,54 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     scopeInheritanceMode?: ScopeInheritanceMode;
   }
 
+  function buildOfficerAssignmentUpdate(
+    existing: PnapUser & { security?: UserSecurityRecord },
+    establishment: EstablishmentProfile,
+    raw: OfficerBindingInput
+  ): PnapUser['assignments'] | null {
+    if (existing.assignments.role === 'CENTRAL_ADMIN') return null;
+
+    const targetIds = cleanScopeIdArray(raw.targetIds);
+    const nextAssignments: PnapUser['assignments'] = {
+      ...existing.assignments,
+      assignedProvinceId: establishment.provinceId,
+      assignedEstablishmentId: establishment.establishmentId
+    };
+
+    if (raw.level === 'ESTABLISHMENT') {
+      delete nextAssignments.assignedPavilionIds;
+      delete nextAssignments.assignedBlockIds;
+      delete nextAssignments.assignedCellIds;
+      nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'INHERIT_NEW_CHILDREN';
+    } else if (raw.level === 'PAVILION' && targetIds.length > 0) {
+      nextAssignments.assignedPavilionIds = cleanScopeIdArray([
+        ...(existing.assignments.assignedEstablishmentId === establishment.establishmentId
+          ? existing.assignments.assignedPavilionIds || []
+          : []),
+        ...targetIds
+      ]);
+      nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'EXPLICIT_ONLY';
+    } else if (raw.level === 'BLOCK' && targetIds.length > 0) {
+      nextAssignments.assignedBlockIds = cleanScopeIdArray([
+        ...(existing.assignments.assignedEstablishmentId === establishment.establishmentId
+          ? existing.assignments.assignedBlockIds || []
+          : []),
+        ...targetIds
+      ]);
+      nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'EXPLICIT_ONLY';
+    } else if (raw.level === 'CELL' && targetIds.length > 0) {
+      nextAssignments.assignedCellIds = cleanScopeIdArray([
+        ...(existing.assignments.assignedEstablishmentId === establishment.establishmentId
+          ? existing.assignments.assignedCellIds || []
+          : []),
+        ...targetIds
+      ]);
+      nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'EXPLICIT_ONLY';
+    }
+
+    return nextAssignments;
+  }
+
   async function applyOfficerBindingsForEstablishment(
     db: Firestore,
     actor: PnapUser,
@@ -1469,45 +1627,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       const uSnap = await uRef.get();
       if (!uSnap.exists) continue;
       const existing = uSnap.data() as PnapUser & { security?: UserSecurityRecord };
-      if (existing.assignments.role === 'CENTRAL_ADMIN') continue;
-
-      const targetIds = cleanScopeIdArray(raw.targetIds);
-      const nextAssignments = {
-        ...existing.assignments,
-        assignedProvinceId: establishment.provinceId,
-        assignedEstablishmentId: establishment.establishmentId
-      };
-
-      if (raw.level === 'ESTABLISHMENT') {
-        delete nextAssignments.assignedPavilionIds;
-        delete nextAssignments.assignedBlockIds;
-        delete nextAssignments.assignedCellIds;
-        nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'INHERIT_NEW_CHILDREN';
-      } else if (raw.level === 'PAVILION' && targetIds.length > 0) {
-        nextAssignments.assignedPavilionIds = cleanScopeIdArray([
-          ...(existing.assignments.assignedEstablishmentId === establishment.establishmentId
-            ? existing.assignments.assignedPavilionIds || []
-            : []),
-          ...targetIds
-        ]);
-        nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'EXPLICIT_ONLY';
-      } else if (raw.level === 'BLOCK' && targetIds.length > 0) {
-        nextAssignments.assignedBlockIds = cleanScopeIdArray([
-          ...(existing.assignments.assignedEstablishmentId === establishment.establishmentId
-            ? existing.assignments.assignedBlockIds || []
-            : []),
-          ...targetIds
-        ]);
-        nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'EXPLICIT_ONLY';
-      } else if (raw.level === 'CELL' && targetIds.length > 0) {
-        nextAssignments.assignedCellIds = cleanScopeIdArray([
-          ...(existing.assignments.assignedEstablishmentId === establishment.establishmentId
-            ? existing.assignments.assignedCellIds || []
-            : []),
-          ...targetIds
-        ]);
-        nextAssignments.scopeInheritanceMode = raw.scopeInheritanceMode || 'EXPLICIT_ONLY';
-      }
+      const nextAssignments = buildOfficerAssignmentUpdate(existing, establishment, raw);
+      if (!nextAssignments) continue;
 
       await uRef.set({ assignments: nextAssignments }, { merge: true });
       await deps
@@ -1636,101 +1757,182 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
 
       try {
         const db = deps.getDb();
-        const estRef = db.collection('pnap_establishments').doc(establishmentId);
-        const estSnap = await estRef.get();
-
-        if (!estSnap.exists) {
-          res.status(404).json({
-            error: 'ESTABLISHMENT_NOT_FOUND',
-            message: 'Estabelecimento prisional não encontrado.'
-          });
-          return;
-        }
-
-        const existingEst = estSnap.data() as EstablishmentProfile;
-        if (existingEst.provinceId !== provinceId) {
-          res.status(400).json({
-            error: 'PROVINCE_MISMATCH',
-            message: 'Estabelecimento não pertence à província indicada.'
-          });
-          return;
-        }
-
-        const validation = validateEstablishmentForHomologation(existingEst, decreeNumber);
-        if (!validation.valid) {
-          res.status(400).json({
-            error: 'HOMOLOGATION_VALIDATION_FAILED',
-            message: validation.message
-          });
-          return;
-        }
-
-        const homologated: EstablishmentProfile = {
-          ...validation.normalized,
-          provisioningStatus: 'HOMOLOGATED',
-          homologatedAt: new Date().toISOString(),
-          homologatedBy: `${user.profile.fullName} (${user.profile.rank})`,
-          homologationDecreeNumber: decreeNumber.trim()
-        };
-
-        await estRef.set(homologated);
-        await applyOfficerBindingsForEstablishment(
-          db,
-          user,
-          homologated,
-          req.body?.officerBindings,
-          extractClientIp(req)
+        const clientIp = extractClientIp(req);
+        const bindingsRaw = Array.isArray(req.body?.officerBindings)
+          ? (req.body.officerBindings as OfficerBindingInput[])
+          : [];
+        const uniqueBindingUids = Array.from(
+          new Set(
+            bindingsRaw
+              .map((b) => String(b?.uid || '').trim())
+              .filter(Boolean)
+          )
         );
 
-        // Recalcular estatísticas provinciais a partir de todos os estabelecimentos homologados da província
-        const provEstSnap = await db
-          .collection('pnap_establishments')
-          .where('provinceId', '==', provinceId)
-          .get();
+        const txResult = await db.runTransaction(async (tx) => {
+          const estRef = db.collection('pnap_establishments').doc(establishmentId);
+          const provEstQuery = db
+            .collection('pnap_establishments')
+            .where('provinceId', '==', provinceId);
+          const statsRef = db.collection('pnap_province_stats').doc(provinceId);
+          const officerRefs = uniqueBindingUids.map((uid) =>
+            db.collection('pnap_users').doc(uid)
+          );
 
-        const homologatedList = provEstSnap.docs
-          .map((d) => d.data() as EstablishmentProfile)
-          .filter((e) => e.provisioningStatus === 'HOMOLOGATED');
+          const [estSnap, provEstSnap, prevStatsSnap, ...officerSnaps] = await Promise.all([
+            tx.get(estRef),
+            tx.get(provEstQuery),
+            tx.get(statsRef),
+            ...officerRefs.map((ref) => tx.get(ref))
+          ]);
 
-        const totalCap = homologatedList.reduce((sum, e) => sum + (Number(e.totalCapacity) || 0), 0);
-        const totalActive = homologatedList.reduce(
-          (sum, e) => sum + (Number(e.activeInmatesCount) || 0),
-          0
-        );
+          if (!estSnap.exists) {
+            throw new StateMachineError(
+              404,
+              'ESTABLISHMENT_NOT_FOUND',
+              'Estabelecimento prisional não encontrado.'
+            );
+          }
 
-        const statsRef = db.collection('pnap_province_stats').doc(provinceId);
-        const prevStatsSnap = await statsRef.get();
-        const prevStats = prevStatsSnap.exists
-          ? (prevStatsSnap.data() as ProvinceStatistics)
-          : emptyProvinceStats(provinceId);
+          const existingEst = estSnap.data() as EstablishmentProfile;
+          if (existingEst.provinceId !== provinceId) {
+            throw new StateMachineError(
+              400,
+              'PROVINCE_MISMATCH',
+              'Estabelecimento não pertence à província indicada.'
+            );
+          }
 
-        const updatedStats: ProvinceStatistics = {
-          ...prevStats,
-          establishmentsCount: homologatedList.length,
-          totalCapacity: totalCap,
-          activeInmates: totalActive,
-          availableSpots: Math.max(0, totalCap - totalActive),
-          occupancyRate: totalCap > 0 ? Math.round((totalActive / totalCap) * 100) : 0
-        };
-        await statsRef.set(updatedStats);
+          const validation = validateEstablishmentForHomologation(existingEst, decreeNumber);
+          if (!validation.valid) {
+            throw new StateMachineError(
+              400,
+              'HOMOLOGATION_VALIDATION_FAILED',
+              validation.message
+            );
+          }
 
-        await deps.writeAuditLog({
-          userId: user.uid,
-          userName: user.profile.fullName,
-          userRole: user.assignments.role,
-          userScopeProvince: 'CENTRAL_GLOBAL',
-          action: 'ESTABLISHMENT_HOMOLOGATED',
-          targetResource: `pnap/provinces/${provinceId}/establishments/${establishmentId}`,
-          details: `HOMOLOGAÇÃO OFICIAL: ${homologated.name} (${provinceId.toUpperCase()}) ativado com ${homologated.totalCapacity} vagas. Despacho: ${homologated.homologationDecreeNumber}.`,
-          ipAddress: extractClientIp(req),
-          jurisdictionStatus: 'AUTHORIZED'
+          const nowIso = new Date().toISOString();
+          const homologated: EstablishmentProfile = {
+            ...validation.normalized,
+            provisioningStatus: 'HOMOLOGATED',
+            homologatedAt: nowIso,
+            homologatedBy: `${user.profile.fullName} (${user.profile.rank})`,
+            homologationDecreeNumber: decreeNumber.trim()
+          };
+
+          const officerDocsMap = new Map<string, PnapUser & { security?: UserSecurityRecord }>();
+          officerSnaps.forEach((snap, idx) => {
+            if (snap.exists) {
+              officerDocsMap.set(
+                uniqueBindingUids[idx],
+                snap.data() as PnapUser & { security?: UserSecurityRecord }
+              );
+            }
+          });
+
+          const officerUpdates: Array<{
+            uid: string;
+            assignments: PnapUser['assignments'];
+            level: OfficerBindingInput['level'];
+          }> = [];
+          for (const raw of bindingsRaw) {
+            const targetUid = String(raw?.uid || '').trim();
+            if (!targetUid) continue;
+            const currentOfficer = officerDocsMap.get(targetUid);
+            if (!currentOfficer) continue;
+            const nextAssignments = buildOfficerAssignmentUpdate(
+              currentOfficer,
+              homologated,
+              raw
+            );
+            if (!nextAssignments) continue;
+            officerDocsMap.set(targetUid, { ...currentOfficer, assignments: nextAssignments });
+            officerUpdates.push({ uid: targetUid, assignments: nextAssignments, level: raw.level });
+          }
+
+          const seenEstIds = new Set<string>();
+          const provEstDocs = provEstSnap.docs.map((d) => {
+            const data = d.data() as EstablishmentProfile;
+            seenEstIds.add(data.establishmentId);
+            return data.establishmentId === establishmentId ? homologated : data;
+          });
+          if (!seenEstIds.has(establishmentId)) {
+            provEstDocs.push(homologated);
+          }
+          const homologatedList = provEstDocs.filter(
+            (e) => e.provisioningStatus === 'HOMOLOGATED'
+          );
+
+          const totalCap = homologatedList.reduce(
+            (sum, e) => sum + (Number(e.totalCapacity) || 0),
+            0
+          );
+          const totalActive = homologatedList.reduce(
+            (sum, e) => sum + (Number(e.activeInmatesCount) || 0),
+            0
+          );
+
+          const prevStats = prevStatsSnap.exists
+            ? (prevStatsSnap.data() as ProvinceStatistics)
+            : emptyProvinceStats(provinceId);
+
+          const updatedStats: ProvinceStatistics = {
+            ...prevStats,
+            establishmentsCount: homologatedList.length,
+            totalCapacity: totalCap,
+            activeInmates: totalActive,
+            availableSpots: Math.max(0, totalCap - totalActive),
+            occupancyRate: totalCap > 0 ? Math.round((totalActive / totalCap) * 100) : 0
+          };
+
+          tx.set(estRef, homologated);
+          for (const upd of officerUpdates) {
+            tx.set(
+              db.collection('pnap_users').doc(upd.uid),
+              { assignments: upd.assignments },
+              { merge: true }
+            );
+            const scopeEvtId = `evt-scope-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            tx.set(db.collection('pnap_audit_logs').doc(scopeEvtId), {
+              eventId: scopeEvtId,
+              timestamp: nowIso,
+              userId: user.uid,
+              userName: user.profile.fullName,
+              userRole: user.assignments.role,
+              userScopeProvince: 'CENTRAL_GLOBAL',
+              action: 'ADMIN_USER_SCOPE_BOUND',
+              targetResource: `pnap/users/${upd.uid}`,
+              details: `Vinculação automática (${upd.level}) no estabelecimento ${homologated.name} (${homologated.establishmentId}).`,
+              ipAddress: clientIp,
+              jurisdictionStatus: 'AUTHORIZED'
+            });
+          }
+          tx.set(statsRef, updatedStats);
+
+          const homologEvtId = `evt-hom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          tx.set(db.collection('pnap_audit_logs').doc(homologEvtId), {
+            eventId: homologEvtId,
+            timestamp: nowIso,
+            userId: user.uid,
+            userName: user.profile.fullName,
+            userRole: user.assignments.role,
+            userScopeProvince: 'CENTRAL_GLOBAL',
+            action: 'ESTABLISHMENT_HOMOLOGATED',
+            targetResource: `pnap/provinces/${provinceId}/establishments/${establishmentId}`,
+            details: `HOMOLOGAÇÃO OFICIAL: ${homologated.name} (${provinceId.toUpperCase()}) ativado com ${homologated.totalCapacity} vagas. Despacho: ${homologated.homologationDecreeNumber}.`,
+            ipAddress: clientIp,
+            jurisdictionStatus: 'AUTHORIZED'
+          });
+
+          return { homologated, updatedStats };
         });
 
         res.status(200).json({
           success: true,
-          message: `${homologated.name} homologado em ${provinceId.toUpperCase()} (${homologated.totalCapacity} vagas).`,
-          establishment: homologated,
-          provinceStats: updatedStats
+          message: `${txResult.homologated.name} homologado em ${provinceId.toUpperCase()} (${txResult.homologated.totalCapacity} vagas).`,
+          establishment: txResult.homologated,
+          provinceStats: txResult.updatedStats
         });
       } catch (err) {
         handleServerError(err, res, 'Erro ao homologar estabelecimento.');
@@ -2690,17 +2892,20 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             }
           : canInstructLegalRelease(user, inmate.provinceId, inmate.establishmentId);
 
-      if (!resolvedPerm.allowed) {
+      if (!resolvedPerm.allowed || !isInmateInUserScope(user, inmate)) {
+        const denyReason = resolvedPerm.allowed
+          ? 'Acesso negado: recluso fora da sua sub-unidade (pavilhão/bloco/cela) atribuída.'
+          : resolvedPerm.reason;
         await logBlockedAttempt(
           req,
           user,
           'BLOCKED_INMATE_EXIT_ATTEMPT',
           `pnap/provinces/${inmate.provinceId}/establishments/${inmate.establishmentId}/inmates/${inmateId}`,
-          `Tentativa bloqueada de saída (${modality}) para ${inmate.profile.fullName}: ${resolvedPerm.reason}`
+          `Tentativa bloqueada de saída (${modality}) para ${inmate.profile.fullName}: ${denyReason}`
         );
         res.status(403).json({
           error: 'FORBIDDEN',
-          message: `Acesso Negado: ${resolvedPerm.reason}`
+          message: `Acesso Negado: ${denyReason}`
         });
         return;
       }
@@ -2748,7 +2953,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           : `Saída registada (${modality} ➔ ${result.record?.resultingStatus || result.inmate.custodyState}): ${inmate.profile.fullName}.`,
         ...(result.record ? { record: result.record } : {}),
         ...(result.pendingApproval ? { pendingApproval: true } : {}),
-        inmate: result.inmate,
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
         ...(result.transfer ? { transfer: result.transfer } : {}),
         ...(result.movement ? { movement: result.movement } : {})
       });
@@ -2764,7 +2969,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     async (req: AuthenticatedRequest, res) => {
       const user = req.pnapUser!;
       const releaseId = String(req.params.releaseId || '').trim();
-      const { exitChecklist, delegatedByDirectorRef, chainNextProcess, notes } = req.body || {};
+      const { exitChecklist, delegatedByDirectorRef, chainNextProcess, notes, expectedVersion } =
+        req.body || {};
       try {
         const db = deps.getDb();
         const relSnap = await db.collection('pnap_releases').doc(releaseId).get();
@@ -2779,18 +2985,22 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           rel.establishmentId,
           delegatedByDirectorRef
         );
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && (await isInmateSubUnitAllowedById(db, user, rel.inmateId));
+        if (!perm.allowed || !subUnitOk) {
+          const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_RELEASE_SIGN_ATTEMPT',
             `pnap/releases/${releaseId}/sign-guide`,
-            perm.reason
+            reason
           );
-          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${reason}` });
           return;
         }
 
+        const parsedExpectedVersion =
+          expectedVersion !== undefined ? Number(expectedVersion) : undefined;
         const result = await signAndExecuteReleaseTransactional(
           db,
           { user, ipAddress: extractClientIp(req) },
@@ -2799,14 +3009,15 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             exitChecklist,
             delegatedByDirectorRef,
             chainNextProcess: Boolean(chainNextProcess),
-            notes
+            notes,
+            expectedVersion: parsedExpectedVersion
           }
         );
         res.status(200).json({
           success: true,
           message: `Guia assinada (${result.record.releaseGuideNumber || result.record.workflowStage}): ${result.inmate.profile.fullName}.`,
           record: result.record,
-          inmate: result.inmate,
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
           movement: result.movement
         });
       } catch (err) {
@@ -2832,15 +3043,17 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
         const rel = relSnap.data() as ReleaseRecord;
         const perm = canHomologateEscapeCommunication(user, rel.provinceId, rel.establishmentId);
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && (await isInmateSubUnitAllowedById(db, user, rel.inmateId));
+        if (!perm.allowed || !subUnitOk) {
+          const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_ESCAPE_HOMOLOGATION_ATTEMPT',
             `pnap/releases/${releaseId}/homologate-escape`,
-            perm.reason
+            reason
           );
-          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${reason}` });
           return;
         }
 
@@ -2877,15 +3090,17 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
         const rel = relSnap.data() as ReleaseRecord;
         const perm = canAttestDeathMedical(user, rel.provinceId, rel.establishmentId);
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && (await isInmateSubUnitAllowedById(db, user, rel.inmateId));
+        if (!perm.allowed || !subUnitOk) {
+          const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_DEATH_MEDICAL_ATTESTATION',
             `pnap/releases/${releaseId}/death-attestation`,
-            perm.reason
+            reason
           );
-          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${reason}` });
           return;
         }
 
@@ -2922,15 +3137,17 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
         const rel = relSnap.data() as ReleaseRecord;
         const perm = canFinalizeDeathCommunications(user, rel.provinceId, rel.establishmentId);
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && (await isInmateSubUnitAllowedById(db, user, rel.inmateId));
+        if (!perm.allowed || !subUnitOk) {
+          const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_DEATH_COMMUNICATIONS_FINALIZATION',
             `pnap/releases/${releaseId}/death-communications`,
-            perm.reason
+            reason
           );
-          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${reason}` });
           return;
         }
 
@@ -2944,7 +3161,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           success: true,
           message: `Óbito encerrado com ofícios judiciais e auto de espólio para ${result.inmate.profile.fullName}.`,
           record: result.record,
-          inmate: result.inmate,
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
           movement: result.movement
         });
       } catch (err) {
@@ -2991,7 +3208,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
 
         const targetInmate = inmateSnap.data() as Inmate;
-        if (!canManagePenalControl(user, targetInmate.provinceId, targetInmate.establishmentId)) {
+        if (
+          !canManagePenalControl(
+            user,
+            targetInmate.provinceId,
+            targetInmate.establishmentId,
+            extractInmateSubUnit(targetInmate)
+          )
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -3037,7 +3261,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           success: true,
           message: `Ficha Única atualizada: ${result.inmate.profile.fullName} convertido para CONDENADO.`,
           record: result.transition,
-          inmate: result.inmate
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
         });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar transição penal.');
@@ -3075,8 +3299,13 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         const inmate = inmateSnap.data() as Inmate;
         const canInspect =
           user.assignments.role === 'AUDITOR_INSPECTOR'
-            ? canOperateProvince(user, inmate.provinceId)
-            : canOperateEstablishment(user, inmate.provinceId, inmate.establishmentId);
+            ? isInmateInUserScope(user, inmate)
+            : canOperateEstablishment(
+                user,
+                inmate.provinceId,
+                inmate.establishmentId,
+                extractInmateSubUnit(inmate)
+              );
 
         if (!canInspect) {
           await logBlockedAttempt(
@@ -3117,7 +3346,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canManagePenalControl(
+            user,
+            inmate.provinceId,
+            inmate.establishmentId,
+            extractInmateSubUnit(inmate)
+          )
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -3137,7 +3373,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           inmateId,
           { ...(req.body || {}), expectedVersion }
         );
-        res.status(201).json({ success: true, ...result });
+        res.status(201).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao vincular processo judicial.');
       }
@@ -3159,7 +3395,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canManagePenalControl(
+            user,
+            inmate.provinceId,
+            inmate.establishmentId,
+            extractInmateSubUnit(inmate)
+          )
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -3184,7 +3427,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             expectedVersion
           }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao extinguir processo judicial.');
       }
@@ -3206,7 +3449,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canManagePenalControl(
+            user,
+            inmate.provinceId,
+            inmate.establishmentId,
+            extractInmateSubUnit(inmate)
+          )
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -3227,7 +3477,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           processId,
           { ...(req.body || {}), expectedVersion }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao atualizar marco processual de prisão preventiva.');
       }
@@ -3249,7 +3499,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canManagePenalControl(
+            user,
+            inmate.provinceId,
+            inmate.establishmentId,
+            extractInmateSubUnit(inmate)
+          )
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -3270,7 +3527,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           processId,
           { ...(req.body || {}), expectedVersion }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao ajustar liquidação da pena.');
       }
@@ -3291,7 +3548,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canManagePenalControl(
+            user,
+            inmate.provinceId,
+            inmate.establishmentId,
+            extractInmateSubUnit(inmate)
+          )
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -3311,7 +3575,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           inmateId,
           { ...(req.body || {}), expectedVersion }
         );
-        res.status(201).json({ success: true, ...result });
+        res.status(201).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar cúmulo jurídico.');
       }
@@ -3393,7 +3657,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canManagePenalControl(
+            user,
+            inmate.provinceId,
+            inmate.establishmentId,
+            extractInmateSubUnit(inmate)
+          )
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -3413,7 +3684,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           processId,
           { ...(req.body || {}), expectedVersion }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar decisão judicial no processo.');
       }
@@ -3436,7 +3707,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           processId,
           req.body || {}
         );
-        res.status(201).json({ success: true, ...result });
+        res.status(201).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao emitir comunicação judicial.');
       }
@@ -3470,7 +3741,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           commId,
           { ...(req.body || {}), expectedVersion }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao atualizar protocolo da comunicação judicial.');
       }
@@ -3536,15 +3807,17 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       }
       const inmate = inmateSnap.data() as Inmate;
       const perm = canInitiateTransferRequest(user, inmate.provinceId, inmate.establishmentId);
-      if (!perm.allowed) {
+      const subUnitOk = perm.allowed && isInmateInUserScope(user, inmate);
+      if (!perm.allowed || !subUnitOk) {
+        const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
         await logBlockedAttempt(
           req,
           user,
           'BLOCKED_PHYSICAL_TRANSFER_ATTEMPT',
           `pnap/transfers/${inmateId}`,
-          perm.reason
+          reason
         );
-        res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+        res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${reason}` });
         return;
       }
 
@@ -3569,7 +3842,11 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
       );
 
-      res.status(201).json({ success: true, record: result.transfer, ...result });
+      res.status(201).json({
+        success: true,
+        record: result.transfer,
+        ...redactResultPayload(result, user.assignments.role)
+      });
     } catch (err) {
       handleServerError(err, res, 'Erro ao registar pedido de transferência.');
     }
@@ -3591,15 +3868,17 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
         const transfer = trfSnap.data() as TransferRecord;
         const perm = canApproveTransfer(user, transfer);
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && (await isInmateSubUnitAllowedById(db, user, transfer.inmateId));
+        if (!perm.allowed || !subUnitOk) {
+          const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_TRANSFER_APPROVAL',
             `pnap/transfers/${transferId}/approve`,
-            perm.reason
+            reason
           );
-          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${reason}` });
           return;
         }
 
@@ -3614,7 +3893,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             rejectedReason: req.body?.rejectedReason
           }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao homologar transferência.');
       }
@@ -3637,15 +3916,17 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
         const transfer = trfSnap.data() as TransferRecord;
         const perm = canIssueMarchingOrder(user, transfer);
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && (await isInmateSubUnitAllowedById(db, user, transfer.inmateId));
+        if (!perm.allowed || !subUnitOk) {
+          const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_GUIA_MARCHA_EMISSION',
             `pnap/transfers/${transferId}/marching-order`,
-            perm.reason
+            reason
           );
-          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${reason}` });
           return;
         }
 
@@ -3659,7 +3940,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             originCheckout: req.body?.originCheckout
           }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao emitir Guia de Marcha.');
       }
@@ -3682,15 +3963,17 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         }
         const transfer = trfSnap.data() as TransferRecord;
         const perm = canRegisterPhysicalTransferExit(user, transfer);
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && (await isInmateSubUnitAllowedById(db, user, transfer.inmateId));
+        if (!perm.allowed || !subUnitOk) {
+          const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_TRANSFER_PHYSICAL_EXIT',
             `pnap/transfers/${transferId}/physical-exit`,
-            perm.reason
+            reason
           );
-          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${reason}` });
           return;
         }
 
@@ -3707,7 +3990,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             expectedVersion
           }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar saída física na Portaria.');
       }
@@ -3754,7 +4037,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             actionsTaken: String(req.body?.actionsTaken || '')
           }
         );
-        res.status(201).json({ success: true, ...result });
+        res.status(201).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar Auto de Notícia de percurso.');
       }
@@ -3775,7 +4058,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canManagePenalControl(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canManagePenalControl(
+            user,
+            inmate.provinceId,
+            inmate.establishmentId,
+            extractInmateSubUnit(inmate)
+          )
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -3813,7 +4103,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           }
         );
 
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao despachar transferência na origem.');
       }
@@ -3868,7 +4158,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           }
         );
 
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao recepcionar recluso transferido no destino.');
       }
@@ -3930,7 +4220,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             expectedVersion
           }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar recaptura.');
       }
@@ -3957,17 +4247,19 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           inmate.provinceId,
           inmate.establishmentId
         );
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && isInmateInUserScope(user, inmate);
+        if (!perm.allowed || !subUnitOk) {
+          const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_PASS_OVERDUE_FLAG',
             `pnap/inmates/${inmateId}/extrapenal-pass/overdue`,
-            `Tentativa bloqueada de marcar não regresso de passe extrapenal: ${perm.reason}`
+            `Tentativa bloqueada de marcar não regresso de passe extrapenal: ${reason}`
           );
           res.status(403).json({
             error: 'FORBIDDEN',
-            message: perm.reason
+            message: reason
           });
           return;
         }
@@ -3983,7 +4275,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             expectedVersion
           }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar não regresso de passe extrapenal.');
       }
@@ -4019,17 +4311,19 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           inmate.provinceId,
           inmate.establishmentId
         );
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && isInmateInUserScope(user, inmate);
+        if (!perm.allowed || !subUnitOk) {
+          const reason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_EXIT_LICENSE_DIRECTOR_DECISION',
             `pnap/inmates/${inmateId}/extrapenal-pass/approve-pending`,
-            `Tentativa bloqueada de despacho de licença de saída: ${perm.reason}`
+            `Tentativa bloqueada de despacho de licença de saída: ${reason}`
           );
           res.status(403).json({
             error: 'FORBIDDEN',
-            message: perm.reason
+            message: reason
           });
           return;
         }
@@ -4052,7 +4346,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             decision === 'APPROVE'
               ? `Licença de saída despachada pelo Diretor para ${result.inmate.profile.fullName}.`
               : `Pedido de licença rejeitado para ${result.inmate.profile.fullName}.`,
-          ...result
+          ...redactResultPayload(result, user.assignments.role)
         });
       } catch (err) {
         handleServerError(err, res, 'Erro ao despachar pedido de licença de saída.');
@@ -4089,17 +4383,19 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           inmate.provinceId,
           inmate.establishmentId
         );
-        if (!perm.allowed) {
+        const subUnitOk = perm.allowed && isInmateInUserScope(user, inmate);
+        if (!perm.allowed || !subUnitOk) {
+          const denyReason = perm.allowed ? 'Recluso fora da sub-unidade atribuída.' : perm.reason;
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_EXIT_LICENSE_REVOCATION',
             `pnap/inmates/${inmateId}/extrapenal-pass/revoke-to-escape`,
-            `Tentativa bloqueada de revogar licença para evasão: ${perm.reason}`
+            `Tentativa bloqueada de revogar licença para evasão: ${denyReason}`
           );
           res.status(403).json({
             error: 'FORBIDDEN',
-            message: perm.reason
+            message: denyReason
           });
           return;
         }
@@ -4121,7 +4417,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         res.status(200).json({
           success: true,
           message: `Licença revogada e convertida em EVASÃO (Art. 76.º) · Mandado ${result.record.escapeData?.captureWarrantBulletinNumber || result.record.alvaraNumber}.`,
-          ...result
+          ...redactResultPayload(result, user.assignments.role)
         });
       } catch (err) {
         handleServerError(err, res, 'Erro ao converter licença em evasão.');
@@ -4272,7 +4568,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             expectedVersion
           }
         );
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar regresso/captura de passe extrapenal.');
       }
@@ -4296,8 +4592,13 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         const inmate = inmateSnap.data() as Inmate;
         const canRead =
           user.assignments.role === 'AUDITOR_INSPECTOR'
-            ? canOperateProvince(user, inmate.provinceId)
-            : canOperateEstablishment(user, inmate.provinceId, inmate.establishmentId);
+            ? isInmateInUserScope(user, inmate)
+            : canOperateEstablishment(
+                user,
+                inmate.provinceId,
+                inmate.establishmentId,
+                extractInmateSubUnit(inmate)
+              );
 
         if (!canRead) {
           res.status(403).json({ error: 'FORBIDDEN', message: 'Sem jurisdição territorial.' });
@@ -4332,7 +4633,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
-        if (!canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId)) {
+        if (
+          !canRegisterPhysicalMovement(
+            user,
+            inmate.provinceId,
+            inmate.establishmentId,
+            extractInmateSubUnit(inmate)
+          )
+        ) {
           await logBlockedAttempt(
             req,
             user,
@@ -4363,7 +4671,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           }
         );
 
-        res.status(200).json({ success: true, ...result });
+        res.status(200).json({ success: true, ...redactResultPayload(result, user.assignments.role) });
       } catch (err) {
         handleServerError(err, res, 'Erro ao registar movimentação temporária.');
       }
@@ -4515,10 +4823,11 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
+        const subUnit = extractInmateSubUnit(inmate);
         const authorizedBase =
-          canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId) ||
-          canManageRehabilitation(user, inmate.provinceId, inmate.establishmentId) ||
-          canManagePenalControl(user, inmate.provinceId, inmate.establishmentId);
+          canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId, subUnit) ||
+          canManageRehabilitation(user, inmate.provinceId, inmate.establishmentId, subUnit) ||
+          canManagePenalControl(user, inmate.provinceId, inmate.establishmentId, subUnit);
 
         if (!authorizedBase) {
           await logBlockedAttempt(
@@ -5342,40 +5651,99 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       return;
     }
 
-    if (
-      provinceIdRaw &&
-      isValidProvinceId(provinceIdRaw) &&
-      !canOperateProvince(user, provinceIdRaw)
-    ) {
-      await logBlockedAttempt(
-        req,
-        user,
-        'BLOCKED_AGENDA_ACK',
-        `pnap/agenda/${eventId}`,
-        `Tentativa de confirmação fora da jurisdição provincial (${provinceIdRaw}).`
-      );
-      res.status(403).json({
-        error: 'FORBIDDEN',
-        message: 'Sem permissão para confirmar eventos fora da sua província.'
-      });
-      return;
-    }
-
-    if (
-      establishmentIdRaw &&
-      provinceIdRaw &&
-      isValidProvinceId(provinceIdRaw) &&
-      !canOperateEstablishment(user, provinceIdRaw, establishmentIdRaw)
-    ) {
-      res.status(403).json({
-        error: 'FORBIDDEN',
-        message: 'Sem permissão para confirmar eventos fora do seu estabelecimento.'
-      });
-      return;
-    }
-
     try {
       const db = deps.getDb();
+      let resolvedProvinceId: ProvinceId | '' = isValidProvinceId(provinceIdRaw)
+        ? (provinceIdRaw as ProvinceId)
+        : '';
+      let resolvedEstablishmentId = establishmentIdRaw;
+      let resolvedSubUnit: { pavilionId?: string; blockId?: string; cellId?: string } | undefined;
+
+      if (furId) {
+        const inmateSnap = await db.collection('pnap_inmates').doc(furId).get();
+        if (!inmateSnap.exists) {
+          res.status(404).json({
+            error: 'INMATE_NOT_FOUND',
+            message: 'FUR associada ao evento não encontrada.'
+          });
+          return;
+        }
+        const inmate = inmateSnap.data() as Inmate;
+        if (
+          (provinceIdRaw && provinceIdRaw !== inmate.provinceId) ||
+          (establishmentIdRaw && establishmentIdRaw !== inmate.establishmentId)
+        ) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_AGENDA_ACK',
+            `pnap/agenda/${eventId}`,
+            `Incompatibilidade territorial entre payload (${provinceIdRaw}/${establishmentIdRaw}) e FUR (${inmate.provinceId}/${inmate.establishmentId}).`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Incompatibilidade territorial entre o evento e a FUR associada.'
+          });
+          return;
+        }
+        resolvedProvinceId = inmate.provinceId;
+        resolvedEstablishmentId = inmate.establishmentId;
+        resolvedSubUnit = extractInmateSubUnit(inmate);
+      } else if (!resolvedProvinceId || !resolvedEstablishmentId) {
+        res.status(400).json({
+          error: 'INVALID_TERRITORIAL_SCOPE',
+          message: 'Província e estabelecimento válidos são obrigatórios para confirmar eventos operacionais.'
+        });
+        return;
+      }
+
+      if (sourceModule === 'SAUDE') {
+        if (
+          !canAccessClinicalRecords(
+            user,
+            resolvedProvinceId as ProvinceId,
+            resolvedEstablishmentId,
+            resolvedSubUnit
+          )
+        ) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_AGENDA_ACK',
+            `pnap/agenda/${eventId}`,
+            `Tentativa não autorizada de confirmação de evento clínico SAUDE (${resolvedProvinceId}/${resolvedEstablishmentId}).`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Apenas HEALTH_SPECIALIST da unidade pode confirmar eventos clínicos na Agenda.'
+          });
+          return;
+        }
+      } else {
+        if (
+          user.assignments.role === 'HEALTH_SPECIALIST' ||
+          !canOperateEstablishment(
+            user,
+            resolvedProvinceId as ProvinceId,
+            resolvedEstablishmentId,
+            resolvedSubUnit
+          )
+        ) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_AGENDA_ACK',
+            `pnap/agenda/${eventId}`,
+            `Tentativa bloqueada de confirmação na Agenda [${sourceModule}] para ${resolvedProvinceId}/${resolvedEstablishmentId}.`
+          );
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Sem permissão ou escopo territorial para confirmar este evento operacional.'
+          });
+          return;
+        }
+      }
+
       const nowIso = new Date().toISOString();
       const ackBy: OperationalEventAck = {
         userId: user.uid,
@@ -5387,6 +5755,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         eventId,
         sourceModule,
         sourceRecordId,
+        provinceId: resolvedProvinceId,
+        establishmentId: resolvedEstablishmentId,
         ...(furId ? { furId } : {}),
         ackBy,
         updatedAt: nowIso
@@ -5399,7 +5769,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         userScopeProvince: user.assignments.assignedProvinceId,
         action: 'AGENDA_ALERT_ACK',
         targetResource: `pnap/agenda/${safeDocId}`,
-        details: `Ciência confirmada [${sourceModule}/${sourceRecordId}${furId ? `/FUR:${furId}` : ''}]: ${ackBy.actionNote}`,
+        details: `Ciência confirmada [${sourceModule}/${sourceRecordId} · ${resolvedProvinceId.toUpperCase()}/${resolvedEstablishmentId}${furId ? `/FUR:${furId}` : ''}]: ${ackBy.actionNote}`,
         ipAddress: extractClientIp(req),
         jurisdictionStatus: 'AUTHORIZED'
       });
@@ -6283,7 +6653,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         success: true,
         ...(result.idempotentReplay ? { idempotentReplay: true } : {}),
         plan: result.plan,
-        inmate: result.inmate,
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
         ...(result.admission
           ? { admission: redactAdmissionForViewer(result.admission, user.assignments.role) }
           : {})
@@ -6315,7 +6685,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         success: true,
         ...(result.idempotentReplay ? { idempotentReplay: true } : {}),
         education: result.education,
-        inmate: result.inmate
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
       });
     } catch (err) {
       if (err instanceof StateMachineError && err.statusCode === 403) {
@@ -6344,7 +6714,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         success: true,
         ...(result.idempotentReplay ? { idempotentReplay: true } : {}),
         work: result.work,
-        inmate: result.inmate
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
       });
     } catch (err) {
       if (err instanceof StateMachineError && (err.statusCode === 403 || err.statusCode === 422)) {
@@ -6373,7 +6743,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         success: true,
         ...(result.idempotentReplay ? { idempotentReplay: true } : {}),
         opinion: result.opinion,
-        inmate: result.inmate
+        inmate: redactInmateClinicalData(result.inmate, user.assignments.role)
       });
     } catch (err) {
       if (err instanceof StateMachineError && err.statusCode === 403) {
@@ -6405,10 +6775,11 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const inmate = inmateSnap.data() as Inmate;
+        const subUnit = extractInmateSubUnit(inmate);
         const authorized =
           source === 'VISITA'
-            ? canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId)
-            : canManagePenalControl(user, inmate.provinceId, inmate.establishmentId);
+            ? canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId, subUnit)
+            : canManagePenalControl(user, inmate.provinceId, inmate.establishmentId, subUnit);
 
         if (!authorized) {
           await logBlockedAttempt(
@@ -6576,13 +6947,15 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const proc = caseSnap.data() as ProcessoDisciplinar;
-        if (!canManagePenalControl(user, proc.provinceId, proc.estabelecimentoId)) {
+        const baseOk = canManagePenalControl(user, proc.provinceId, proc.estabelecimentoId);
+        const subUnitOk = baseOk && (await isInmateSubUnitAllowedById(db, user, proc.furId));
+        if (!baseOk || !subUnitOk) {
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_DISCIPLINARY_INSTRUCT',
             `pnap/disciplinary/${caseId}`,
-            'Tentativa não autorizada de instrução disciplinar.'
+            baseOk ? 'Recluso fora da sub-unidade atribuída.' : 'Tentativa não autorizada de instrução disciplinar.'
           );
           res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência de instrução nesta unidade.' });
           return;
@@ -6615,13 +6988,17 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const proc = caseSnap.data() as ProcessoDisciplinar;
-        if (!canDecideDisciplinaryProcess(user, proc.provinceId, proc.estabelecimentoId)) {
+        const baseOk = canDecideDisciplinaryProcess(user, proc.provinceId, proc.estabelecimentoId);
+        const subUnitOk = baseOk && (await isInmateSubUnitAllowedById(db, user, proc.furId));
+        if (!baseOk || !subUnitOk) {
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_DISCIPLINARY_DECIDE',
             `pnap/disciplinary/${caseId}`,
-            `Perfil ${user.assignments.role} impedido de proferir decisão disciplinar (exclusivo Direção/Comando).`
+            baseOk
+              ? 'Recluso fora da sub-unidade atribuída.'
+              : `Perfil ${user.assignments.role} impedido de proferir decisão disciplinar (exclusivo Direção/Comando).`
           );
           res.status(403).json({
             error: 'FORBIDDEN',
@@ -6662,18 +7039,19 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const proc = caseSnap.data() as ProcessoDisciplinar;
-        const authorized =
+        const baseOk =
           action === 'DECIDIR'
             ? canDecideDisciplinaryProcess(user, proc.provinceId, proc.estabelecimentoId)
             : canManagePenalControl(user, proc.provinceId, proc.estabelecimentoId);
+        const subUnitOk = baseOk && (await isInmateSubUnitAllowedById(db, user, proc.furId));
 
-        if (!authorized) {
+        if (!baseOk || !subUnitOk) {
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_DISCIPLINARY_APPEAL',
             `pnap/disciplinary/${caseId}`,
-            `Tentativa não autorizada de ${action} recurso disciplinar.`
+            baseOk ? 'Recluso fora da sub-unidade atribuída.' : `Tentativa não autorizada de ${action} recurso disciplinar.`
           );
           res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência para tramitar recurso.' });
           return;
@@ -6710,13 +7088,15 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const proc = caseSnap.data() as ProcessoDisciplinar;
-        if (!canManagePenalControl(user, proc.provinceId, proc.estabelecimentoId)) {
+        const baseOk = canManagePenalControl(user, proc.provinceId, proc.estabelecimentoId);
+        const subUnitOk = baseOk && (await isInmateSubUnitAllowedById(db, user, proc.furId));
+        if (!baseOk || !subUnitOk) {
           await logBlockedAttempt(
             req,
             user,
             'BLOCKED_DISCIPLINARY_START',
             `pnap/disciplinary/${caseId}`,
-            'Tentativa não autorizada de iniciar execução de sanção disciplinar.'
+            baseOk ? 'Recluso fora da sub-unidade atribuída.' : 'Tentativa não autorizada de iniciar execução de sanção disciplinar.'
           );
           res.status(403).json({ error: 'FORBIDDEN', message: 'Sem competência para executar sanção.' });
           return;
@@ -6754,7 +7134,9 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           return;
         }
         const proc = caseSnap.data() as ProcessoDisciplinar;
-        if (!canManagePenalControl(user, proc.provinceId, proc.estabelecimentoId)) {
+        const baseOk = canManagePenalControl(user, proc.provinceId, proc.estabelecimentoId);
+        const subUnitOk = baseOk && (await isInmateSubUnitAllowedById(db, user, proc.furId));
+        if (!baseOk || !subUnitOk) {
           await logBlockedAttempt(
             req,
             user,
@@ -6928,7 +7310,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         return;
       }
       const inmate = inmateSnap.data() as Inmate;
-      if (!canRegisterPhysicalMovement(user, inmate.provinceId, inmate.establishmentId)) {
+      if (
+        !canRegisterPhysicalMovement(
+          user,
+          inmate.provinceId,
+          inmate.establishmentId,
+          extractInmateSubUnit(inmate)
+        )
+      ) {
         await logBlockedAttempt(
           req,
           user,
@@ -7004,7 +7393,12 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       }
 
       if (
-        !canManagePenalControl(user, scopeInmate.provinceId, scopeInmate.establishmentId)
+        !canManagePenalControl(
+          user,
+          scopeInmate.provinceId,
+          scopeInmate.establishmentId,
+          extractInmateSubUnit(scopeInmate)
+        )
       ) {
         await logBlockedAttempt(
           req,
@@ -7092,7 +7486,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         return;
       }
 
-      if (!canRegisterPhysicalMovement(user, scopeInmate.provinceId, scopeInmate.establishmentId)) {
+      if (
+        !canRegisterPhysicalMovement(
+          user,
+          scopeInmate.provinceId,
+          scopeInmate.establishmentId,
+          extractInmateSubUnit(scopeInmate)
+        )
+      ) {
         await logBlockedAttempt(
           req,
           user,
@@ -7177,7 +7578,14 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         return;
       }
 
-      if (!canRegisterPhysicalMovement(user, scopeInmate.provinceId, scopeInmate.establishmentId)) {
+      if (
+        !canRegisterPhysicalMovement(
+          user,
+          scopeInmate.provinceId,
+          scopeInmate.establishmentId,
+          extractInmateSubUnit(scopeInmate)
+        )
+      ) {
         await logBlockedAttempt(
           req,
           user,

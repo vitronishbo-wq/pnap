@@ -226,6 +226,28 @@ service cloud.firestore {
         (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
     }
 
+    function isValidAgendaAck(data) {
+      return data.keys().hasAll([
+          'eventId', 'sourceModule', 'sourceRecordId', 'provinceId', 'establishmentId', 'ackBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'eventId', 'sourceModule', 'sourceRecordId', 'furId', 'provinceId', 'establishmentId', 'ackBy', 'updatedAt'
+        ]) &&
+        data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 200 &&
+        data.sourceModule in ['MOVIMENTACAO', 'CONTROLO_PENAL', 'SAUDE', 'VISITAS', 'DISCIPLINA'] &&
+        data.sourceRecordId is string && data.sourceRecordId.size() >= 1 && data.sourceRecordId.size() <= 200 &&
+        (!('furId' in data) || isValidId(data.furId)) &&
+        isValidProvince(data.provinceId) &&
+        isValidId(data.establishmentId) &&
+        data.ackBy is map &&
+        data.ackBy.keys().hasAll(['userId', 'at', 'actionNote']) &&
+        data.ackBy.keys().hasOnly(['userId', 'at', 'actionNote']) &&
+        isValidId(data.ackBy.userId) &&
+        data.ackBy.at is string && data.ackBy.at.size() <= 64 &&
+        data.ackBy.actionNote is string && data.ackBy.actionNote.size() >= 1 && data.ackBy.actionNote.size() <= 300 &&
+        data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
     // 4. Connection Probe Path (Zero PII, Read-Only Get)
     match /test/connection {
       allow get: if true;
@@ -263,7 +285,7 @@ service cloud.firestore {
     // 7. Provincial Statistics (RDPA 2024)
     match /pnap_province_stats/{provinceId} {
       allow get: if isValidProvince(provinceId) && (isAdmin() || isGlobalAuditor() || (isActivePnapUser() && getUserProvince() == provinceId));
-      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && resource.data.provinceId == getUserProvince());
+      allow list: if isAdmin() || isGlobalAuditor() || (isActivePnapUser() && isValidProvince(provinceId) && getUserProvince() == provinceId);
       allow create: if isValidProvince(provinceId) && isAdmin() && isValidProvinceStats(incoming());
       allow update: if isValidProvince(provinceId) && isAdmin() && isValidProvinceStats(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
@@ -294,8 +316,20 @@ service cloud.firestore {
 
     // 9. Single National Identity Locks (Melhoria 1 — Strictly Backend Admin SDK Controlled)
     match /pnap_identity_locks/{lockKey} {
-      allow get: if isValidId(lockKey) && (isAdmin() || isActivePnapUser());
-      allow list: if isAdmin();
+      allow get: if isValidId(lockKey) && (
+        isAdmin() || isGlobalAuditor() || (
+          isActivePnapUser() &&
+          getUserRole() in ['PROVINCIAL_COMMAND', 'ESTABLISHMENT_DIRECTOR', 'OPERATIONAL_OFFICER', 'PENAL_CONTROL'] &&
+          existing().inmateId is string &&
+          isValidId(existing().inmateId) &&
+          exists(/databases/$(database)/documents/pnap_inmates/$(existing().inmateId)) &&
+          matchesUnitScope(
+            get(/databases/$(database)/documents/pnap_inmates/$(existing().inmateId)).data.provinceId,
+            get(/databases/$(database)/documents/pnap_inmates/$(existing().inmateId)).data.establishmentId
+          )
+        )
+      );
+      allow list: if isAdmin() || isGlobalAuditor();
       allow create, update, delete: if false;
     }
 
@@ -371,15 +405,17 @@ service cloud.firestore {
       }
     }
 
-    // 11. National Inmate Index (Federated Read for Non-Clinical Operators, Backend-Controlled Writes)
+    // 11. National Inmate Index (Unit-Scoped Read for Non-Clinical Operators, Backend-Controlled Writes)
     match /pnap_national_inmate_index/{inmateId} {
       allow get: if isValidId(inmateId) && (
-        isAdmin() || (isActivePnapUser() && getUserRole() != 'HEALTH_SPECIALIST')
+        isAdmin() || isGlobalAuditor() || (
+          getUserRole() != 'HEALTH_SPECIALIST' &&
+          matchesUnitScope(existing().provinceId, existing().establishmentId)
+        )
       );
-      allow list: if isAdmin() || (
-        isActivePnapUser() &&
+      allow list: if isAdmin() || isGlobalAuditor() || (
         getUserRole() != 'HEALTH_SPECIALIST' &&
-        resource.data.provinceId is string
+        matchesUnitScope(resource.data.provinceId, resource.data.establishmentId)
       );
       allow create, update, delete: if false;
     }
@@ -633,6 +669,53 @@ service cloud.firestore {
         matchesUnitScope(resource.data.provinceId, resource.data.establishmentId)
       );
       allow create, update, delete: if false;
+    }
+
+    // 33. Operational Agenda Acknowledgments (Unit-Scoped + Clinical Isolation + Audit Immutability)
+    match /pnap_agenda_acks/{ackId} {
+      allow get: if isValidId(ackId) && (
+        isAdmin() || isGlobalAuditor() || (
+          existing().sourceModule == 'SAUDE'
+            ? (isHealthSpecialist() && matchesHealthScope(existing().provinceId, existing().establishmentId))
+            : (getUserRole() != 'HEALTH_SPECIALIST' && matchesUnitScope(existing().provinceId, existing().establishmentId))
+        )
+      );
+      allow list: if isAdmin() || isGlobalAuditor() || (
+        resource.data.sourceModule == 'SAUDE'
+          ? (isHealthSpecialist() && matchesHealthScope(resource.data.provinceId, resource.data.establishmentId))
+          : (getUserRole() != 'HEALTH_SPECIALIST' && matchesUnitScope(resource.data.provinceId, resource.data.establishmentId))
+      );
+      allow create: if isValidId(ackId) &&
+        isActivePnapUser() &&
+        getUserRole() != 'AUDITOR_INSPECTOR' &&
+        isValidAgendaAck(incoming()) &&
+        incoming().ackBy.userId == request.auth.uid && (
+          isAdmin() || (
+            incoming().sourceModule == 'SAUDE'
+              ? (isHealthSpecialist() && matchesHealthScope(incoming().provinceId, incoming().establishmentId))
+              : (getUserRole() != 'HEALTH_SPECIALIST' && matchesUnitScope(incoming().provinceId, incoming().establishmentId))
+          )
+        );
+      allow update: if isValidId(ackId) &&
+        isActivePnapUser() &&
+        getUserRole() != 'AUDITOR_INSPECTOR' &&
+        isValidAgendaAck(incoming()) &&
+        incoming().ackBy.userId == request.auth.uid &&
+        incoming().eventId == existing().eventId &&
+        incoming().sourceModule == existing().sourceModule &&
+        incoming().sourceRecordId == existing().sourceRecordId &&
+        incoming().provinceId == existing().provinceId &&
+        incoming().establishmentId == existing().establishmentId &&
+        ((!('furId' in existing()) && !('furId' in incoming())) ||
+          ('furId' in existing() && 'furId' in incoming() && incoming().furId == existing().furId)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['ackBy', 'updatedAt']) && (
+          isAdmin() || (
+            existing().sourceModule == 'SAUDE'
+              ? (isHealthSpecialist() && matchesHealthScope(existing().provinceId, existing().establishmentId))
+              : (getUserRole() != 'HEALTH_SPECIALIST' && matchesUnitScope(existing().provinceId, existing().establishmentId))
+          )
+        );
+      allow delete: if false;
     }
   }
 }

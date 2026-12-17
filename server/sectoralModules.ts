@@ -4344,8 +4344,12 @@ export async function upsertRehabPlanTransactional(
     }
     const inmate = inmateSnap.data() as Inmate;
     const perm = canManageRehabPlan(actor.user, inmate.provinceId, inmate.establishmentId);
-    if (!perm.allowed) {
-      throw new StateMachineError(403, 'FORBIDDEN_REHAB_PLAN', perm.reason);
+    if (!perm.allowed || !isInmateInUserScope(actor.user, inmate)) {
+      throw new StateMachineError(
+        403,
+        'FORBIDDEN_REHAB_PLAN',
+        perm.allowed ? 'Acesso negado: recluso fora da sua sub-unidade atribuída.' : perm.reason
+      );
     }
 
     const internamentoId = input.internamentoId?.trim() || inmate.admission?.admissionId || `adm-${inmate.inmateId}`;
@@ -4592,8 +4596,12 @@ export async function upsertRehabEducationTransactional(
     }
     const inmate = inmateSnap.data() as Inmate;
     const perm = canManageRehabActivitiesAndOpinions(actor.user, inmate.provinceId, inmate.establishmentId);
-    if (!perm.allowed) {
-      throw new StateMachineError(403, 'FORBIDDEN_REHAB_EDUCATION', perm.reason);
+    if (!perm.allowed || !isInmateInUserScope(actor.user, inmate)) {
+      throw new StateMachineError(
+        403,
+        'FORBIDDEN_REHAB_EDUCATION',
+        perm.allowed ? 'Acesso negado: recluso fora da sua sub-unidade atribuída.' : perm.reason
+      );
     }
 
     let existing: MatriculaEnsinoFormacao | undefined;
@@ -4747,8 +4755,12 @@ export async function upsertRehabWorkTransactional(
     }
     const inmate = inmateSnap.data() as Inmate;
     const perm = canManageRehabActivitiesAndOpinions(actor.user, inmate.provinceId, inmate.establishmentId);
-    if (!perm.allowed) {
-      throw new StateMachineError(403, 'FORBIDDEN_REHAB_WORK', perm.reason);
+    if (!perm.allowed || !isInmateInUserScope(actor.user, inmate)) {
+      throw new StateMachineError(
+        403,
+        'FORBIDDEN_REHAB_WORK',
+        perm.allowed ? 'Acesso negado: recluso fora da sua sub-unidade atribuída.' : perm.reason
+      );
     }
 
     let existing: RegistoTrabalhoOficina | undefined;
@@ -4898,8 +4910,12 @@ export async function upsertRehabOpinionTransactional(
     }
     const inmate = inmateSnap.data() as Inmate;
     const perm = canManageRehabActivitiesAndOpinions(actor.user, inmate.provinceId, inmate.establishmentId);
-    if (!perm.allowed) {
-      throw new StateMachineError(403, 'FORBIDDEN_REHAB_OPINION', perm.reason);
+    if (!perm.allowed || !isInmateInUserScope(actor.user, inmate)) {
+      throw new StateMachineError(
+        403,
+        'FORBIDDEN_REHAB_OPINION',
+        perm.allowed ? 'Acesso negado: recluso fora da sua sub-unidade atribuída.' : perm.reason
+      );
     }
 
     let existing: ParecerReabilitacao | undefined;
@@ -5201,7 +5217,13 @@ export async function registerJudicialCommunicationTransactional(
     }
 
     const inmate = inmateSnap.data() as Inmate;
-    if (!canManagePenalControl(actor.user, inmate.provinceId, inmate.establishmentId)) {
+    if (
+      !canManagePenalControl(actor.user, inmate.provinceId, inmate.establishmentId, {
+        pavilionId: inmate.pavilionId,
+        blockId: inmate.blockId,
+        cellId: inmate.cellId
+      })
+    ) {
       throw new StateMachineError(
         403,
         'FORBIDDEN_PENAL_COMMUNICATION',

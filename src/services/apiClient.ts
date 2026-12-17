@@ -722,6 +722,7 @@ export async function signReleaseGuideViaApi(
     delegatedByDirectorRef?: string;
     chainNextProcess?: boolean;
     notes?: string;
+    expectedVersion?: number;
   }
 ) {
   return apiRequest<{

@@ -304,11 +304,13 @@ export const ReleaseWorkflowPanel: React.FC<ReleaseWorkflowPanelProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
+      const targetInmate = allInmates.find((i) => i.inmateId === rel.inmateId);
       const res = await signReleaseGuideViaApi(rel.releaseId, {
         exitChecklist: checklistPayload,
         delegatedByDirectorRef: signDelegationRef.trim() || undefined,
         chainNextProcess: signChainNextProcess,
-        notes: signNotes.trim() || undefined
+        notes: signNotes.trim() || undefined,
+        expectedVersion: targetInmate?.version
       });
       if (res.record) pnapStore.upsertLiveRelease(res.record);
       if (res.inmate) pnapStore.upsertLiveInmate(res.inmate);

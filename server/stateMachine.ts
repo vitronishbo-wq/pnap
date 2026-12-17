@@ -234,6 +234,7 @@ import {
   syncSolicitacaoSaidaWithConductionStatus
 } from '../src/utils/healthWorkflow';
 import { buildNationalIndexItemWithSearch } from './searchEngine';
+import { classifyCrimeForParoleEligibility } from '../src/domain/penalEligibility';
 
 export class StateMachineError extends Error {
   public readonly statusCode: number;
@@ -436,11 +437,24 @@ export function consolidateLegalStatus(
   return { consolidatedLegalStatus: 'DETIDO', activeProcessesCount: active.length };
 }
 
-export function assertExpectedVersion(inmate: Inmate, expectedVersion?: number): number {
+export function assertExpectedVersion(
+  inmate: Inmate,
+  expectedVersion?: number,
+  options?: { required?: boolean }
+): number {
   const currentVersion =
     typeof inmate.version === 'number' && Number.isInteger(inmate.version) && inmate.version >= 1
       ? inmate.version
       : 1;
+
+  if (options?.required && expectedVersion === undefined) {
+    throw new StateMachineError(
+      409,
+      'VERSION_CONFLICT',
+      `Conflito de concorrência otimista: expectedVersion obrigatório para atualizar a Ficha Única (versão atual: ${currentVersion}).`,
+      { currentVersion, expectedVersion }
+    );
+  }
 
   if (expectedVersion !== undefined) {
     if (!Number.isInteger(expectedVersion) || expectedVersion !== currentVersion) {
@@ -652,6 +666,32 @@ function releaseCellInEstablishment(
   );
 }
 
+type NationalInmateIndexRecord = NationalInmateIndexItem & {
+  consolidatedLegalStatus?: LegalStatus;
+};
+
+function isPreventiveCategoryLegalStatus(status?: LegalStatus): boolean {
+  return status === 'DETIDO' || status === 'PREVENTIVO' || status === 'RECORRENTE';
+}
+
+function isConvictedCategoryLegalStatus(status?: LegalStatus): boolean {
+  return status === 'CONDENADO' || status === 'TRANSITO_EM_JULGADO';
+}
+
+function resolveEffectiveLegalStatusForStats(inmate: Inmate): LegalStatus {
+  if (inmate.consolidatedLegalStatus && inmate.consolidatedLegalStatus !== 'EXTINTO') {
+    return inmate.consolidatedLegalStatus;
+  }
+  return inmate.legal?.legalStatus || inmate.consolidatedLegalStatus || 'PREVENTIVO';
+}
+
+function resolveIndexLegacyLegalStatus(inmate: Inmate): Exclude<LegalStatus, 'EXTINTO'> {
+  if (inmate.consolidatedLegalStatus && inmate.consolidatedLegalStatus !== 'EXTINTO') {
+    return inmate.consolidatedLegalStatus;
+  }
+  return inmate.legal?.legalStatus || 'PREVENTIVO';
+}
+
 function buildUpdatedProvinceStatsOnDelta(
   prev: ProvinceStatistics,
   deltaActive: number,
@@ -660,7 +700,8 @@ function buildUpdatedProvinceStatsOnDelta(
 ): ProvinceStatistics {
   const nextActive = Math.max(0, prev.activeInmates + deltaActive);
   const totalCap = prev.totalCapacity;
-  const isPreventive = legalStatus === 'PREVENTIVO' || legalStatus === 'RECORRENTE';
+  const isPreventive = isPreventiveCategoryLegalStatus(legalStatus);
+  const isConvicted = isConvictedCategoryLegalStatus(legalStatus);
 
   return {
     ...prev,
@@ -670,12 +711,91 @@ function buildUpdatedProvinceStatsOnDelta(
     preventiveCount: isPreventive
       ? Math.max(0, prev.preventiveCount + deltaActive)
       : prev.preventiveCount,
-    convictedCount: !isPreventive
+    convictedCount: isConvicted
       ? Math.max(0, prev.convictedCount + deltaActive)
       : prev.convictedCount,
     maleCount: gender === 'M' ? Math.max(0, prev.maleCount + deltaActive) : prev.maleCount,
     femaleCount: gender === 'F' ? Math.max(0, prev.femaleCount + deltaActive) : prev.femaleCount
   };
+}
+
+function buildUpdatedProvinceStatsOnLegalChange(
+  prev: ProvinceStatistics,
+  previousStatus: LegalStatus,
+  nextStatus: LegalStatus
+): ProvinceStatistics | null {
+  const prevIsPreventive = isPreventiveCategoryLegalStatus(previousStatus);
+  const prevIsConvicted = isConvictedCategoryLegalStatus(previousStatus);
+  const nextIsPreventive = isPreventiveCategoryLegalStatus(nextStatus);
+  const nextIsConvicted = isConvictedCategoryLegalStatus(nextStatus);
+
+  if (prevIsPreventive === nextIsPreventive && prevIsConvicted === nextIsConvicted) {
+    return null;
+  }
+
+  const preventiveDelta = (nextIsPreventive ? 1 : 0) - (prevIsPreventive ? 1 : 0);
+  const convictedDelta = (nextIsConvicted ? 1 : 0) - (prevIsConvicted ? 1 : 0);
+
+  return {
+    ...prev,
+    preventiveCount: Math.max(0, prev.preventiveCount + preventiveDelta),
+    convictedCount: Math.max(0, prev.convictedCount + convictedDelta)
+  };
+}
+
+function buildSyncedNationalIndexRecord(
+  existingIdx: NationalInmateIndexRecord,
+  inmate: Inmate,
+  nowIso: string,
+  overrides: Partial<NationalInmateIndexRecord> = {},
+  options: { clearPassDueAt?: boolean } = {}
+): NationalInmateIndexRecord {
+  const resolvedConsolidated: LegalStatus =
+    inmate.consolidatedLegalStatus || inmate.legal?.legalStatus || existingIdx.legalStatus;
+  const resolvedCustodyState = resolveEffectiveCustodyState(inmate);
+  const merged: NationalInmateIndexRecord = {
+    ...existingIdx,
+    legalStatus: resolveIndexLegacyLegalStatus(inmate),
+    consolidatedLegalStatus: resolvedConsolidated,
+    custodyStatus: inmate.currentStatus,
+    custodyState: resolvedCustodyState,
+    ...(typeof inmate.activeProcessesCount === 'number'
+      ? { activeProcessesCount: inmate.activeProcessesCount }
+      : {}),
+    ...(inmate.lastExitModality ? { lastExitModality: inmate.lastExitModality } : {}),
+    ...(typeof inmate.version === 'number' ? { version: inmate.version } : {}),
+    lastUpdated: nowIso,
+    ...overrides
+  };
+  if (options.clearPassDueAt) {
+    delete merged.passDueAt;
+  }
+  merged.searchText = buildIndexSearchText(merged);
+  return merged;
+}
+
+function buildBuiltNationalIndexRecord(
+  inmate: Inmate,
+  estName: string,
+  cellCode: string,
+  nowIso: string
+): NationalInmateIndexRecord {
+  const built = buildNationalIndexItemWithSearch(
+    inmate,
+    estName,
+    cellCode,
+    nowIso
+  ) as NationalInmateIndexRecord;
+  built.legalStatus = resolveIndexLegacyLegalStatus(inmate);
+  built.consolidatedLegalStatus =
+    inmate.consolidatedLegalStatus || inmate.legal?.legalStatus;
+  built.custodyState = resolveEffectiveCustodyState(inmate);
+  built.custodyStatus = inmate.currentStatus;
+  if (typeof inmate.activeProcessesCount === 'number') {
+    built.activeProcessesCount = inmate.activeProcessesCount;
+  }
+  built.searchText = buildIndexSearchText(built);
+  return built;
 }
 
 function isMeaningfulText(val?: string | null): boolean {
@@ -818,13 +938,22 @@ export async function precheckInmateConsultation(
     if (matLockSnap.exists) {
       resolvedInmateId = (matLockSnap.data() as IdentityLock).inmateId;
     } else {
-      const idxByMat = await db
-        .collection('pnap_national_inmate_index')
+      const lockByMatQuery = await db
+        .collection('pnap_identity_locks')
         .where('matricula', '==', matriculaArg)
         .limit(1)
         .get();
-      if (!idxByMat.empty) {
-        resolvedInmateId = (idxByMat.docs[0].data() as NationalInmateIndexItem).inmateId;
+      if (!lockByMatQuery.empty) {
+        resolvedInmateId = (lockByMatQuery.docs[0].data() as IdentityLock).inmateId;
+      } else {
+        const idxByMat = await db
+          .collection('pnap_national_inmate_index')
+          .where('matricula', '==', matriculaArg)
+          .limit(1)
+          .get();
+        if (!idxByMat.empty) {
+          resolvedInmateId = (idxByMat.docs[0].data() as NationalInmateIndexItem).inmateId;
+        }
       }
     }
   }
@@ -1100,7 +1229,10 @@ export async function admitInmateTransactional(
     );
   }
 
-  const initialLockKey = buildIdentityLockKey(payload.profile.biNumber, payload.profile.matricula);
+  const incomingProfile = payload.profile;
+  const trimmedIncomingMatricula = incomingProfile.matricula.trim();
+  const initialLockKey = buildIdentityLockKey(incomingProfile.biNumber, trimmedIncomingMatricula);
+  const provisionalMatLockKey = buildIdentityLockKey('', trimmedIncomingMatricula);
   const explicitReentryInmateId =
     payload.reentry && payload.inmateId?.trim() ? payload.inmateId.trim() : '';
   const requestedInmateId = payload.inmateId?.trim() || `inm-${provinceId}-${Date.now()}`;
@@ -1108,22 +1240,39 @@ export async function admitInmateTransactional(
   return db.runTransaction(async (tx) => {
     const estRef = db.collection('pnap_establishments').doc(establishmentId);
     const lockRefInitial = db.collection('pnap_identity_locks').doc(initialLockKey);
+    const matLockRef =
+      provisionalMatLockKey !== initialLockKey
+        ? db.collection('pnap_identity_locks').doc(provisionalMatLockKey)
+        : null;
+    const lockByMatQuery = db
+      .collection('pnap_identity_locks')
+      .where('matricula', '==', trimmedIncomingMatricula)
+      .limit(1);
     const statsRef = db.collection('pnap_province_stats').doc(provinceId);
     const matriculaQuery = db
       .collection('pnap_national_inmate_index')
-      .where('matricula', '==', payload.profile!.matricula.trim())
+      .where('matricula', '==', trimmedIncomingMatricula)
       .limit(1);
 
-    const [estSnap, lockSnapInitial, statsSnap, matriculaSnap, preloadedInmateSnap] =
-      await Promise.all([
-        tx.get(estRef),
-        tx.get(lockRefInitial),
-        tx.get(statsRef),
-        tx.get(matriculaQuery),
-        explicitReentryInmateId
-          ? tx.get(db.collection('pnap_inmates').doc(explicitReentryInmateId))
-          : Promise.resolve(null)
-      ]);
+    const [
+      estSnap,
+      lockSnapInitial,
+      matLockSnap,
+      lockByMatSnap,
+      statsSnap,
+      matriculaSnap,
+      preloadedInmateSnap
+    ] = await Promise.all([
+      tx.get(estRef),
+      tx.get(lockRefInitial),
+      matLockRef ? tx.get(matLockRef) : Promise.resolve(null),
+      tx.get(lockByMatQuery),
+      tx.get(statsRef),
+      tx.get(matriculaQuery),
+      explicitReentryInmateId
+        ? tx.get(db.collection('pnap_inmates').doc(explicitReentryInmateId))
+        : Promise.resolve(null)
+    ]);
 
     if (!estSnap.exists) {
       throw new StateMachineError(
@@ -1143,8 +1292,7 @@ export async function admitInmateTransactional(
     }
 
     let finalInmateId = requestedInmateId;
-    let finalMatricula = payload.profile!.matricula.trim();
-    let effectiveLockKey = initialLockKey;
+    let finalMatricula = trimmedIncomingMatricula;
     let baseVersion = 1;
     let existingInmate: Inmate | null = null;
 
@@ -1195,8 +1343,38 @@ export async function admitInmateTransactional(
       }
     };
 
+    const existingBiLock = lockSnapInitial.exists
+      ? (lockSnapInitial.data() as IdentityLock)
+      : null;
+    const existingMatLock =
+      matLockSnap && matLockSnap.exists
+        ? (matLockSnap.data() as IdentityLock)
+        : !lockByMatSnap.empty
+        ? (lockByMatSnap.docs[0].data() as IdentityLock)
+        : null;
+
+    if (existingBiLock && existingMatLock && existingBiLock.inmateId !== existingMatLock.inmateId) {
+      throw new StateMachineError(
+        409,
+        'IDENTITY_CONFLICT',
+        `Conflito de unicidade nacional: o B.I. (${incomingProfile.biNumber}) e a Matrícula (${trimmedIncomingMatricula}) apontam para Fichas Únicas distintas.`,
+        {
+          existingInmateId: existingBiLock.inmateId,
+          matricula: existingBiLock.matricula
+        }
+      );
+    }
+
     if (preloadedInmateSnap && preloadedInmateSnap.exists) {
       const candidate = preloadedInmateSnap.data() as Inmate;
+      if (existingBiLock && existingBiLock.inmateId !== candidate.inmateId) {
+        throw new StateMachineError(
+          409,
+          'IDENTITY_CONFLICT',
+          `Número de B.I. (${incomingProfile.biNumber}) já se encontra associado a outra Ficha Única nacional (${existingBiLock.matricula}).`,
+          { existingInmateId: existingBiLock.inmateId, matricula: existingBiLock.matricula }
+        );
+      }
       const candidateCustody = resolveEffectiveCustodyState(candidate);
       assertRestorableCandidateState(
         candidateCustody,
@@ -1207,23 +1385,39 @@ export async function admitInmateTransactional(
       existingInmate = candidate;
       finalInmateId = candidate.inmateId;
       finalMatricula = candidate.profile.matricula;
-      effectiveLockKey =
-        candidate.identityLockKey ||
-        buildIdentityLockKey(candidate.profile.biNumber, candidate.profile.matricula);
       baseVersion = (candidate.version ?? 1) + 1;
-    } else if (lockSnapInitial.exists) {
-      const lock = lockSnapInitial.data() as IdentityLock;
-      assertRestorableCandidateState(lock.activeCustodyState, lock.inmateId, lock.matricula);
+    } else if (existingBiLock) {
+      assertRestorableCandidateState(
+        existingBiLock.activeCustodyState,
+        existingBiLock.inmateId,
+        existingBiLock.matricula
+      );
       if (!payload.reentry) {
         throw new StateMachineError(
           409,
           'IDENTITY_REENTRY_CONFIRMATION_REQUIRED',
-          `Recluso já cadastrado no sistema nacional (${lock.matricula}). Confirme restauração da mesma FUR.`,
-          { existingInmateId: lock.inmateId, matricula: lock.matricula }
+          `Recluso já cadastrado no sistema nacional (${existingBiLock.matricula}). Confirme restauração da mesma FUR.`,
+          { existingInmateId: existingBiLock.inmateId, matricula: existingBiLock.matricula }
         );
       }
-      finalInmateId = lock.inmateId;
-      finalMatricula = lock.matricula;
+      finalInmateId = existingBiLock.inmateId;
+      finalMatricula = existingBiLock.matricula;
+    } else if (existingMatLock) {
+      assertRestorableCandidateState(
+        existingMatLock.activeCustodyState,
+        existingMatLock.inmateId,
+        existingMatLock.matricula
+      );
+      if (!payload.reentry) {
+        throw new StateMachineError(
+          409,
+          'IDENTITY_REENTRY_CONFIRMATION_REQUIRED',
+          `Recluso já cadastrado no sistema nacional (${existingMatLock.matricula}). Confirme restauração da mesma FUR.`,
+          { existingInmateId: existingMatLock.inmateId, matricula: existingMatLock.matricula }
+        );
+      }
+      finalInmateId = existingMatLock.inmateId;
+      finalMatricula = existingMatLock.matricula;
     } else if (!matriculaSnap.empty) {
       const existingByMat = matriculaSnap.docs[0].data() as NationalInmateIndexItem;
       const existingState =
@@ -1261,7 +1455,7 @@ export async function admitInmateTransactional(
       if (inmateSnap.exists) {
         const loaded = inmateSnap.data() as Inmate;
         const loadedCustody = resolveEffectiveCustodyState(loaded);
-        if (!payload.reentry && !lockSnapInitial.exists) {
+        if (!payload.reentry && !existingBiLock && !existingMatLock) {
           throw new StateMachineError(
             409,
             'INMATE_ID_ALREADY_EXISTS',
@@ -1275,9 +1469,7 @@ export async function admitInmateTransactional(
           loaded.isTerminalClosure
         );
         existingInmate = loaded;
-        effectiveLockKey =
-          loaded.identityLockKey ||
-          buildIdentityLockKey(loaded.profile.biNumber, loaded.profile.matricula);
+        finalMatricula = loaded.profile.matricula;
         baseVersion = (existingInmate.version ?? 1) + 1;
       }
     }
@@ -1290,7 +1482,39 @@ export async function admitInmateTransactional(
       );
     }
 
-    const existingProcsSnap = existingInmate ? await tx.get(procsRef) : null;
+    const candidateBiForLock = isMeaningfulBi(existingInmate?.profile.biNumber)
+      ? existingInmate!.profile.biNumber
+      : isMeaningfulBi(incomingProfile.biNumber)
+      ? incomingProfile.biNumber.trim()
+      : '';
+    const canonicalLockKey = buildIdentityLockKey(candidateBiForLock, finalMatricula);
+    const previousLockKey = existingInmate
+      ? existingInmate.identityLockKey ||
+        buildIdentityLockKey(existingInmate.profile.biNumber, existingInmate.profile.matricula)
+      : undefined;
+    const prevMatLockKey = buildIdentityLockKey('', finalMatricula);
+
+    const [existingProcsSnap, canonicalLockSnap] = await Promise.all([
+      existingInmate ? tx.get(procsRef) : Promise.resolve(null),
+      canonicalLockKey === initialLockKey
+        ? Promise.resolve(lockSnapInitial)
+        : canonicalLockKey === provisionalMatLockKey && matLockSnap
+        ? Promise.resolve(matLockSnap)
+        : tx.get(db.collection('pnap_identity_locks').doc(canonicalLockKey))
+    ]);
+
+    if (canonicalLockSnap && canonicalLockSnap.exists) {
+      const canonicalLock = canonicalLockSnap.data() as IdentityLock;
+      if (canonicalLock.inmateId !== finalInmateId) {
+        throw new StateMachineError(
+          409,
+          'IDENTITY_CONFLICT',
+          `Lock de identidade nacional (${canonicalLockKey}) já pertence à Ficha Única ${canonicalLock.matricula}.`,
+          { existingInmateId: canonicalLock.inmateId, matricula: canonicalLock.matricula }
+        );
+      }
+    }
+
     const existingProcs: JudicialProcess[] = existingProcsSnap
       ? existingProcsSnap.docs.map((d) => d.data() as JudicialProcess)
       : [];
@@ -1555,6 +1779,8 @@ export async function admitInmateTransactional(
         ]
       : [];
 
+    const effectiveLockKey = buildIdentityLockKey(mergedProfile.biNumber, finalMatricula);
+
     const newInmate: Inmate = {
       ...(existingInmate || {}),
       ...(payload as Inmate),
@@ -1671,7 +1897,7 @@ export async function admitInmateTransactional(
       lastUpdated: nowIso
     };
 
-    const indexItem = buildNationalIndexItemWithSearch(
+    const indexItem = buildBuiltNationalIndexRecord(
       newInmate,
       establishment.name,
       allocated.cellCode,
@@ -1961,7 +2187,7 @@ export async function admitInmateTransactional(
     const updatedStats = buildUpdatedProvinceStatsOnDelta(
       prevStats,
       1,
-      resolvedEffectiveLegalStatus,
+      resolveEffectiveLegalStatusForStats(newInmate),
       newInmate.profile.gender
     );
 
@@ -1971,6 +2197,15 @@ export async function admitInmateTransactional(
       tx.set(procsRef.doc(p.processId), cleanUndefined(p));
     }
     tx.set(finalLockRef, cleanUndefined(identityLock));
+    if (previousLockKey && previousLockKey !== effectiveLockKey) {
+      tx.delete(db.collection('pnap_identity_locks').doc(previousLockKey));
+    }
+    if (prevMatLockKey !== effectiveLockKey && prevMatLockKey !== previousLockKey && matLockSnap?.exists) {
+      const matLockData = matLockSnap.data() as IdentityLock;
+      if (matLockData.inmateId === finalInmateId) {
+        tx.delete(db.collection('pnap_identity_locks').doc(prevMatLockKey));
+      }
+    }
     tx.set(db.collection('pnap_national_inmate_index').doc(finalInmateId), cleanUndefined(indexItem));
     tx.set(db.collection('pnap_admissions').doc(admissionId), cleanUndefined(admissionRecord));
     const autoHealthTriage: TriagemEntradaSaude = buildAutoTriagemEntrada72h({
@@ -2327,7 +2562,7 @@ export async function addJudicialProcessTransactional(
       }
     }
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const custodyState = resolveEffectiveCustodyState(inmate);
 
     if (custodyState === 'FALECIDO') {
@@ -2339,7 +2574,8 @@ export async function addJudicialProcessTransactional(
     }
 
     const indexRef = db.collection('pnap_national_inmate_index').doc(inmateId);
-    const indexSnap = await tx.get(indexRef);
+    const statsRef = db.collection('pnap_province_stats').doc(inmate.provinceId);
+    const [indexSnap, statsSnap] = await Promise.all([tx.get(indexRef), tx.get(statsRef)]);
 
     const nowIso = new Date().toISOString();
     const today = nowIso.split('T')[0];
@@ -2523,16 +2759,25 @@ export async function addJudicialProcessTransactional(
       writeTxAuditLog(tx, db, pendingLcOpinion.auditEvent);
     }
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      const mergedIdx: NationalInmateIndexItem = {
-        ...idx,
-        processNumber: idx.processNumber || newProcess.processNumber,
-        legalStatus: updatedInmate.legal.legalStatus,
-        version: nextVersion,
-        lastUpdated: nowIso
-      };
-      mergedIdx.searchText = buildIndexSearchText(mergedIdx);
-      tx.set(indexRef, cleanUndefined(mergedIdx));
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(
+          buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso, {
+            processNumber: idx.processNumber || newProcess.processNumber
+          })
+        )
+      );
+    }
+    if (statsSnap.exists && ROSTER_EFFECTIVE_CUSTODY_STATES.includes(custodyState)) {
+      const updatedStats = buildUpdatedProvinceStatsOnLegalChange(
+        statsSnap.data() as ProvinceStatistics,
+        resolveEffectiveLegalStatusForStats(inmate),
+        resolveEffectiveLegalStatusForStats(updatedInmate)
+      );
+      if (updatedStats) {
+        tx.set(statsRef, cleanUndefined(updatedStats));
+      }
     }
 
     writeTxAuditLog(
@@ -2578,7 +2823,7 @@ export async function extinguishJudicialProcessTransactional(
     }
 
     const inmate = inmateSnap.data() as Inmate;
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
 
     const targetDoc = procsSnap.docs.find((d) => d.id === processId);
     if (!targetDoc) {
@@ -2595,7 +2840,8 @@ export async function extinguishJudicialProcessTransactional(
     }
 
     const indexRef = db.collection('pnap_national_inmate_index').doc(inmateId);
-    const indexSnap = await tx.get(indexRef);
+    const statsRef = db.collection('pnap_province_stats').doc(inmate.provinceId);
+    const [indexSnap, statsSnap] = await Promise.all([tx.get(indexRef), tx.get(statsRef)]);
 
     const nowIso = new Date().toISOString();
     const updatedProc: JudicialProcess = {
@@ -2637,13 +2883,24 @@ export async function extinguishJudicialProcessTransactional(
     tx.set(procsRef.doc(processId), updatedProc);
     tx.set(inmateRef, updatedInmate);
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      tx.set(indexRef, {
-        ...idx,
-        legalStatus: updatedInmate.legal.legalStatus,
-        version: nextVersion,
-        lastUpdated: nowIso
-      });
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso))
+      );
+    }
+    if (
+      statsSnap.exists &&
+      ROSTER_EFFECTIVE_CUSTODY_STATES.includes(resolveEffectiveCustodyState(inmate))
+    ) {
+      const updatedStats = buildUpdatedProvinceStatsOnLegalChange(
+        statsSnap.data() as ProvinceStatistics,
+        resolveEffectiveLegalStatusForStats(inmate),
+        resolveEffectiveLegalStatusForStats(updatedInmate)
+      );
+      if (updatedStats) {
+        tx.set(statsRef, cleanUndefined(updatedStats));
+      }
     }
 
     writeTxAuditLog(
@@ -2717,7 +2974,7 @@ export async function legalTransitionTransactional(
     }
 
     const targetInmate = inmateSnap.data() as Inmate;
-    const currentVersion = assertExpectedVersion(targetInmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(targetInmate, input.expectedVersion, { required: true });
     const custodyState = resolveEffectiveCustodyState(targetInmate);
 
     if (custodyState === 'LIBERTADO' || custodyState === 'FALECIDO') {
@@ -2923,22 +3180,22 @@ export async function legalTransitionTransactional(
     }
 
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      tx.set(indexRef, {
-        ...idx,
-        legalStatus: updatedInmate.legal.legalStatus,
-        version: nextVersion,
-        lastUpdated: nowIso
-      });
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso))
+      );
     }
 
-    if (statsSnap.exists && targetInmate.legal.legalStatus !== 'CONDENADO') {
-      const prevStats = statsSnap.data() as ProvinceStatistics;
-      tx.set(statsRef, {
-        ...prevStats,
-        preventiveCount: Math.max(0, prevStats.preventiveCount - 1),
-        convictedCount: prevStats.convictedCount + 1
-      });
+    if (statsSnap.exists && ROSTER_EFFECTIVE_CUSTODY_STATES.includes(custodyState)) {
+      const updatedStats = buildUpdatedProvinceStatsOnLegalChange(
+        statsSnap.data() as ProvinceStatistics,
+        resolveEffectiveLegalStatusForStats(targetInmate),
+        resolveEffectiveLegalStatusForStats(updatedInmate)
+      );
+      if (updatedStats) {
+        tx.set(statsRef, cleanUndefined(updatedStats));
+      }
     }
 
     writeTxAuditLog(
@@ -3113,7 +3370,7 @@ export async function advanceProcessPhaseTransactional(
       };
     }
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
 
     const nowIso = new Date().toISOString();
     let updatedProc: JudicialProcess = { ...targetProc };
@@ -3278,21 +3535,34 @@ export async function advanceProcessPhaseTransactional(
     };
 
     const indexRef = db.collection('pnap_national_inmate_index').doc(inmateId);
-    const [indexSnap, pendingLcOpinion] = await Promise.all([
+    const statsRef = db.collection('pnap_province_stats').doc(inmate.provinceId);
+    const [indexSnap, statsSnap, pendingLcOpinion] = await Promise.all([
       tx.get(indexRef),
+      tx.get(statsRef),
       prepareEligibleLcOpinionInTx(tx, db, actor, updatedInmate, nextProcs, nowIso, nowIso.split('T')[0])
     ]);
 
     tx.set(procsRef.doc(processId), cleanUndefined(updatedProc));
     tx.set(inmateRef, cleanUndefined(updatedInmate));
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      tx.set(indexRef, {
-        ...idx,
-        legalStatus: updatedInmate.legal.legalStatus,
-        version: nextVersion,
-        lastUpdated: nowIso
-      });
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso))
+      );
+    }
+    if (
+      statsSnap.exists &&
+      ROSTER_EFFECTIVE_CUSTODY_STATES.includes(resolveEffectiveCustodyState(inmate))
+    ) {
+      const updatedStats = buildUpdatedProvinceStatsOnLegalChange(
+        statsSnap.data() as ProvinceStatistics,
+        resolveEffectiveLegalStatusForStats(inmate),
+        resolveEffectiveLegalStatusForStats(updatedInmate)
+      );
+      if (updatedStats) {
+        tx.set(statsRef, cleanUndefined(updatedStats));
+      }
     }
     if (pendingLcOpinion) {
       tx.create(pendingLcOpinion.opRef, cleanUndefined(pendingLcOpinion.opinion));
@@ -3381,7 +3651,7 @@ export async function applySentenceAdjustmentTransactional(
       };
     }
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const nowIso = new Date().toISOString();
     const addPerdao = Math.max(0, Math.floor(Number(input.addPerdaoDays) || 0));
     const addDetraction = Math.max(0, Math.floor(Number(input.addDetractionDays) || 0));
@@ -3488,18 +3758,44 @@ export async function applySentenceAdjustmentTransactional(
       updatedAt: nowIso,
       updatedBy: actor.user.profile.fullName
     };
-    const pendingLcOpinion = await prepareEligibleLcOpinionInTx(
-      tx,
-      db,
-      actor,
-      updatedInmate,
-      nextProcs,
-      nowIso,
-      nowIso.split('T')[0]
-    );
+    const indexRef = db.collection('pnap_national_inmate_index').doc(inmateId);
+    const statsRef = db.collection('pnap_province_stats').doc(inmate.provinceId);
+    const [indexSnap, statsSnap, pendingLcOpinion] = await Promise.all([
+      tx.get(indexRef),
+      tx.get(statsRef),
+      prepareEligibleLcOpinionInTx(
+        tx,
+        db,
+        actor,
+        updatedInmate,
+        nextProcs,
+        nowIso,
+        nowIso.split('T')[0]
+      )
+    ]);
 
     tx.set(procsRef.doc(processId), cleanUndefined(updatedProc));
     tx.set(inmateRef, cleanUndefined(updatedInmate));
+    if (indexSnap.exists) {
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso))
+      );
+    }
+    if (
+      statsSnap.exists &&
+      ROSTER_EFFECTIVE_CUSTODY_STATES.includes(resolveEffectiveCustodyState(inmate))
+    ) {
+      const updatedStats = buildUpdatedProvinceStatsOnLegalChange(
+        statsSnap.data() as ProvinceStatistics,
+        resolveEffectiveLegalStatusForStats(inmate),
+        resolveEffectiveLegalStatusForStats(updatedInmate)
+      );
+      if (updatedStats) {
+        tx.set(statsRef, cleanUndefined(updatedStats));
+      }
+    }
     if (pendingLcOpinion) {
       tx.create(pendingLcOpinion.opRef, cleanUndefined(pendingLcOpinion.opinion));
       writeTxAuditLog(tx, db, pendingLcOpinion.auditEvent);
@@ -3572,7 +3868,7 @@ export async function registerCumuloJuridicoTransactional(
     }
 
     const inmate = inmateSnap.data() as Inmate;
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const existingProcs = procsSnap.docs.map((d) => d.data() as JudicialProcess);
 
     const years = Math.max(0, Math.floor(Number(input.penaUnicaAnos) || 0));
@@ -3687,8 +3983,10 @@ export async function registerCumuloJuridicoTransactional(
     };
 
     const indexRef = db.collection('pnap_national_inmate_index').doc(inmateId);
-    const [indexSnap, pendingLcOpinion] = await Promise.all([
+    const statsRef = db.collection('pnap_province_stats').doc(inmate.provinceId);
+    const [indexSnap, statsSnap, pendingLcOpinion] = await Promise.all([
       tx.get(indexRef),
+      tx.get(statsRef),
       prepareEligibleLcOpinionInTx(tx, db, actor, updatedInmate, nextProcs, nowIso, todayIso)
     ]);
 
@@ -3703,14 +4001,28 @@ export async function registerCumuloJuridicoTransactional(
       writeTxAuditLog(tx, db, pendingLcOpinion.auditEvent);
     }
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      tx.set(indexRef, {
-        ...idx,
-        processNumber: cumuloProcess.processNumber,
-        legalStatus: updatedInmate.legal.legalStatus,
-        version: nextVersion,
-        lastUpdated: nowIso
-      });
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(
+          buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso, {
+            processNumber: cumuloProcess.processNumber
+          })
+        )
+      );
+    }
+    if (
+      statsSnap.exists &&
+      ROSTER_EFFECTIVE_CUSTODY_STATES.includes(resolveEffectiveCustodyState(inmate))
+    ) {
+      const updatedStats = buildUpdatedProvinceStatsOnLegalChange(
+        statsSnap.data() as ProvinceStatistics,
+        resolveEffectiveLegalStatusForStats(inmate),
+        resolveEffectiveLegalStatusForStats(updatedInmate)
+      );
+      if (updatedStats) {
+        tx.set(statsRef, cleanUndefined(updatedStats));
+      }
     }
 
     writeTxAuditLog(
@@ -3807,7 +4119,7 @@ export async function recordJudicialDecisionTransactional(
       };
     }
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const isAlreadyTransited =
       targetProc.legalStatus === 'TRANSITO_EM_JULGADO' ||
       targetProc.transitoEmJulgado?.transitado === true;
@@ -3944,12 +4256,46 @@ export async function recordJudicialDecisionTransactional(
           'Bloqueio Art. 59.º CPA: concessão judicial de Liberdade Condicional exige consentimento prévio do recluso.'
         );
       }
-      if (updatedProc.crimeInadmissivelLc && lcEstado === 'CONCEDIDA') {
-        throw new StateMachineError(
-          409,
-          'LC_VEDADA_ART_63',
-          'Bloqueio Art. 63.º CPA: Liberdade Condicional vedada para este crime.'
-        );
+      if (lcEstado === 'CONCEDIDA') {
+        const rawProc = updatedProc as JudicialProcess & {
+          cpaArticleNumber?: number | null;
+          penaEmCumuloJuridico?: boolean;
+          art331AtentadoVida?: boolean;
+          art329RebeliaoArmada?: boolean;
+          art330SabotagemPerigoTerritorialIndependencia?: boolean;
+          crimeContraSegurancaEstadoManual?: boolean;
+          crimeTerrorismoEspecial?: boolean;
+          vitimaMenor14Anos?: boolean;
+        };
+        const targetCrimeClass = classifyCrimeForParoleEligibility({
+          articleNumber: rawProc.cpaArticleNumber ?? null,
+          crimeText: updatedProc.crimeCategory,
+          penalArticleText: updatedProc.penalCodeArticle,
+          legacyCrimeFamily: inmate.admission?.crimeFamily,
+          penaAplicadaAnos: updatedProc.totalSentenceYears,
+          penaAplicadaMeses: updatedProc.totalSentenceMonths,
+          penaAplicadaDias: updatedProc.totalSentenceDays,
+          penaEmCumuloJuridico: Boolean(
+            rawProc.penaEmCumuloJuridico ||
+              (updatedProc.absorbedProcessIds && updatedProc.absorbedProcessIds.length > 0)
+          ),
+          art331AtentadoVida: rawProc.art331AtentadoVida,
+          art329RebeliaoArmada: rawProc.art329RebeliaoArmada,
+          art330SabotagemPerigoTerritorialIndependencia:
+            rawProc.art330SabotagemPerigoTerritorialIndependencia,
+          crimeContraSegurancaEstadoManual: rawProc.crimeContraSegurancaEstadoManual,
+          crimeTerrorismoEspecial: rawProc.crimeTerrorismoEspecial,
+          vitimaMenor14Anos: rawProc.vitimaMenor14Anos,
+          crimeInadmissivelLcManual: updatedProc.crimeInadmissivelLc
+        });
+        if (updatedProc.crimeInadmissivelLc || targetCrimeClass.inadmissibleArt63) {
+          throw new StateMachineError(
+            409,
+            'LC_VEDADA_ART_63',
+            targetCrimeClass.art63Basis ||
+              'Bloqueio Art. 63.º CPA: Liberdade Condicional vedada para este crime.'
+          );
+        }
       }
       updatedProc.decisaoJudicialLc = {
         estado: lcEstado,
@@ -4092,8 +4438,10 @@ export async function recordJudicialDecisionTransactional(
     };
 
     const indexRef = db.collection('pnap_national_inmate_index').doc(inmateId);
-    const [indexSnap, pendingLcOpinion] = await Promise.all([
+    const statsRef = db.collection('pnap_province_stats').doc(inmate.provinceId);
+    const [indexSnap, statsSnap, pendingLcOpinion] = await Promise.all([
       tx.get(indexRef),
+      tx.get(statsRef),
       prepareEligibleLcOpinionInTx(tx, db, actor, updatedInmate, nextProcs, nowIso, todayIso)
     ]);
 
@@ -4104,13 +4452,24 @@ export async function recordJudicialDecisionTransactional(
       writeTxAuditLog(tx, db, pendingLcOpinion.auditEvent);
     }
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      tx.set(indexRef, {
-        ...idx,
-        legalStatus: updatedInmate.legal.legalStatus,
-        version: nextVersion,
-        lastUpdated: nowIso
-      });
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso))
+      );
+    }
+    if (
+      statsSnap.exists &&
+      ROSTER_EFFECTIVE_CUSTODY_STATES.includes(resolveEffectiveCustodyState(inmate))
+    ) {
+      const updatedStats = buildUpdatedProvinceStatsOnLegalChange(
+        statsSnap.data() as ProvinceStatistics,
+        resolveEffectiveLegalStatusForStats(inmate),
+        resolveEffectiveLegalStatusForStats(updatedInmate)
+      );
+      if (updatedStats) {
+        tx.set(statsRef, cleanUndefined(updatedStats));
+      }
     }
 
     writeTxAuditLog(
@@ -4214,7 +4573,7 @@ export async function registerExitTransactional(
     }
 
     const inmate = inmateSnap.data() as Inmate;
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
 
     if (currentCustody === 'FALECIDO' || inmate.isTerminalClosure) {
@@ -4889,6 +5248,14 @@ export async function registerExitTransactional(
       custodyState: resultingCustody,
       consolidatedLegalStatus: legalConsolidation.consolidatedLegalStatus,
       activeProcessesCount: legalConsolidation.activeProcessesCount,
+      ...(legalConsolidation.consolidatedLegalStatus !== 'EXTINTO'
+        ? {
+            legal: {
+              ...inmate.legal,
+              legalStatus: legalConsolidation.consolidatedLegalStatus
+            }
+          }
+        : {}),
       admissionCycles: updatedCycles,
       lastExitModality: isChainedStay ? inmate.lastExitModality : input.modality,
       lastExitDate: isChainedStay ? inmate.lastExitDate : input.exitDate.trim(),
@@ -5168,21 +5535,26 @@ export async function registerExitTransactional(
     tx.set(db.collection('pnap_movements').doc(movement.movementId), cleanUndefined(movement));
 
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
       tx.set(
         indexRef,
-        cleanUndefined({
-          ...idx,
-          custodyStatus: resultingStatus,
-          custodyState: resultingCustody,
-          lastExitModality: input.modality,
-          activeProcessesCount: legalConsolidation.activeProcessesCount,
-          ...(activePassPayload?.returnDueAt && input.modality === 'PASSE_EXTRAPENAL'
-            ? { passDueAt: activePassPayload.returnDueAt }
-            : {}),
-          version: nextVersion,
-          lastUpdated: nowIso
-        })
+        cleanUndefined(
+          buildSyncedNationalIndexRecord(
+            idx,
+            updatedInmate,
+            nowIso,
+            {
+              custodyStatus: resultingStatus,
+              custodyState: resultingCustody,
+              lastExitModality: input.modality,
+              activeProcessesCount: legalConsolidation.activeProcessesCount,
+              ...(activePassPayload?.returnDueAt && input.modality === 'PASSE_EXTRAPENAL'
+                ? { passDueAt: activePassPayload.returnDueAt }
+                : {})
+            },
+            { clearPassDueAt: input.modality !== 'PASSE_EXTRAPENAL' }
+          )
+        )
       );
     }
 
@@ -5204,10 +5576,23 @@ export async function registerExitTransactional(
         buildUpdatedProvinceStatsOnDelta(
           prevStats,
           -1,
-          inmate.legal.legalStatus,
+          resolveEffectiveLegalStatusForStats(inmate),
           inmate.profile.gender
         )
       );
+    } else if (
+      isChainedStay &&
+      statsSnap.exists &&
+      ROSTER_EFFECTIVE_CUSTODY_STATES.includes(currentCustody)
+    ) {
+      const updatedStats = buildUpdatedProvinceStatsOnLegalChange(
+        statsSnap.data() as ProvinceStatistics,
+        resolveEffectiveLegalStatusForStats(inmate),
+        resolveEffectiveLegalStatusForStats(updatedInmate)
+      );
+      if (updatedStats) {
+        tx.set(statsRef, cleanUndefined(updatedStats));
+      }
     }
 
     writeTxAuditLog(tx, db, exitAuditEvt);
@@ -5763,7 +6148,7 @@ export async function physicalExitTransferTransactional(
       : null;
     const lockSnap = lockRef ? await tx.get(lockRef) : null;
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
 
     assertFurTransition(currentCustody, 'SAIR_TRANSFERENCIA');
@@ -5898,14 +6283,11 @@ export async function physicalExitTransferTransactional(
     }
 
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      tx.set(indexRef, {
-        ...idx,
-        custodyStatus: 'TRANSFERIDO',
-        custodyState: 'EM_TRANSITO_TRANSFERENCIA',
-        version: nextVersion,
-        lastUpdated: nowIso
-      });
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso))
+      );
     }
 
     if (lockRef && lockSnap && lockSnap.exists) {
@@ -5996,7 +6378,7 @@ export async function dispatchTransferTransactional(
       );
     }
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
 
     assertFurTransition(currentCustody, 'SAIR_TRANSFERENCIA');
@@ -6147,14 +6529,11 @@ export async function dispatchTransferTransactional(
     }
 
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      tx.set(indexRef, {
-        ...idx,
-        custodyStatus: 'TRANSFERIDO',
-        custodyState: 'EM_TRANSITO_TRANSFERENCIA',
-        version: nextVersion,
-        lastUpdated: nowIso
-      });
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso))
+      );
     }
 
     if (lockRef && lockSnap && lockSnap.exists) {
@@ -6273,7 +6652,7 @@ export async function receiveTransferTransactional(
       : null;
     const lockSnap = lockRef ? await tx.get(lockRef) : null;
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
 
     assertFurTransition(currentCustody, 'CONFIRMAR_RECEPCAO');
@@ -6444,12 +6823,13 @@ export async function receiveTransferTransactional(
       const prevOriginStats = originStatsSnap.exists
         ? (originStatsSnap.data() as ProvinceStatistics)
         : emptyStats(transfer.originProvinceId);
+      const effectiveTransferLegalStatus = resolveEffectiveLegalStatusForStats(inmate);
       tx.set(
         originStatsRef,
         buildUpdatedProvinceStatsOnDelta(
           prevOriginStats,
           -1,
-          inmate.legal.legalStatus,
+          effectiveTransferLegalStatus,
           inmate.profile.gender
         )
       );
@@ -6463,7 +6843,7 @@ export async function receiveTransferTransactional(
         buildUpdatedProvinceStatsOnDelta(
           prevDestStats,
           1,
-          inmate.legal.legalStatus,
+          effectiveTransferLegalStatus,
           inmate.profile.gender
         )
       );
@@ -6473,7 +6853,7 @@ export async function receiveTransferTransactional(
       tx.set(
         indexRef,
         cleanUndefined(
-          buildNationalIndexItemWithSearch(updatedInmate, destEst.name, allocated.cellCode, nowIso)
+          buildBuiltNationalIndexRecord(updatedInmate, destEst.name, allocated.cellCode, nowIso)
         )
       );
     }
@@ -6688,7 +7068,7 @@ export async function recaptureInmateTransactional(
       originEstRef ? tx.get(originEstRef) : Promise.resolve(null)
     ]);
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
 
     if (currentCustody === 'FALECIDO' || inmate.isTerminalClosure) {
@@ -7062,7 +7442,7 @@ export async function recaptureInmateTransactional(
       buildUpdatedProvinceStatsOnDelta(
         prevStats,
         1,
-        resolvedLegalStatus,
+        resolveEffectiveLegalStatusForStats(updatedInmate),
         inmate.profile.gender
       )
     );
@@ -7071,7 +7451,7 @@ export async function recaptureInmateTransactional(
       tx.set(
         indexRef,
         cleanUndefined(
-          buildNationalIndexItemWithSearch(updatedInmate, est.name, allocated.cellCode, nowIso)
+          buildBuiltNationalIndexRecord(updatedInmate, est.name, allocated.cellCode, nowIso)
         )
       );
     }
@@ -7120,7 +7500,7 @@ export async function flagExtrapenalPassOverdueTransactional(
       throw new StateMachineError(403, 'FORBIDDEN_OVERDUE_FLAG', perm.reason);
     }
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
 
     assertFurTransition(currentCustody, 'CRON_EXPIRAR_LICENCA');
@@ -7217,17 +7597,14 @@ export async function flagExtrapenalPassOverdueTransactional(
     tx.set(db.collection('pnap_movements').doc(movement.movementId), cleanUndefined(movement));
 
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
       tx.set(
         indexRef,
-        cleanUndefined({
-          ...idx,
-          custodyStatus: 'ATIVO',
-          custodyState: 'NAO_RETORNADO_PASSE',
-          passDueAt: updatedPass.returnDueAt,
-          version: nextVersion,
-          lastUpdated: nowIso
-        })
+        cleanUndefined(
+          buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso, {
+            passDueAt: updatedPass.returnDueAt
+          })
+        )
       );
     }
 
@@ -7317,7 +7694,7 @@ export async function returnFromExtrapenalPassTransactional(
     }
 
     const inmate = inmateSnap.data() as Inmate;
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
 
     if (currentCustody === 'FALECIDO' || inmate.isTerminalClosure) {
@@ -7661,7 +8038,7 @@ export async function returnFromExtrapenalPassTransactional(
         buildUpdatedProvinceStatsOnDelta(
           prevOriginStats,
           -1,
-          inmate.legal.legalStatus,
+          resolveEffectiveLegalStatusForStats(inmate),
           inmate.profile.gender
         )
       );
@@ -7680,14 +8057,14 @@ export async function returnFromExtrapenalPassTransactional(
         buildUpdatedProvinceStatsOnDelta(
           prevTargetStats,
           1,
-          resolvedLegalStatus,
+          resolveEffectiveLegalStatusForStats(updatedInmate),
           inmate.profile.gender
         )
       );
     }
 
     if (indexSnap.exists) {
-      const rebuilt = buildNationalIndexItemWithSearch(
+      const rebuilt = buildBuiltNationalIndexRecord(
         updatedInmate,
         targetEst.name,
         resolvedCellCode,
@@ -7771,7 +8148,7 @@ export async function approvePendingExitLicenseTransactional(
       throw new StateMachineError(403, 'FORBIDDEN_EXIT_LICENSE_DIRECTOR', perm.reason);
     }
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
     const pending = inmate.pendingExitLicense;
     if (!pending || pending.workflowStatus !== 'AGUARDA_DESPACHO_DIRETOR') {
@@ -7998,18 +8375,15 @@ export async function approvePendingExitLicenseTransactional(
     tx.set(db.collection('pnap_movements').doc(movement.movementId), cleanUndefined(movement));
 
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
       tx.set(
         indexRef,
-        cleanUndefined({
-          ...idx,
-          custodyStatus: 'ATIVO',
-          custodyState: 'EM_PASSE_EXTRAPENAL',
-          lastExitModality: 'PASSE_EXTRAPENAL',
-          passDueAt: activatedPass.returnDueAt,
-          version: nextVersion,
-          lastUpdated: nowIso
-        })
+        cleanUndefined(
+          buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso, {
+            lastExitModality: 'PASSE_EXTRAPENAL',
+            passDueAt: activatedPass.returnDueAt
+          })
+        )
       );
     }
 
@@ -8068,7 +8442,7 @@ export async function revokeExitLicenseToEscapeTransactional(
       throw new StateMachineError(403, 'FORBIDDEN_LICENSE_REVOCATION', perm.reason);
     }
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
 
     assertFurTransition(currentCustody, 'CONVERTER_EVASAO');
@@ -8286,7 +8660,7 @@ export async function revokeExitLicenseToEscapeTransactional(
           buildUpdatedProvinceStatsOnDelta(
             prevStats,
             -1,
-            inmate.legal.legalStatus,
+            resolveEffectiveLegalStatusForStats(inmate),
             inmate.profile.gender
           )
         );
@@ -8294,17 +8668,19 @@ export async function revokeExitLicenseToEscapeTransactional(
     }
 
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      const cleanIdx = {
-        ...idx,
-        custodyStatus: 'EVADIDO' as const,
-        custodyState: 'EVADIDO' as const,
-        lastExitModality: 'EVASAO' as const,
-        version: nextVersion,
-        lastUpdated: nowIso
-      };
-      delete cleanIdx.passDueAt;
-      tx.set(indexRef, cleanUndefined(cleanIdx));
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(
+          buildSyncedNationalIndexRecord(
+            idx,
+            updatedInmate,
+            nowIso,
+            { lastExitModality: 'EVASAO' },
+            { clearPassDueAt: true }
+          )
+        )
+      );
     }
 
     if (lockRef && lockSnap && lockSnap.exists) {
@@ -8466,7 +8842,7 @@ export async function registerTemporaryMovementTransactional(
       : null;
     const lockSnap = lockRef ? await tx.get(lockRef) : null;
 
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
 
     if (!rule.allowedFrom.includes(currentCustody)) {
@@ -8567,14 +8943,11 @@ export async function registerTemporaryMovementTransactional(
     tx.set(db.collection('pnap_movements').doc(movement.movementId), cleanUndefined(movement));
 
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
-      tx.set(indexRef, {
-        ...idx,
-        custodyStatus: 'ATIVO',
-        custodyState: rule.target,
-        version: nextVersion,
-        lastUpdated: nowIso
-      });
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
+      tx.set(
+        indexRef,
+        cleanUndefined(buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso))
+      );
     }
 
     if (lockRef && lockSnap && lockSnap.exists) {
@@ -8646,7 +9019,7 @@ export async function executeInternalMovementTransactional(
     }
 
     const inmate = inmateSnap.data() as Inmate;
-    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+    const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
     const currentCustody = resolveEffectiveCustodyState(inmate);
     assertFurTransition(currentCustody, 'MOVER_INTERNA');
 
@@ -9093,7 +9466,7 @@ export async function executeInternalMovementTransactional(
     if (indexSnap.exists) {
       tx.set(
         indexRef,
-        cleanUndefined(buildNationalIndexItemWithSearch(updatedInmate, est.name, destCell.code, nowIso))
+        cleanUndefined(buildBuiltNationalIndexRecord(updatedInmate, est.name, destCell.code, nowIso))
       );
     }
 
@@ -9144,7 +9517,7 @@ export async function relocateInmateCellTransactional(
       }
 
       const inmate = inmateSnap.data() as Inmate;
-      const currentVersion = assertExpectedVersion(inmate, input.expectedVersion);
+      const currentVersion = assertExpectedVersion(inmate, input.expectedVersion, { required: true });
       const currentCustody = resolveEffectiveCustodyState(inmate);
       assertFurTransition(currentCustody, 'MOVER_INTERNA');
 
@@ -9276,7 +9649,7 @@ export async function relocateInmateCellTransactional(
       if (indexSnap.exists) {
         tx.set(
           indexRef,
-          cleanUndefined(buildNationalIndexItemWithSearch(updatedInmate, est.name, alloc.cellCode, nowIso))
+          cleanUndefined(buildBuiltNationalIndexRecord(updatedInmate, est.name, alloc.cellCode, nowIso))
         );
       }
 
@@ -9720,7 +10093,7 @@ export async function assignAdmissionTriageCellOrIsolationTransactional(
     if (indexSnap.exists) {
       tx.set(
         indexRef,
-        cleanUndefined(buildNationalIndexItemWithSearch(updatedInmate, est.name, allocated.cellCode, nowIso))
+        cleanUndefined(buildBuiltNationalIndexRecord(updatedInmate, est.name, allocated.cellCode, nowIso))
       );
     }
     writeTxAuditLog(tx, db, cellAuditEvt);
@@ -11090,6 +11463,7 @@ export async function signAndExecuteReleaseTransactional(
     delegatedByDirectorRef?: string;
     chainNextProcess?: boolean;
     notes?: string;
+    expectedVersion?: number;
   }
 ): Promise<{ record: ReleaseRecord; movement: MovementRecord; inmate: Inmate }> {
   return db.runTransaction(async (tx) => {
@@ -11117,6 +11491,9 @@ export async function signAndExecuteReleaseTransactional(
       throw new StateMachineError(404, 'INMATE_NOT_FOUND', 'FUR do recluso não encontrada.');
     }
     const inmate = inmateSnap.data() as Inmate;
+    assertExpectedVersion(inmate, input.expectedVersion, { required: true });
+    const currentCustody = resolveEffectiveCustodyState(inmate);
+    assertFurTransition(currentCustody, 'EXECUTAR_SOLTURA');
     const existingProcs = procsSnap.docs.map((d) => d.data() as JudicialProcess);
 
     const mergedChecklist: ExitChecklistData = {
@@ -11207,8 +11584,6 @@ export async function signAndExecuteReleaseTransactional(
     }
 
     const isChainedStay = remainingActive.length > 0;
-    const currentCustody = resolveEffectiveCustodyState(inmate);
-    assertFurTransition(currentCustody, 'EXECUTAR_SOLTURA');
     const estRef = db.collection('pnap_establishments').doc(inmate.establishmentId);
     const statsRef = db.collection('pnap_province_stats').doc(inmate.provinceId);
     const indexRef = db.collection('pnap_national_inmate_index').doc(rel.inmateId);
@@ -11248,6 +11623,14 @@ export async function signAndExecuteReleaseTransactional(
       custodyState: resultingCustody,
       consolidatedLegalStatus: legalConsolidation.consolidatedLegalStatus,
       activeProcessesCount: legalConsolidation.activeProcessesCount,
+      ...(legalConsolidation.consolidatedLegalStatus !== 'EXTINTO'
+        ? {
+            legal: {
+              ...inmate.legal,
+              legalStatus: legalConsolidation.consolidatedLegalStatus
+            }
+          }
+        : {}),
       admissionCycles: updatedCycles,
       ...(isChainedStay
         ? {}
@@ -11352,21 +11735,32 @@ export async function signAndExecuteReleaseTransactional(
       }
       if (shouldDecrementRoster) {
         const prevStats = statsSnap.exists ? (statsSnap.data() as ProvinceStatistics) : emptyStats(inmate.provinceId);
-        tx.set(statsRef, buildUpdatedProvinceStatsOnDelta(prevStats, -1, inmate.legal.legalStatus, inmate.profile.gender));
+        tx.set(statsRef, buildUpdatedProvinceStatsOnDelta(prevStats, -1, resolveEffectiveLegalStatusForStats(inmate), inmate.profile.gender));
+      }
+    } else if (
+      statsSnap.exists &&
+      ROSTER_EFFECTIVE_CUSTODY_STATES.includes(currentCustody)
+    ) {
+      const updatedStats = buildUpdatedProvinceStatsOnLegalChange(
+        statsSnap.data() as ProvinceStatistics,
+        resolveEffectiveLegalStatusForStats(inmate),
+        resolveEffectiveLegalStatusForStats(updatedInmate)
+      );
+      if (updatedStats) {
+        tx.set(statsRef, cleanUndefined(updatedStats));
       }
     }
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
       tx.set(
         indexRef,
-        cleanUndefined({
-          ...idx,
-          custodyStatus: resultingStatus,
-          custodyState: resultingCustody,
-          activeProcessesCount: legalConsolidation.activeProcessesCount,
-          version: nextVersion,
-          lastUpdated: nowIso
-        })
+        cleanUndefined(
+          buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso, {
+            custodyStatus: resultingStatus,
+            custodyState: resultingCustody,
+            activeProcessesCount: legalConsolidation.activeProcessesCount
+          })
+        )
       );
     }
     if (lockRef && lockSnap && lockSnap.exists) {
@@ -11763,7 +12157,7 @@ export async function finalizeDeathCommunicationsTransactional(
     }
     if (shouldDecrementRoster) {
       const prevStats = statsSnap.exists ? (statsSnap.data() as ProvinceStatistics) : emptyStats(inmate.provinceId);
-      tx.set(statsRef, buildUpdatedProvinceStatsOnDelta(prevStats, -1, inmate.legal.legalStatus, inmate.profile.gender));
+      tx.set(statsRef, buildUpdatedProvinceStatsOnDelta(prevStats, -1, resolveEffectiveLegalStatusForStats(inmate), inmate.profile.gender));
     }
     if (pendingTrfRef && pendingTrfSnap && pendingTrfSnap.exists) {
       const trf = pendingTrfSnap.data() as TransferRecord;
@@ -11778,18 +12172,17 @@ export async function finalizeDeathCommunicationsTransactional(
       );
     }
     if (indexSnap.exists) {
-      const idx = indexSnap.data() as NationalInmateIndexItem;
+      const idx = indexSnap.data() as NationalInmateIndexRecord;
       tx.set(
         indexRef,
-        cleanUndefined({
-          ...idx,
-          custodyStatus: 'FALECIDO',
-          custodyState: 'FALECIDO',
-          lastExitModality: 'OBITO',
-          activeProcessesCount: legalConsolidation.activeProcessesCount,
-          version: nextVersion,
-          lastUpdated: nowIso
-        })
+        cleanUndefined(
+          buildSyncedNationalIndexRecord(idx, updatedInmate, nowIso, {
+            custodyStatus: 'FALECIDO',
+            custodyState: 'FALECIDO',
+            lastExitModality: 'OBITO',
+            activeProcessesCount: legalConsolidation.activeProcessesCount
+          })
+        )
       );
     }
     if (lockRef && lockSnap && lockSnap.exists) {
@@ -12191,16 +12584,10 @@ export async function departExternalConductionTransactional(
 
       const idxSnap = indexSnaps[idx];
       if (idxSnap.exists) {
-        const idxData = idxSnap.data() as NationalInmateIndexItem;
+        const idxData = idxSnap.data() as NationalInmateIndexRecord;
         tx.set(
           indexRefs[idx],
-          cleanUndefined({
-            ...idxData,
-            custodyStatus: 'ATIVO',
-            custodyState: targetCustody,
-            version: nextVer,
-            lastUpdated: nowIso
-          })
+          cleanUndefined(buildSyncedNationalIndexRecord(idxData, updatedInm, nowIso))
         );
       }
     });
@@ -12371,16 +12758,10 @@ export async function hospitalizeExternalConductionTransactional(
       tx.set(db.collection('pnap_movements').doc(mov.movementId), cleanUndefined(mov));
 
       if (indexSnaps[idx].exists) {
-        const idxData = indexSnaps[idx].data() as NationalInmateIndexItem;
+        const idxData = indexSnaps[idx].data() as NationalInmateIndexRecord;
         tx.set(
           indexRefs[idx],
-          cleanUndefined({
-            ...idxData,
-            custodyStatus: 'ATIVO',
-            custodyState: 'HOSPITALIZADO_EXTERNO',
-            version: nextVer,
-            lastUpdated: nowIso
-          })
+          cleanUndefined(buildSyncedNationalIndexRecord(idxData, updatedInm, nowIso))
         );
       }
     });
@@ -12629,16 +13010,10 @@ export async function concludeExternalConductionTransactional(
       tx.set(db.collection('pnap_movements').doc(mov.movementId), cleanUndefined(mov));
 
       if (indexSnaps[idx].exists) {
-        const idxData = indexSnaps[idx].data() as NationalInmateIndexItem;
+        const idxData = indexSnaps[idx].data() as NationalInmateIndexRecord;
         tx.set(
           indexRefs[idx],
-          cleanUndefined({
-            ...idxData,
-            custodyStatus: 'ATIVO',
-            custodyState: 'ATIVO_NA_UNIDADE',
-            version: nextVer,
-            lastUpdated: nowIso
-          })
+          cleanUndefined(buildSyncedNationalIndexRecord(idxData, updatedInm, nowIso))
         );
       }
     });
@@ -12809,13 +13184,13 @@ export async function registerExternalConductionEscapeTransactional(
         if (indexSnaps[idx].exists) {
           tx.set(
             idxRef,
-            cleanUndefined({
-              ...(indexSnaps[idx].data() as NationalInmateIndexItem),
-              custodyStatus: 'ATIVO',
-              custodyState: 'ATIVO_NA_UNIDADE',
-              version: nextVer,
-              lastUpdated: nowIso
-            })
+            cleanUndefined(
+              buildSyncedNationalIndexRecord(
+                indexSnaps[idx].data() as NationalInmateIndexRecord,
+                safeInm,
+                nowIso
+              )
+            )
           );
         }
         return;
@@ -12961,7 +13336,7 @@ export async function registerExternalConductionEscapeTransactional(
       currentStats = buildUpdatedProvinceStatsOnDelta(
         currentStats,
         -1,
-        inm.legal.legalStatus,
+        resolveEffectiveLegalStatusForStats(inm),
         inm.profile.gender
       );
 
@@ -12972,14 +13347,16 @@ export async function registerExternalConductionEscapeTransactional(
       if (indexSnaps[idx].exists) {
         tx.set(
           idxRef,
-          cleanUndefined({
-            ...(indexSnaps[idx].data() as NationalInmateIndexItem),
-            custodyStatus: 'EVADIDO',
-            custodyState: 'EVADIDO',
-            lastExitModality: 'EVASAO',
-            version: nextVer,
-            lastUpdated: nowIso
-          })
+          cleanUndefined(
+            buildSyncedNationalIndexRecord(
+              indexSnaps[idx].data() as NationalInmateIndexRecord,
+              escapedInm,
+              nowIso,
+              {
+                lastExitModality: 'EVASAO'
+              }
+            )
+          )
         );
       }
       const lSnap = lockSnaps[idx];
