@@ -534,6 +534,73 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     });
   });
 
+  // --- MÓDULO IA / ANÁLISE OPERACIONAL (/api/ai/analyze) ---
+  const aiRateLimitMap = new Map<string, number[]>();
+  const AI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+  const AI_RATE_LIMIT_MAX_CALLS = 10;
+
+  app.post('/api/ai/analyze', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    const clientIp = extractClientIp(req);
+    const rateLimitKey = `${user.uid}:${clientIp}`;
+
+    const nowMs = Date.now();
+    if (aiRateLimitMap.size > 2000) {
+      for (const [k, stamps] of aiRateLimitMap.entries()) {
+        const alive = stamps.filter((t) => nowMs - t < AI_RATE_LIMIT_WINDOW_MS);
+        if (alive.length === 0) aiRateLimitMap.delete(k);
+        else aiRateLimitMap.set(k, alive);
+      }
+    }
+
+    const recent = (aiRateLimitMap.get(rateLimitKey) || []).filter(
+      (t) => nowMs - t < AI_RATE_LIMIT_WINDOW_MS
+    );
+    if (recent.length >= AI_RATE_LIMIT_MAX_CALLS) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((AI_RATE_LIMIT_WINDOW_MS - (nowMs - recent[0])) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        error: 'AI_RATE_LIMIT_EXCEEDED',
+        retryAfterSeconds,
+        message: 'Limite de solicitações de IA excedido (Nota: rate-limit em memória é local à instância do Render, não global entre instâncias).'
+      });
+      return;
+    }
+    aiRateLimitMap.set(rateLimitKey, [...recent, nowMs]);
+
+    const prompt = String(req.body?.prompt || '').trim();
+    const provinceScope = String(req.body?.provinceScope || user.assignments.assignedProvinceId || 'luanda').trim();
+    const contextSummary = String(req.body?.contextSummary || '').trim();
+
+    if (!prompt) {
+      res.status(400).json({ error: 'MISSING_PROMPT', message: 'O prompt de análise é obrigatório.' });
+      return;
+    }
+
+    try {
+      const result = await deps.generateAiBrief({
+        prompt,
+        provinceScope,
+        ...(contextSummary ? { contextSummary } : {})
+      });
+      res.status(200).json({
+        success: true,
+        text: result.text,
+        model: result.model
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Erro ao processar análise de IA.';
+      const status = message.includes('GEMINI_VALIDATION_ERROR') ? 400 :
+                     message.includes('GEMINI_AUTH_ERROR') ? 401 :
+                     message.includes('GEMINI_QUOTA_EXCEEDED') ? 429 :
+                     message.includes('GEMINI_TIMEOUT') ? 504 : 502;
+      res.status(status).json({
+        error: 'AI_ANALYSIS_FAILED',
+        message: message.replace(/^(GEMINI_[A-Z_]+:\s*)/, '')
+      });
+    }
+  });
+
   // --- AUTENTICAÇÃO OPERACIONAL POR PIN NUMÉRICO (4–6 DÍGITOS APÓS 1.ª AUTENTICAÇÃO GOOGLE) ---
   app.post('/api/pnap/auth/pin/setup', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.pnapUser!;
@@ -1137,7 +1204,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         db.collection('pnap_establishments').get(),
         db.collection('pnap_users').get(),
         db.collection('pnap_admins').get(),
-        db.collection('pnap_audit_logs').get()
+        db.collection('pnap_audit_logs').orderBy('timestamp', 'desc').limit(50).get()
       ]);
 
       const statsByProvince: Record<string, ProvinceStatistics> = {};

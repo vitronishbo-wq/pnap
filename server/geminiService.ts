@@ -29,6 +29,26 @@ export async function generatePnapOperationalBrief(params: {
   provinceScope: string;
   contextSummary?: string;
 }): Promise<{ text: string; model: string }> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY_NOT_CONFIGURED');
+  }
+
+  const maxPromptLen = 4000;
+  const maxContextLen = 8000;
+  const trimmedPrompt = String(params.prompt || '').trim();
+  const trimmedContext = String(params.contextSummary || '').trim();
+
+  if (!trimmedPrompt) {
+    throw new Error('GEMINI_VALIDATION_ERROR: Prompt vazio.');
+  }
+  if (trimmedPrompt.length > maxPromptLen) {
+    throw new Error('GEMINI_VALIDATION_ERROR: Prompt excede o limite máximo de tamanho.');
+  }
+  if (trimmedContext.length > maxContextLen) {
+    throw new Error('GEMINI_VALIDATION_ERROR: Contexto excede o limite máximo de tamanho.');
+  }
+
   const ai = getGeminiClient();
   const model = 'gemini-4-hydrogen';
 
@@ -39,20 +59,47 @@ export async function generatePnapOperationalBrief(params: {
     'Nunca inventes dados de reclusos, processos judiciais ou estatísticas fora do contexto fornecido.'
   ].join(' ');
 
-  const fullContents = params.contextSummary?.trim()
-    ? `Contexto autorizado (${params.provinceScope}):\n${params.contextSummary.trim()}\n\nSolicitação:\n${params.prompt.trim()}`
-    : params.prompt.trim();
+  const fullContents = trimmedContext
+    ? `Contexto autorizado (${params.provinceScope}):\n${trimmedContext}\n\nSolicitação:\n${trimmedPrompt}`
+    : trimmedPrompt;
 
-  const response = await ai.models.generateContent({
-    model,
-    contents: fullContents,
-    config: {
-      systemInstruction
+  const controller = new AbortController();
+  const timeoutMs = 30000;
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const interaction = await ai.interactions.create({
+      model,
+      contents: fullContents,
+      config: {
+        systemInstruction,
+        store: false
+      },
+      signal: controller.signal
+    } as any);
+
+    clearTimeout(timeoutId);
+
+    const text = interaction.output_text || '';
+    return {
+      text: typeof text === 'string' ? text : String(text),
+      model
+    };
+  } catch (err: unknown) {
+    clearTimeout(timeoutId);
+    if (controller.signal.aborted) {
+      throw new Error('GEMINI_TIMEOUT: A solicitação de IA excedeu o tempo limite.');
     }
-  });
-
-  return {
-    text: response.text || '',
-    model
-  };
+    const errStr = err instanceof Error ? err.message : String(err);
+    if (errStr.includes('401') || errStr.includes('403') || errStr.includes('API_KEY')) {
+      throw new Error('GEMINI_AUTH_ERROR: Falha de autenticação com a chave de API Gemini.');
+    }
+    if (errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('QUOTA')) {
+      throw new Error('GEMINI_QUOTA_EXCEEDED: Cota de IA excedida ou limite de taxa atingido.');
+    }
+    if (errStr.includes('503') || errStr.includes('UNAVAILABLE') || errStr.includes('network') || errStr.includes('fetch')) {
+      throw new Error('GEMINI_UNAVAILABLE: Serviço de IA temporariamente indisponível.');
+    }
+    throw new Error('GEMINI_API_ERROR: Erro interno no processamento de IA.');
+  }
 }

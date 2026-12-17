@@ -185,6 +185,7 @@ import {
   validateCourtRequest15dInsistence,
   validateWorkRegistrationPayload
 } from '../utils/rehabilitationWorkflow';
+import { isApiConfigured } from './apiClient';
 
 function buildInlineInmateAvatar(fullName: string): string {
   const parts = fullName.trim().split(/\s+/);
@@ -1386,7 +1387,8 @@ class PnapStoreService {
   }
 
   syncLiveInmates(provinceId: ProvinceId, liveInmates: Inmate[]) {
-    const others = this.inmates.filter((i) => i.provinceId !== provinceId);
+    const mockIds = new Set(INMATES_LOCAL_DB.map((i) => i.inmateId));
+    const others = this.inmates.filter((i) => i.provinceId !== provinceId && !mockIds.has(i.inmateId));
     this.inmates = [...liveInmates, ...others];
     this.notify();
   }
@@ -1446,6 +1448,9 @@ class PnapStoreService {
   }
 
   restoreDemoStats() {
+    if (isApiConfigured()) {
+      return;
+    }
     const restored: Record<string, ProvinceStatistics> = {};
     Object.keys(PROVINCE_STATISTICS).forEach((provKey) => {
       restored[provKey] = { ...PROVINCE_STATISTICS[provKey] };
@@ -1587,6 +1592,9 @@ class PnapStoreService {
     provinceId: ProvinceId,
     establishmentId?: string
   ): Array<{ uid: string; fullName: string; rank: string; badgeNumber: string; role: UserRole }> {
+    if (isApiConfigured()) {
+      return [];
+    }
     const fromUsers = MOCK_USERS.filter((u) => {
       if (u.assignments.assignedProvinceId !== provinceId && u.assignments.role !== 'CENTRAL_ADMIN') {
         return false;

@@ -99,7 +99,7 @@ export const AdminAuthGateModal: React.FC<AdminAuthGateModalProps> = ({
       uid: verifyRes.admin.uid,
       email: verifyRes.admin.email,
       verifiedAt: verifyRes.verifiedAt,
-      expiresAt: verifyRes.expiresAt,
+      expiresAt: verifyRes.expiresAt || new Date(Date.now() + 15 * 60 * 1000).toISOString(),
       verificationMethod: verifyRes.verificationMethod,
       apiVerified: true
     });

@@ -1,7 +1,8 @@
 {
   "firestore": {
     "database": "ai-studio-pnapadministraop-4ed3b5c9-d5e9-4068-a657-b2cf6b136980",
-    "rules": "firestore.rules"
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
   },
   "hosting": [
     {

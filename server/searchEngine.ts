@@ -53,11 +53,14 @@ export async function searchNationalIndexInFirestore(
   results: NationalInmateIndexItem[];
 }> {
   const collectionRef = db.collection('pnap_national_inmate_index');
-  const snap =
-    options.provinceId && options.provinceId !== 'all'
-      ? await collectionRef.where('provinceId', '==', options.provinceId).get()
-      : await collectionRef.get();
+  let query: FirebaseFirestore.Query = collectionRef;
+  if (options.provinceId && options.provinceId !== 'all') {
+    query = query.where('provinceId', '==', options.provinceId);
+  }
+  const maxLimit = Number(options.limit) > 0 ? Math.min(Number(options.limit), 1000) : 500;
+  query = query.limit(maxLimit);
 
+  const snap = await query.get();
   const allItems = snap.docs.map((doc) => doc.data() as NationalInmateIndexItem);
   const ranked = filterAndRankNationalIndex(allItems, options);
 

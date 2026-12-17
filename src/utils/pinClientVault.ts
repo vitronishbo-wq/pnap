@@ -5,6 +5,7 @@ import type {
   UserRole
 } from '../types/pnap';
 import { cleanScopeIdArray, resolveScopeEnvelope, validatePinFormat } from './scopePolicy';
+import { isApiConfigured } from '../services/apiClient';
 
 export interface BoundOfficerVaultProfile {
   uid: string;
@@ -27,6 +28,7 @@ export interface BoundOfficerVaultProfile {
   offlineFailedAttempts?: number;
   offlineLockedUntil?: string;
   isDemoBinding?: boolean;
+  expiresAt?: string;
   updatedAt: string;
 }
 
@@ -169,6 +171,10 @@ export function loadBoundOfficerProfile(): BoundOfficerVaultProfile | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as BoundOfficerVaultProfile;
     if (!parsed || !parsed.uid || !parsed.role) return null;
+    if (parsed.expiresAt && new Date(parsed.expiresAt).getTime() <= Date.now()) {
+      clearBoundOfficerProfile();
+      return null;
+    }
     return parsed;
   } catch {
     return null;
@@ -203,6 +209,7 @@ export function buildBoundProfileFromPnapUser(
   const existing = loadBoundOfficerProfile();
   const sameUser = existing && existing.uid === user.uid ? existing : null;
   const env = resolveScopeEnvelope(user);
+  const apiActive = isApiConfigured();
 
   return {
     uid: user.uid,
@@ -220,16 +227,16 @@ export function buildBoundProfileFromPnapUser(
     hierarchyLevel: env.level,
     hierarchyLevelLabel: env.levelLabel,
     pinLength: options?.pinLength ?? user.pinStatus?.pinLength ?? sameUser?.pinLength ?? 6,
-    ...(options?.offlinePinHash
-      ? { offlinePinHash: options.offlinePinHash, offlinePinSalt: options.offlinePinSalt }
-      : sameUser?.offlinePinHash
-      ? { offlinePinHash: sameUser.offlinePinHash, offlinePinSalt: sameUser.offlinePinSalt }
-      : {}),
+    ...(!apiActive && (options?.offlinePinHash || sameUser?.offlinePinHash) ? {
+      offlinePinHash: options?.offlinePinHash || sameUser?.offlinePinHash,
+      offlinePinSalt: options?.offlinePinSalt || sameUser?.offlinePinSalt
+    } : {}),
     ...(typeof options?.isDemoBinding === 'boolean'
       ? { isDemoBinding: options.isDemoBinding }
       : sameUser?.isDemoBinding
       ? { isDemoBinding: true }
       : {}),
+    expiresAt: new Date(Date.now() + 12 * 3600 * 1000).toISOString(),
     updatedAt: new Date().toISOString()
   };
 }

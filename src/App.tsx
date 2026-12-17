@@ -286,6 +286,42 @@ export default function App() {
     activeArea
   ]);
 
+  // Inactivity Idle Lock (15 minutes)
+  useEffect(() => {
+    if (sessionStage !== 'AUTHENTICATED') return;
+    let idleTimer: NodeJS.Timeout;
+    const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+
+    const resetTimer = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        handleLockTerminal();
+        setBannerNotice('Terminal bloqueado automaticamente por inatividade (15 min).');
+      }, IDLE_TIMEOUT_MS);
+    };
+
+    const events = ['mousemove', 'keydown', 'click', 'touchstart', 'scroll'];
+    events.forEach((ev) => window.addEventListener(ev, resetTimer));
+    resetTimer();
+
+    return () => {
+      clearTimeout(idleTimer);
+      events.forEach((ev) => window.removeEventListener(ev, resetTimer));
+    };
+  }, [sessionStage]);
+
+  // Verified Admin Session Expiration Check
+  useEffect(() => {
+    if (!verifiedAdminSession) return;
+    const interval = setInterval(() => {
+      if (verifiedAdminSession.expiresAt && new Date(verifiedAdminSession.expiresAt).getTime() <= Date.now()) {
+        handleLockAdminSession();
+        setBannerNotice('Sessão administrativa expirada por tempo limite.');
+      }
+    }, 10000);
+    return () => clearInterval(interval);
+  }, [verifiedAdminSession]);
+
   useEffect(() => {
     return subscribeApiUnauthorized((msg) => {
       setIsOfficialSession(false);
