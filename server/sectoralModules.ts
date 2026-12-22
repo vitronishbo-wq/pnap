@@ -125,6 +125,7 @@ import {
   canRegisterPhysicalMovement
 } from './rbac';
 import { isVisitInsideUnit, normalizeVisitorBi } from '../src/utils/visitUtils';
+import { redactInmateClinicalData } from '../src/utils/clinicalConfidentiality';
 import {
   StateMachineError,
   assertExpectedVersion,
@@ -198,51 +199,7 @@ function buildAuditRecord(
   };
 }
 
-/**
- * Melhoria 6: Redação de dados clínicos sensíveis quando o solicitante NÃO é HEALTH_SPECIALIST.
- * Mantém apenas projeções operacionais não-clínicas (healthAlerts, alergias críticas e dieta).
- */
-export function redactInmateClinicalData(inmate: Inmate, callerRole: UserRole): Inmate {
-  if (callerRole === 'HEALTH_SPECIALIST') {
-    return inmate;
-  }
-  const rawWf = inmate.healthAlerts?.workFitness;
-  const sanitizedWorkFitness: WorkFitnessProjection | undefined = rawWf
-    ? {
-        status: rawWf.status,
-        ...(rawWf.functionalRestrictions ? { functionalRestrictions: rawWf.functionalRestrictions } : {}),
-        ...(rawWf.evaluatedAt ? { evaluatedAt: rawWf.evaluatedAt } : {}),
-        ...(rawWf.nextReviewAt ? { nextReviewAt: rawWf.nextReviewAt } : {}),
-        evaluatedByRole: 'HEALTH_SPECIALIST',
-        updatedAt: rawWf.updatedAt,
-        ...(rawWf.historyCount !== undefined ? { historyCount: rawWf.historyCount } : {})
-      }
-    : undefined;
-  const nextHealthAlerts = inmate.healthAlerts
-    ? {
-        ...inmate.healthAlerts,
-        ...(sanitizedWorkFitness ? { workFitness: sanitizedWorkFitness } : {})
-      }
-    : undefined;
-  if (nextHealthAlerts && !sanitizedWorkFitness) {
-    delete nextHealthAlerts.workFitness;
-  }
-
-  return {
-    ...inmate,
-    ...(nextHealthAlerts ? { healthAlerts: nextHealthAlerts } : {}),
-    health: {
-      bloodType: '[Reservado a Saúde]',
-      chronicDiseases: [],
-      allergies: inmate.healthAlerts?.allergyFlags || [],
-      dailyMedication: [],
-      mentalHealthStatus: '[SIGILO CLÍNICO — ACESSO RESTRITO A HEALTH_SPECIALIST]',
-      lastMedicalCheckup: inmate.health?.lastMedicalCheckup || '',
-      dietaryRestrictions:
-        (inmate.healthAlerts?.dietFlags || []).join(', ') || 'Comum'
-    }
-  };
-}
+export { redactInmateClinicalData };
 
 /**
  * MÓDULO SAÚDE (Sigilo Clínico estrito a HEALTH_SPECIALIST)

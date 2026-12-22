@@ -149,10 +149,12 @@ import {
   registerExitTransactional,
   registerExternalConductionEscapeTransactional,
   registerHospitalGuardShiftTransactional,
+  registerJuvenileJurisdictionalReferralTransactional,
   registerOriginReturnAdmissionTransactional,
   registerTemporaryMovementTransactional,
   registerTransferIncidentTransactional,
   relocateInmateCellTransactional,
+  resolveAdmissionPendencyTransactional,
   resolveEffectiveCustodyState,
   returnFromExtrapenalPassTransactional,
   revokeExitLicenseToEscapeTransactional,
@@ -174,6 +176,7 @@ import {
   canRecordRehabilitationIntake,
   canRegisterAdmissionAndWarrant,
   canRequestClinicalIsolation,
+  canResolveAdmissionPendency,
   canSignObservationConclusionAct,
   redactAdmissionForViewer
 } from './src/utils/admissionWorkflow';
@@ -532,73 +535,6 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     res.status(200).json({
       user: req.pnapUser
     });
-  });
-
-  // --- MÓDULO IA / ANÁLISE OPERACIONAL (/api/ai/analyze) ---
-  const aiRateLimitMap = new Map<string, number[]>();
-  const AI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
-  const AI_RATE_LIMIT_MAX_CALLS = 10;
-
-  app.post('/api/ai/analyze', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
-    const user = req.pnapUser!;
-    const clientIp = extractClientIp(req);
-    const rateLimitKey = `${user.uid}:${clientIp}`;
-
-    const nowMs = Date.now();
-    if (aiRateLimitMap.size > 2000) {
-      for (const [k, stamps] of aiRateLimitMap.entries()) {
-        const alive = stamps.filter((t) => nowMs - t < AI_RATE_LIMIT_WINDOW_MS);
-        if (alive.length === 0) aiRateLimitMap.delete(k);
-        else aiRateLimitMap.set(k, alive);
-      }
-    }
-
-    const recent = (aiRateLimitMap.get(rateLimitKey) || []).filter(
-      (t) => nowMs - t < AI_RATE_LIMIT_WINDOW_MS
-    );
-    if (recent.length >= AI_RATE_LIMIT_MAX_CALLS) {
-      const retryAfterSeconds = Math.max(1, Math.ceil((AI_RATE_LIMIT_WINDOW_MS - (nowMs - recent[0])) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSeconds));
-      res.status(429).json({
-        error: 'AI_RATE_LIMIT_EXCEEDED',
-        retryAfterSeconds,
-        message: 'Limite de solicitações de IA excedido (Nota: rate-limit em memória é local à instância do Render, não global entre instâncias).'
-      });
-      return;
-    }
-    aiRateLimitMap.set(rateLimitKey, [...recent, nowMs]);
-
-    const prompt = String(req.body?.prompt || '').trim();
-    const provinceScope = String(req.body?.provinceScope || user.assignments.assignedProvinceId || 'luanda').trim();
-    const contextSummary = String(req.body?.contextSummary || '').trim();
-
-    if (!prompt) {
-      res.status(400).json({ error: 'MISSING_PROMPT', message: 'O prompt de análise é obrigatório.' });
-      return;
-    }
-
-    try {
-      const result = await deps.generateAiBrief({
-        prompt,
-        provinceScope,
-        ...(contextSummary ? { contextSummary } : {})
-      });
-      res.status(200).json({
-        success: true,
-        text: result.text,
-        model: result.model
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erro ao processar análise de IA.';
-      const status = message.includes('GEMINI_VALIDATION_ERROR') ? 400 :
-                     message.includes('GEMINI_AUTH_ERROR') ? 401 :
-                     message.includes('GEMINI_QUOTA_EXCEEDED') ? 429 :
-                     message.includes('GEMINI_TIMEOUT') ? 504 : 502;
-      res.status(status).json({
-        error: 'AI_ANALYSIS_FAILED',
-        message: message.replace(/^(GEMINI_[A-Z_]+:\s*)/, '')
-      });
-    }
   });
 
   // --- AUTENTICAÇÃO OPERACIONAL POR PIN NUMÉRICO (4–6 DÍGITOS APÓS 1.ª AUTENTICAÇÃO GOOGLE) ---
@@ -2117,6 +2053,8 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           {
             inmateId: req.body?.inmateId,
             biNumber: req.body?.biNumber,
+            idDocumentType: req.body?.idDocumentType,
+            idDocumentNumber: req.body?.idDocumentNumber,
             matricula: req.body?.matricula,
             fullName: req.body?.fullName,
             dateOfBirth: req.body?.dateOfBirth,
@@ -2359,16 +2297,28 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
     }
 
     try {
+      const rawBodyOp = (inmatePayload as { operationId?: unknown } | undefined)?.operationId;
+      const headerOp = req.header('x-operation-id') ?? req.header('idempotency-key');
+      const operationId =
+        rawBodyOp !== undefined && rawBodyOp !== null && rawBodyOp !== ''
+          ? (rawBodyOp as string)
+          : headerOp !== undefined && headerOp !== ''
+          ? headerOp
+          : undefined;
       const result = await admitInmateTransactional(
         deps.getDb(),
         { user, ipAddress: extractClientIp(req) },
-        inmatePayload
+        {
+          ...(inmatePayload || {}),
+          ...(operationId !== undefined ? { operationId } : {})
+        }
       );
-      res.status(201).json({
+      res.status(result.idempotentReplay ? 200 : 201).json({
         success: true,
         inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
         admission: redactAdmissionForViewer(result.admission, user.assignments.role),
-        process: result.process
+        process: result.process,
+        ...(result.idempotentReplay ? { idempotentReplay: true } : {})
       });
     } catch (err) {
       handleServerError(err, res, 'Erro ao registar internamento.');
@@ -2649,16 +2599,165 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       return;
     }
     try {
+      const rawBodyOp = req.body?.operationId as unknown;
+      const headerOp = req.header('x-operation-id') ?? req.header('idempotency-key');
+      const operationId =
+        rawBodyOp !== undefined && rawBodyOp !== null && rawBodyOp !== ''
+          ? (rawBodyOp as string)
+          : headerOp !== undefined && headerOp !== ''
+          ? headerOp
+          : undefined;
       const result = await registerOriginReturnAdmissionTransactional(
         deps.getDb(),
         { user, ipAddress: extractClientIp(req) },
-        { ...(req.body || {}), provinceId, establishmentId }
+        {
+          ...(req.body || {}),
+          provinceId,
+          establishmentId,
+          ...(operationId !== undefined ? { operationId } : {})
+        }
       );
-      res.status(201).json({ success: true, admission: result.admission });
+      res.status(result.idempotentReplay ? 200 : 201).json({
+        success: true,
+        admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+        ...(result.idempotentReplay ? { idempotentReplay: true } : {})
+      });
     } catch (err) {
       handleServerError(err, res, 'Erro ao registar devolução à procedência.');
     }
   });
+
+  // Momento Zero: Encaminhamento Jurisdicional Obrigatório para Menor de 16 anos (Lei n.º 38/20, art. 17.º)
+  app.post('/api/pnap/admissions/juvenile-referral', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.pnapUser!;
+    const provinceId = req.body?.provinceId;
+    const establishmentId = String(req.body?.establishmentId || '').trim();
+    if (!isValidProvinceId(provinceId) || !establishmentId) {
+      res.status(400).json({ error: 'INVALID_PAYLOAD', message: 'Província e estabelecimento são obrigatórios.' });
+      return;
+    }
+    const perm = canRegisterAdmissionAndWarrant(user, provinceId, establishmentId);
+    if (!canManagePenalControl(user, provinceId, establishmentId) || !perm.allowed) {
+      await logBlockedAttempt(
+        req,
+        user,
+        'BLOCKED_JUVENILE_JURISDICTIONAL_REFERRAL',
+        'pnap/admissions/juvenile-referral',
+        perm.allowed
+          ? `Perfil ${user.assignments.role} sem competência para registar encaminhamento jurisdicional em ${provinceId.toUpperCase()}.`
+          : perm.reason
+      );
+      res.status(403).json({
+        error: 'FORBIDDEN',
+        message: perm.allowed
+          ? `Acesso Negado: Sem competência de Controlo Penal para registar encaminhamento jurisdicional.`
+          : `Acesso Negado: ${perm.reason}`
+      });
+      return;
+    }
+    try {
+      const rawBodyOp = req.body?.operationId as unknown;
+      const headerOp = req.header('x-operation-id') ?? req.header('idempotency-key');
+      const operationId =
+        rawBodyOp !== undefined && rawBodyOp !== null && rawBodyOp !== ''
+          ? (rawBodyOp as string)
+          : headerOp !== undefined && headerOp !== ''
+          ? headerOp
+          : undefined;
+      const result = await registerJuvenileJurisdictionalReferralTransactional(
+        deps.getDb(),
+        { user, ipAddress: extractClientIp(req) },
+        {
+          ...(req.body || {}),
+          provinceId,
+          establishmentId,
+          ...(operationId !== undefined ? { operationId } : {})
+        }
+      );
+      res.status(result.idempotentReplay ? 200 : 201).json({
+        success: true,
+        referral: result.referral,
+        admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+        ...(result.idempotentReplay ? { idempotentReplay: true } : {})
+      });
+    } catch (err) {
+      handleServerError(err, res, 'Erro ao registar encaminhamento jurisdicional de menor de 16 anos.');
+    }
+  });
+
+  // Regularização Transacional de Pendência da Ficha de Primeira Entrada (RBAC Granular + Promoção Atómica de Lock)
+  app.post(
+    '/api/pnap/admissions/:admissionId/pendencies/:pendencyId/resolve',
+    requirePnapAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.pnapUser!;
+      const admissionId = String(req.params.admissionId || '').trim();
+      const pendencyId = String(req.params.pendencyId || '').trim();
+      try {
+        const db = deps.getDb();
+        const admSnap = await db.collection('pnap_admissions').doc(admissionId).get();
+        if (!admSnap.exists) {
+          res.status(404).json({ error: 'ADMISSION_NOT_FOUND', message: 'Registo de internamento não encontrado.' });
+          return;
+        }
+        const adm = admSnap.data() as AdmissionRecord;
+        const pendingList = adm.pendingDocumentations || [];
+        const targetPendency =
+          pendingList.find((p) => p.pendencyId === pendencyId) ||
+          pendingList.find((p) => p.category === pendencyId && p.status !== 'RESOLVIDA') ||
+          pendingList.find((p) => p.category === pendencyId);
+
+        if (!targetPendency) {
+          res.status(404).json({ error: 'PENDENCY_NOT_FOUND', message: 'Pendência não encontrada neste internamento.' });
+          return;
+        }
+
+        const perm = canResolveAdmissionPendency(user, adm, targetPendency.category);
+        if (!perm.allowed) {
+          await logBlockedAttempt(
+            req,
+            user,
+            'BLOCKED_ADMISSION_PENDENCY_RESOLUTION',
+            `pnap/admissions/${admissionId}/pendencies/${pendencyId}/resolve`,
+            perm.reason
+          );
+          res.status(403).json({ error: 'FORBIDDEN', message: `Acesso Negado: ${perm.reason}` });
+          return;
+        }
+
+        const rawBodyOp = req.body?.operationId as unknown;
+        const headerOp = req.header('x-operation-id') ?? req.header('idempotency-key');
+        const operationId =
+          rawBodyOp !== undefined && rawBodyOp !== null && rawBodyOp !== ''
+            ? (rawBodyOp as string)
+            : headerOp !== undefined && headerOp !== ''
+            ? headerOp
+            : undefined;
+        const expectedVersion =
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined;
+
+        const result = await resolveAdmissionPendencyTransactional(
+          db,
+          { user, ipAddress: extractClientIp(req) },
+          admissionId,
+          pendencyId,
+          {
+            ...(req.body || {}),
+            ...(operationId !== undefined ? { operationId } : {}),
+            ...(expectedVersion !== undefined ? { expectedVersion } : {})
+          }
+        );
+        res.status(200).json({
+          success: true,
+          admission: redactAdmissionForViewer(result.admission, user.assignments.role),
+          inmate: redactInmateClinicalData(result.inmate, user.assignments.role),
+          ...(result.idempotentReplay ? { idempotentReplay: true } : {})
+        });
+      } catch (err) {
+        handleServerError(err, res, 'Erro ao regularizar pendência documental do internamento.');
+      }
+    }
+  );
 
   // Blocos C & D: Entrevista Psicológica & Entrevista Reabilitativa / Compartimentação 30d
   app.post('/api/pnap/admissions/:admissionId/psych-rehab', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
@@ -7783,16 +7882,94 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
   });
 
   // --- GEMINI API PROXY SEGURO ---
+  const aiRateLimitMap = new Map<string, number[]>();
+  const AI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+  const AI_RATE_LIMIT_MAX_CALLS = 10;
+
   app.post('/api/ai/analyze', requirePnapAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.pnapUser!;
-    const prompt = String(req.body?.prompt || '').trim();
-    const requestedProvinceId = String(req.body?.provinceId || '').trim();
-    const contextSummary = typeof req.body?.contextSummary === 'string' ? req.body.contextSummary : '';
+    // Nota: rate-limit em memória é local à instância (não global entre instâncias do Render).
+    // Usa req.ip (validado com trust proxy = 1) + uid do utilizador, sem confiar isoladamente em X-Forwarded-For.
+    const verifiedClientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+    const userRateKey = `user:${user.uid}`;
+    const ipRateKey = `ip:${verifiedClientIp}`;
 
-    if (!prompt) {
+    const nowMs = Date.now();
+    if (aiRateLimitMap.size > 2000) {
+      for (const [k, stamps] of aiRateLimitMap.entries()) {
+        const alive = stamps.filter((t) => nowMs - t < AI_RATE_LIMIT_WINDOW_MS);
+        if (alive.length === 0) aiRateLimitMap.delete(k);
+        else aiRateLimitMap.set(k, alive);
+      }
+    }
+
+    const recentUser = (aiRateLimitMap.get(userRateKey) || []).filter(
+      (t) => nowMs - t < AI_RATE_LIMIT_WINDOW_MS
+    );
+    const recentIp = (aiRateLimitMap.get(ipRateKey) || []).filter(
+      (t) => nowMs - t < AI_RATE_LIMIT_WINDOW_MS
+    );
+    const maxRecentCount = Math.max(recentUser.length, recentIp.length);
+    if (maxRecentCount >= AI_RATE_LIMIT_MAX_CALLS) {
+      const oldestStamp = Math.min(
+        recentUser[0] ?? nowMs,
+        recentIp[0] ?? nowMs
+      );
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((AI_RATE_LIMIT_WINDOW_MS - (nowMs - oldestStamp)) / 1000)
+      );
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        error: 'AI_RATE_LIMIT_EXCEEDED',
+        retryAfterSeconds,
+        message:
+          'Limite de solicitações de IA excedido (rate-limit em memória é local à instância).'
+      });
+      return;
+    }
+    aiRateLimitMap.set(userRateKey, [...recentUser, nowMs]);
+    aiRateLimitMap.set(ipRateKey, [...recentIp, nowMs]);
+
+    const rawPrompt = req.body?.prompt;
+    const rawContextSummary = req.body?.contextSummary;
+    const requestedProvinceId = String(
+      req.body?.provinceId || req.body?.provinceScope || ''
+    ).trim();
+
+    if (typeof rawPrompt !== 'string' || !rawPrompt.trim()) {
       res.status(400).json({ error: 'MISSING_PROMPT', message: 'O campo prompt é obrigatório.' });
       return;
     }
+    const prompt = rawPrompt.trim();
+    if (prompt.length > 4000) {
+      res.status(400).json({
+        error: 'AI_INPUT_TOO_LARGE',
+        message: 'O prompt excede o limite máximo de 4000 caracteres.'
+      });
+      return;
+    }
+
+    if (rawContextSummary !== undefined && typeof rawContextSummary !== 'string') {
+      res.status(400).json({
+        error: 'INVALID_CONTEXT_SUMMARY',
+        message: 'O campo contextSummary deve ser textual.'
+      });
+      return;
+    }
+    const contextSummary = typeof rawContextSummary === 'string' ? rawContextSummary.trim() : '';
+    if (contextSummary.length > 8000) {
+      res.status(400).json({
+        error: 'AI_CONTEXT_TOO_LARGE',
+        message: 'O contexto excede o limite máximo de 8000 caracteres.'
+      });
+      return;
+    }
+
+    const isGlobalAiScope =
+      user.assignments.role === 'CENTRAL_ADMIN' ||
+      (user.assignments.role === 'AUDITOR_INSPECTOR' &&
+        user.assignments.assignedProvinceId === 'all');
 
     if (requestedProvinceId && !canOperateProvince(user, requestedProvinceId)) {
       await logBlockedAttempt(
@@ -7809,39 +7986,94 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       return;
     }
 
+    if (!requestedProvinceId && !isGlobalAiScope && !canOperateProvince(user, user.assignments.assignedProvinceId)) {
+      await logBlockedAttempt(
+        req,
+        user,
+        'BLOCKED_AI_INVALID_SCOPE',
+        `pnap/ai/${user.assignments.assignedProvinceId}`,
+        'Tentativa bloqueada de análise Gemini com escopo provincial inválido.'
+      );
+      res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'Acesso Negado: Sem autorização provincial válida para análise operacional.'
+      });
+      return;
+    }
+
     const provinceScope =
-      user.assignments.role === 'CENTRAL_ADMIN'
-        ? requestedProvinceId || 'NACIONAL (21 Províncias)'
-        : user.assignments.assignedProvinceId;
+      requestedProvinceId ||
+      (isGlobalAiScope ? 'NACIONAL (21 Províncias)' : user.assignments.assignedProvinceId);
 
     try {
       const result = await deps.generateAiBrief({
         prompt,
         provinceScope,
-        contextSummary
+        ...(contextSummary ? { contextSummary } : {})
       });
 
       await deps.writeAuditLog({
         userId: user.uid,
         userName: user.profile.fullName,
         userRole: user.assignments.role,
-        userScopeProvince:
-          user.assignments.role === 'CENTRAL_ADMIN'
-            ? 'CENTRAL_GLOBAL'
-            : user.assignments.assignedProvinceId,
+        userScopeProvince: isGlobalAiScope
+          ? 'CENTRAL_GLOBAL'
+          : user.assignments.assignedProvinceId,
         action: 'GEMINI_OPERATIONAL_ANALYSIS',
         targetResource: `pnap/ai/${provinceScope}`,
         details: `Consulta Gemini (${result.model}) executada no âmbito ${provinceScope}.`,
-        ipAddress: extractClientIp(req),
+        ipAddress: verifiedClientIp,
         jurisdictionStatus: 'AUTHORIZED'
       });
 
       res.status(200).json({
+        success: true,
         model: result.model,
         provinceScope,
-        analysis: result.text
+        analysis: result.text,
+        text: result.text
       });
     } catch (err) {
+      const message = err instanceof Error ? err.message : '';
+      if (message === 'GEMINI_API_KEY_NOT_CONFIGURED') {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY_NOT_CONFIGURED',
+          message: 'GEMINI_API_KEY não configurada no ambiente do servidor.'
+        });
+        return;
+      }
+      if (message.startsWith('GEMINI_VALIDATION_ERROR')) {
+        res.status(400).json({
+          error: 'AI_ANALYSIS_VALIDATION_ERROR',
+          message: message.replace(/^GEMINI_VALIDATION_ERROR:\s*/, '')
+        });
+        return;
+      }
+      if (message.startsWith('GEMINI_QUOTA_EXCEEDED')) {
+        res.status(429).json({
+          error: 'AI_QUOTA_EXCEEDED',
+          message: message.replace(/^GEMINI_QUOTA_EXCEEDED:\s*/, '')
+        });
+        return;
+      }
+      if (message.startsWith('GEMINI_TIMEOUT')) {
+        res.status(504).json({
+          error: 'AI_TIMEOUT',
+          message: message.replace(/^GEMINI_TIMEOUT:\s*/, '')
+        });
+        return;
+      }
+      if (
+        message.startsWith('GEMINI_AUTH_ERROR') ||
+        message.startsWith('GEMINI_UNAVAILABLE') ||
+        message.startsWith('GEMINI_API_ERROR')
+      ) {
+        res.status(502).json({
+          error: 'AI_ANALYSIS_FAILED',
+          message: message.replace(/^(GEMINI_[A-Z_]+:\s*)/, '')
+        });
+        return;
+      }
       handleServerError(err, res, 'Falha ao processar análise no serviço Gemini.');
     }
   });

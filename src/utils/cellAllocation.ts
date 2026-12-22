@@ -4,13 +4,15 @@ import type {
   EstablishmentProfile,
   Inmate,
   LegalStatus,
-  Pavilion
+  Pavilion,
+  PhysicalPlacementStatus
 } from '../types/pnap';
 
 export type AllocationValidationResult =
   | {
       ok: true;
       allocationType: 'DEFINITIVA' | 'PROVISORIA';
+      physicalPlacementStatus: PhysicalPlacementStatus;
       pendingDefinitiveCell: boolean;
       pavilionId: string;
       pavilionName: string;
@@ -30,6 +32,8 @@ export type AllocationValidationResult =
         | 'INCOMPATIBLE_GENDER_ESTABLISHMENT'
         | 'INCOMPATIBLE_GENDER_ALLOCATION'
         | 'INCOMPATIBLE_LEGAL_ALLOCATION'
+        | 'INCOMPATIBLE_AGE_SEPARATION_MINOR18'
+        | 'MINOR_UNDER_16_JURISDICTIONAL_REFERRAL'
         | 'CELL_CAPACITY_EXCEEDED'
         | 'SIMULTANEOUS_CELL_OCCUPATION_BLOCKED'
         | 'NO_STRUCTURAL_CELLS_CONFIGURED'
@@ -137,17 +141,39 @@ export function resolvePavilionRiskScope(
   return 'MISTO';
 }
 
+export function isReceptionOrTriageStructure(
+  pav?: Pick<Pavilion, 'pavilionId' | 'name'>,
+  blk?: Pick<Block, 'blockId' | 'name'>,
+  cell?: Pick<Cell, 'cellId' | 'code'>
+): boolean {
+  const pavText = `${pav?.pavilionId || ''} ${pav?.name || ''}`;
+  const blkText = `${blk?.blockId || ''} ${blk?.name || ''}`;
+  const cellText = `${cell?.cellId || ''} ${cell?.code || ''}`;
+  return (
+    /recep|rece[çc][ãa]o|triagem|observ/i.test(pavText) ||
+    /triagem|observ/i.test(blkText) ||
+    /^rec[-_]/i.test(cell?.code || '') ||
+    /recepcao_observacao|rec-0/i.test(cellText)
+  );
+}
+
 export function isAgeCompatibleWithPavilion(
-  dateOfBirth: string | undefined,
+  dateOfBirthOrAge: string | number | undefined,
   pav: Pavilion
 ): boolean {
-  const age = calculateAgeYears(dateOfBirth);
+  const age =
+    typeof dateOfBirthOrAge === 'number'
+      ? dateOfBirthOrAge
+      : calculateAgeYears(dateOfBirthOrAge);
   if (age === null) return true;
+  if (age < 16) return false;
   const ageScope = resolvePavilionAgeScope(pav);
   if (ageScope === 'MISTO') return true;
-  const isYoung = age >= 16 && age <= 21;
-  if (ageScope === 'JOVEM_16_21') return isYoung;
-  if (ageScope === 'ADULTO') return age >= 22;
+  const isYoung16To21 = age >= 16 && age <= 21;
+  const menor18 = age >= 16 && age < 18;
+  if (ageScope === 'JOVEM_16_21') return isYoung16To21;
+  // Separação física obrigatória de adultos imposta apenas quando menor18: true (16-17 anos); não bloquear 18-20 em alas adultas
+  if (ageScope === 'ADULTO') return !menor18;
   return true;
 }
 
@@ -186,6 +212,7 @@ export function suggestCompatibleTriageCells(
     inmateId?: string;
     gender: 'M' | 'F';
     dateOfBirth?: string;
+    ageYears?: number | null;
     legalStatus?: LegalStatus;
     crimeFamily?: string;
     riskLevel?: 'BAIXO' | 'MEDIO' | 'ALTO' | 'MAXIMO';
@@ -198,10 +225,13 @@ export function suggestCompatibleTriageCells(
   compatibleCells: TriageCellSuggestion[];
   separationWarnings: string[];
   ageYears: number | null;
+  menor18: boolean;
   isYoungAdult16To21: boolean;
   recommendedDefinitiveBlock: 'BLOCO_A_PESSOAS' | 'BLOCO_B_PROPRIEDADE' | 'BLOCO_C_ORDEM_PUBLICA';
 } {
-  const ageYears = calculateAgeYears(params.dateOfBirth);
+  const ageYears =
+    typeof params.ageYears === 'number' ? params.ageYears : calculateAgeYears(params.dateOfBirth);
+  const menor18 = ageYears !== null && ageYears >= 16 && ageYears < 18;
   const isYoungAdult16To21 = ageYears !== null && ageYears >= 16 && ageYears <= 21;
   const separationWarnings: string[] = [];
 
@@ -212,8 +242,18 @@ export function suggestCompatibleTriageCells(
       ? 'BLOCO_B_PROPRIEDADE'
       : 'BLOCO_C_ORDEM_PUBLICA';
 
-  if (isYoungAdult16To21) {
-    separationWarnings.push(`Jovem Adulto (${ageYears} anos · 16–21): separar de adultos (Art. 15.º/16.º).`);
+  if (ageYears !== null && ageYears < 16) {
+    separationWarnings.push(
+      `Menor de 16 anos (${ageYears} anos): proibido internamento comum; encaminhamento jurisdicional obrigatório (Lei n.º 38/20, art. 17.º).`
+    );
+  } else if (menor18) {
+    separationWarnings.push(
+      `Adolescente / Menor de 18 anos (${ageYears} anos · 16–17): separação física obrigatória de adultos (Lei n.º 38/20, art. 17.º).`
+    );
+  } else if (isYoungAdult16To21) {
+    separationWarnings.push(
+      `Jovem Adulto (${ageYears} anos · 18–21): priorizar ala JOVEM_16_21 se disponível (Art. 15.º/16.º NEP).`
+    );
   }
   if (
     params.legalStatus === 'DETIDO' ||
@@ -244,11 +284,12 @@ export function suggestCompatibleTriageCells(
     separationWarnings.push('Risco elevado: segurança reforçada.');
   }
 
-  if (!est || !isGenderCompatibleWithEstablishment(params.gender, est)) {
+  if (!est || !isGenderCompatibleWithEstablishment(params.gender, est) || (ageYears !== null && ageYears < 16)) {
     return {
       compatibleCells: [],
       separationWarnings,
       ageYears,
+      menor18,
       isYoungAdult16To21,
       recommendedDefinitiveBlock
     };
@@ -262,14 +303,14 @@ export function suggestCompatibleTriageCells(
 
     const ageScope = resolvePavilionAgeScope(pav);
     const riskScope = resolvePavilionRiskScope(pav);
-    const ageExact = isAgeCompatibleWithPavilion(params.dateOfBirth, pav);
+    const ageExact = isAgeCompatibleWithPavilion(ageYears !== null ? ageYears : params.dateOfBirth, pav);
     const riskExact = isRiskOrCrimeFamilyCompatibleWithPavilion(
       params.crimeFamily,
       params.riskLevel,
       pav
     );
 
-    if (isYoungAdult16To21 && ageScope === 'ADULTO') continue;
+    if (menor18 && ageScope === 'ADULTO') continue;
     if (!isYoungAdult16To21 && ageYears !== null && ageYears >= 22 && ageScope === 'JOVEM_16_21') continue;
 
     for (const blk of pav.blocks || []) {
@@ -323,6 +364,7 @@ export function suggestCompatibleTriageCells(
     compatibleCells,
     separationWarnings,
     ageYears,
+    menor18,
     isYoungAdult16To21,
     recommendedDefinitiveBlock
   };
@@ -348,8 +390,11 @@ export function allocateCellOrProvisional(
   params: {
     inmateId: string;
     gender: 'M' | 'F';
+    dateOfBirth?: string;
+    ageYears?: number | null;
     legalStatus?: LegalStatus;
     allocationType?: 'DEFINITIVA' | 'PROVISORIA';
+    isInitialTriage?: boolean;
     provisionalLocationLabel?: string;
     provisionalReason?: string;
     preferredPavilionId?: string;
@@ -358,6 +403,18 @@ export function allocateCellOrProvisional(
     blockIfAlreadyOccupyingAnyCell?: boolean;
   }
 ): AllocationValidationResult {
+  const ageYears =
+    typeof params.ageYears === 'number' ? params.ageYears : calculateAgeYears(params.dateOfBirth);
+  if (ageYears !== null && ageYears < 16) {
+    return {
+      ok: false,
+      statusCode: 422,
+      code: 'MINOR_UNDER_16_JURISDICTIONAL_REFERRAL',
+      message: `Idade apurada (${ageYears} anos) inferior a 16 anos (Lei n.º 38/20, art. 17.º). Proibida a alocação em cela prisional comum — utilizar Encaminhamento Jurisdicional.`
+    };
+  }
+  const menor18 = ageYears !== null && ageYears >= 16 && ageYears < 18;
+
   const estPolicy = resolveEstablishmentGenderPolicy(est);
   if (!isGenderCompatibleWithEstablishment(params.gender, est)) {
     return {
@@ -401,7 +458,7 @@ export function allocateCellOrProvisional(
     }))
   }));
 
-  if (params.allocationType === 'PROVISORIA') {
+  if (params.allocationType === 'PROVISORIA' && !params.preferredCellId?.trim()) {
     const provLoc = (params.provisionalLocationLabel || '').trim();
     if (!provLoc) {
       return {
@@ -415,6 +472,7 @@ export function allocateCellOrProvisional(
     return {
       ok: true,
       allocationType: 'PROVISORIA',
+      physicalPlacementStatus: 'PROVISORIA_SEM_CELA',
       pendingDefinitiveCell: true,
       pavilionId: 'PROVISORIA',
       pavilionName: 'Alocação Provisória',
@@ -502,6 +560,15 @@ export function allocateCellOrProvisional(
       };
     }
 
+    if (menor18 && resolvePavilionAgeScope(targetPav) === 'ADULTO') {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'INCOMPATIBLE_AGE_SEPARATION_MINOR18',
+        message: `Separação Etária Obrigatória (Lei n.º 38/20, art. 17.º): adolescente (${ageYears} anos · menor18) não pode ser alocado ao pavilhão de adultos "${targetPav.name}".`
+      };
+    }
+
     if (!isLegalStatusCompatibleWithPavilion(params.legalStatus, targetPav)) {
       const rule = resolvePavilionAllowedLegalStatus(targetPav);
       return {
@@ -527,6 +594,7 @@ export function allocateCellOrProvisional(
       for (const pav of cleanEstPavilions) {
         if (params.preferredPavilionId && pav.pavilionId !== params.preferredPavilionId) continue;
         if (!isGenderCompatibleWithPavilion(params.gender, pav, est)) continue;
+        if (menor18 && resolvePavilionAgeScope(pav) === 'ADULTO') continue;
         if (strictLegal && !isLegalStatusCompatibleWithPavilion(params.legalStatus, pav)) continue;
         for (const blk of pav.blocks || []) {
           if (params.preferredBlockId && blk.blockId !== params.preferredBlockId) continue;
@@ -580,17 +648,32 @@ export function allocateCellOrProvisional(
     };
   });
 
+  const isTriageStructure = isReceptionOrTriageStructure(targetPav, targetBlk, targetCell);
+  const isProvisionalTriage =
+    params.allocationType === 'PROVISORIA' || Boolean(params.isInitialTriage) || isTriageStructure;
+
   return {
     ok: true,
-    allocationType: 'DEFINITIVA',
-    pendingDefinitiveCell: false,
+    allocationType: isProvisionalTriage ? 'PROVISORIA' : 'DEFINITIVA',
+    physicalPlacementStatus: isProvisionalTriage ? 'PROVISORIA_TRIAGEM' : 'DEFINITIVA',
+    pendingDefinitiveCell: isProvisionalTriage,
     pavilionId: targetPav.pavilionId,
     pavilionName: targetPav.name,
     blockId: targetBlk.blockId,
     blockName: targetBlk.name,
     cellId: targetCell.cellId,
     cellCode: targetCell.code,
-    physicalLocationLabel: `${targetPav.name} · ${targetBlk.name} · Cela ${targetCell.code}`,
+    physicalLocationLabel: isProvisionalTriage
+      ? `Triagem Provisória · ${targetPav.name} · ${targetBlk.name} · Cela ${targetCell.code}`
+      : `${targetPav.name} · ${targetBlk.name} · Cela ${targetCell.code}`,
+    ...(isProvisionalTriage
+      ? {
+          provisionalLocationLabel: `${targetPav.name} · ${targetBlk.name} · Cela ${targetCell.code}`,
+          provisionalReason:
+            params.provisionalReason ||
+            'Receção / Observação 30 dias — aguarda afetação definitiva'
+        }
+      : {}),
     updatedEst: {
       ...est,
       activeInmatesCount: alreadyHoldingCell
@@ -606,23 +689,36 @@ export function previewCellAllocationCompatibility(
   params: {
     inmateId?: string;
     gender: 'M' | 'F';
+    dateOfBirth?: string;
+    ageYears?: number | null;
     legalStatus?: LegalStatus;
     allocationType: 'DEFINITIVA' | 'PROVISORIA';
+    isInitialTriage?: boolean;
     provisionalLocationLabel?: string;
     provisionalReason?: string;
     pavilionId?: string;
     blockId?: string;
     cellId?: string;
   }
-): { valid: boolean; code?: string; message?: string; freeSpots?: number; capacity?: number } {
+): {
+  valid: boolean;
+  code?: string;
+  message?: string;
+  freeSpots?: number;
+  capacity?: number;
+  physicalPlacementStatus?: PhysicalPlacementStatus;
+} {
   if (!est) {
     return { valid: false, code: 'NO_ESTABLISHMENT', message: 'Selecione um estabelecimento homologado.' };
   }
   const res = allocateCellOrProvisional(est, {
     inmateId: params.inmateId || '__preview__',
     gender: params.gender,
+    dateOfBirth: params.dateOfBirth,
+    ageYears: params.ageYears,
     legalStatus: params.legalStatus,
     allocationType: params.allocationType,
+    isInitialTriage: params.isInitialTriage,
     provisionalLocationLabel: params.provisionalLocationLabel,
     provisionalReason: params.provisionalReason,
     preferredPavilionId: params.pavilionId,
@@ -632,7 +728,7 @@ export function previewCellAllocationCompatibility(
   if (!res.ok) {
     return { valid: false, code: res.code, message: res.message };
   }
-  if (params.allocationType === 'DEFINITIVA') {
+  if (res.cellId !== 'SEM_CELA_DEFINITIVA') {
     const pav = est.pavilions?.find((p) => p.pavilionId === res.pavilionId);
     const blk = pav?.blocks?.find((b) => b.blockId === res.blockId);
     const cell = blk?.cells?.find((c) => c.cellId === res.cellId);
@@ -640,11 +736,12 @@ export function previewCellAllocationCompatibility(
       return {
         valid: true,
         freeSpots: getCellFreeSpots(cell, params.inmateId),
-        capacity: cell.capacity
+        capacity: cell.capacity,
+        physicalPlacementStatus: res.physicalPlacementStatus
       };
     }
   }
-  return { valid: true };
+  return { valid: true, physicalPlacementStatus: res.physicalPlacementStatus };
 }
 
 export function resolveLocationDisplay(

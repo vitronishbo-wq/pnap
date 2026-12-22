@@ -163,6 +163,8 @@ export function buildIndexSearchText(item: Partial<NationalInmateIndexItem>): st
     item.fullName,
     item.alias,
     item.biNumber,
+    item.idDocumentNumber,
+    item.idDocumentType,
     item.processNumber,
     item.parentName,
     item.emergencyContactName,
@@ -193,6 +195,20 @@ export function inmateToNationalIndexItem(
     fullName: inmate.profile.fullName,
     alias: inmate.profile.alias,
     biNumber: inmate.profile.biNumber,
+    ...(inmate.profile.idDocumentType ? { idDocumentType: inmate.profile.idDocumentType } : {}),
+    ...(inmate.profile.idDocumentNumber
+      ? { idDocumentNumber: inmate.profile.idDocumentNumber }
+      : {}),
+    ...(inmate.profile.ageVerificationStatus
+      ? { ageVerificationStatus: inmate.profile.ageVerificationStatus }
+      : {}),
+    ...(inmate.profile.menor18 !== undefined ? { menor18: inmate.profile.menor18 } : {}),
+    ...(inmate.physicalPlacementStatus || inmate.admission?.physicalPlacementStatus
+      ? {
+          physicalPlacementStatus:
+            inmate.physicalPlacementStatus || inmate.admission?.physicalPlacementStatus
+        }
+      : {}),
     provinceId: inmate.provinceId,
     provinceName: provinceName || inmate.provinceId.toUpperCase(),
     establishmentId: inmate.establishmentId,
@@ -207,7 +223,7 @@ export function inmateToNationalIndexItem(
     crimeCategory: inmate.legal.crimeCategory,
     penalCodeArticle: inmate.legal.penalCodeArticle,
     parentName: [inmate.profile.fatherName, inmate.profile.motherName]
-      .filter((n) => n && n !== 'Não declarado' && n !== 'Não declarada')
+      .filter((n) => n && n !== 'Não declarado' && n !== 'Não declarada' && n !== 'Desconhecido')
       .join(' / '),
     emergencyContactName: inmate.profile.emergencyContact?.name || '',
     emergencyPhone: inmate.profile.emergencyContact?.phone || '',
@@ -243,7 +259,7 @@ function getCategoryFieldTexts(
     case 'matricula':
       return [item.matricula];
     case 'bi':
-      return [item.biNumber];
+      return [item.biNumber, item.idDocumentNumber || ''];
     case 'parent':
       return [item.parentName, item.emergencyContactName];
     case 'phone':
@@ -528,6 +544,8 @@ export function classifyPrecheckCandidates(
   query: {
     inmateId?: string;
     biNumber?: string;
+    idDocumentType?: string;
+    idDocumentNumber?: string;
     matricula?: string;
     fullName?: string;
     dateOfBirth?: string;
@@ -541,7 +559,13 @@ export function classifyPrecheckCandidates(
   candidates: PrecheckCandidateMatch[];
 } {
   const qId = (query.inmateId || '').trim();
-  const qBi = hasValidBi(query.biNumber) ? normalizeCompactCode(query.biNumber) : '';
+  const qAltDocType = (query.idDocumentType || '').trim().toUpperCase();
+  const qAltDocNum = hasValidBi(query.idDocumentNumber) ? normalizeCompactCode(query.idDocumentNumber) : '';
+  const qBi = hasValidBi(query.biNumber)
+    ? normalizeCompactCode(query.biNumber)
+    : !qAltDocType || qAltDocType === 'BI'
+    ? qAltDocNum
+    : '';
   const qMat = normalizeCompactCode(query.matricula);
   const qName = normalizeSearchText(query.fullName);
   const qNameTokens = tokenizeSearchQuery(query.fullName || '');
@@ -557,8 +581,14 @@ export function classifyPrecheckCandidates(
     let confidence: MatchConfidenceLevel | null = null;
     let score = 0;
 
+    const iAltDocType = (inmate.profile.idDocumentType || 'BI').trim().toUpperCase();
+    const iAltDocNum = hasValidBi(inmate.profile.idDocumentNumber)
+      ? normalizeCompactCode(inmate.profile.idDocumentNumber)
+      : '';
     const iBi = hasValidBi(inmate.profile.biNumber)
       ? normalizeCompactCode(inmate.profile.biNumber)
+      : iAltDocType === 'BI'
+      ? iAltDocNum
       : '';
     const iMat = normalizeCompactCode(inmate.profile.matricula);
     const iName = normalizeSearchText(inmate.profile.fullName);
@@ -574,6 +604,15 @@ export function classifyPrecheckCandidates(
       confidence = 'EXATA';
       score = 980;
       reasons.push('BI normalizado exato');
+    } else if (
+      qAltDocNum &&
+      iAltDocNum &&
+      qAltDocNum === iAltDocNum &&
+      (!qAltDocType || qAltDocType === iAltDocType)
+    ) {
+      confidence = 'EXATA';
+      score = 975;
+      reasons.push(`Documento alternativo (${iAltDocType}) exato`);
     } else if (qMat && qMat.length >= 4 && iMat === qMat) {
       confidence = 'EXATA';
       score = 960;

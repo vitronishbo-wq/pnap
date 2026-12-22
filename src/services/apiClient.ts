@@ -1,11 +1,14 @@
 import { getFirebaseIdToken } from '../firebase';
 import type {
   AdmissionIntakeProperty,
+  AdmissionModality,
   AdmissionPhysicalIntegrityCheck,
   AdmissionPropertyItem,
   AdmissionRecord,
   AdmissionSpecialMedicalCondition,
   AdmissionStateIssuance,
+  AdministrativeFieldStatus,
+  AgeVerificationStatus,
   AgendaTimeWindow,
   AtendimentoClinico,
   AuditLogEvent,
@@ -32,6 +35,7 @@ import type {
   HealthOperationalCounters,
   HealthRecord,
   HealthWorkspaceInmateSummary,
+  IdDocumentType,
   Inmate,
   InmateIncident,
   InmatePrecheckResult,
@@ -43,8 +47,10 @@ import type {
   JudicialCommunicationStatus,
   JudicialCommunicationType,
   JudicialProcess,
+  JuvenileJurisdictionalReferralRecord,
   LegalStatus,
   LegalTransitionRecord,
+  LegitimatingTitleStatus,
   MatriculaEnsinoFormacao,
   MedidaCoacaoType,
   ModalidadeEnsinoFormacao,
@@ -98,9 +104,12 @@ import type {
   TransferOriginCheckoutData,
   TransferRecord,
   TransferRouteIncident,
+  PenalClassificationStatus,
+  PhysicalIntegrityStatus,
   TriagemEntradaSaude,
   VisitRecord,
   VisitorRecord,
+  WarrantEndorsementStatus,
   WorkFitnessConclusion,
   WorkFitnessEvaluationRecord,
   WorkFitnessQueueItem
@@ -326,6 +335,8 @@ export async function fetchNationalIndexViaApi(
 export async function precheckInmateViaApi(query: {
   inmateId?: string;
   biNumber?: string;
+  idDocumentType?: IdDocumentType;
+  idDocumentNumber?: string;
   matricula?: string;
   fullName?: string;
   dateOfBirth?: string;
@@ -391,6 +402,8 @@ export async function homologateEstablishmentViaApi(
 
 export async function admitInmateViaApi(
   payload: Partial<Inmate> & {
+    operationId?: string;
+    isInitialTriage?: boolean;
     reentry?: boolean;
     reentryReason?:
       | 'REINTERNAMENTO_APOS_LIBERTACAO'
@@ -404,6 +417,10 @@ export async function admitInmateViaApi(
     judicialRecidivismSentenceRef?: string;
     intakeProperty?: Partial<AdmissionIntakeProperty>;
     integrityCheck?: Partial<AdmissionPhysicalIntegrityCheck>;
+    declaredAgeYears?: number;
+    ageVerificationStatus?: AgeVerificationStatus;
+    titleValidationStatus?: LegitimatingTitleStatus;
+    penalClassificationStatus?: PenalClassificationStatus;
     notes?: string;
   }
 ) {
@@ -412,6 +429,7 @@ export async function admitInmateViaApi(
     inmate: Inmate;
     admission: AdmissionRecord;
     process: JudicialProcess;
+    idempotentReplay?: boolean;
   }>('/api/pnap/inmates/admission', { method: 'POST', body: payload });
 }
 
@@ -534,20 +552,103 @@ export async function homologateAdmissionProcessViaApi(
 }
 
 export async function registerOriginReturnAdmissionViaApi(payload: {
+  operationId?: string;
   provinceId: ProvinceId;
   establishmentId: string;
   fullName: string;
   matricula?: string;
-  mandateNumber: string;
-  courtName: string;
+  mandateNumber?: string;
+  courtName?: string;
   escortingOfficerName: string;
   escortingOfficerRank?: string;
   escortingOfficerOrgan?: string;
+  originEntity?: string;
   directorReturnOrderRef: string;
   returnReason: string;
+  integrityStatus?: PhysicalIntegrityStatus;
+  injuryNotes?: string;
+  integrityNotes?: string;
 }) {
-  return apiRequest<{ success: boolean; admission: AdmissionRecord }>(
+  return apiRequest<{ success: boolean; admission: AdmissionRecord; idempotentReplay?: boolean }>(
     '/api/pnap/admissions/return-origin',
+    { method: 'POST', body: payload }
+  );
+}
+
+export async function registerJuvenileJurisdictionalReferralViaApi(payload: {
+  operationId?: string;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  fullName: string;
+  dateOfBirth?: string;
+  declaredAgeYears?: number;
+  ageVerificationStatus?: AgeVerificationStatus;
+  admissionModality?: AdmissionModality;
+  legalBasisSummary: string;
+  originEntity?: string;
+  escortingOfficerName?: string;
+  recipientEntityOverride?: string;
+}) {
+  return apiRequest<{
+    success: boolean;
+    referral: JuvenileJurisdictionalReferralRecord;
+    admission: AdmissionRecord;
+    idempotentReplay?: boolean;
+  }>('/api/pnap/admissions/juvenile-referral', { method: 'POST', body: payload });
+}
+
+export async function resolveAdmissionPendencyViaApi(
+  admissionId: string,
+  pendencyId: string,
+  payload: {
+    operationId?: string;
+    expectedVersion?: number;
+    resolutionNote?: string;
+    idDocumentType?: IdDocumentType;
+    idDocumentNumber?: string;
+    biNumber?: string;
+    idDocumentValidity?: string;
+    dateOfBirth?: string;
+    declaredAgeYears?: number;
+    ageVerificationStatus?: AgeVerificationStatus;
+    crimeCategory?: string;
+    penalCodeArticle?: string;
+    titleValidationStatus?: LegitimatingTitleStatus;
+    mandateNumber?: string;
+    courtName?: string;
+    mandateIssueDate?: string;
+    disposalAuthority?: string;
+    integrityStatus?: PhysicalIntegrityStatus;
+    integrityNotes?: string;
+    confidentialityAcknowledged?: boolean;
+    warrantEndorsementStatus?: WarrantEndorsementStatus;
+    fatherName?: string;
+    motherName?: string;
+    filiationStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO'>;
+    residenceAddress?: string;
+    neighborhood?: string;
+    residenceStatus?: Extract<
+      AdministrativeFieldStatus,
+      'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_MORADA_FIXA'
+    >;
+    emergencyContactName?: string;
+    emergencyContactRelationship?: string;
+    emergencyContactPhone?: string;
+    contactStatus?: Extract<
+      AdministrativeFieldStatus,
+      'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_CONTACTO'
+    >;
+  }
+) {
+  return apiRequest<{
+    success: boolean;
+    admission: AdmissionRecord;
+    inmate: Inmate;
+    idempotentReplay?: boolean;
+  }>(
+    `/api/pnap/admissions/${encodeURIComponent(admissionId)}/pendencies/${encodeURIComponent(
+      pendencyId
+    )}/resolve`,
     { method: 'POST', body: payload }
   );
 }

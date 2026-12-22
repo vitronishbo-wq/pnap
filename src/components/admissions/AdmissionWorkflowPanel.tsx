@@ -1,14 +1,20 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  AdmissionPendencyItem,
   AdmissionPropertyItem,
   AdmissionRecord,
   AdmissionSpecialMedicalCondition,
+  AgeVerificationStatus,
   DefinitiveBlockCode,
   HealthRecord,
+  IdDocumentType,
   Inmate,
+  LegitimatingTitleStatus,
+  PhysicalIntegrityStatus,
   PnapUser,
   ProvinceId,
-  PsychicStateClassification
+  PsychicStateClassification,
+  WarrantEndorsementStatus
 } from '../../types/pnap';
 import { pnapStore } from '../../services/pnapStore';
 import {
@@ -20,6 +26,7 @@ import {
   manageAdmissionCourtOficioViaApi,
   recordAdmissionMedicalExam72hViaApi,
   recordAdmissionPsychRehabViaApi,
+  resolveAdmissionPendencyViaApi,
   signObservationConclusionActViaApi
 } from '../../services/apiClient';
 import {
@@ -42,13 +49,15 @@ import {
   canRecordRehabilitationIntake,
   canRegisterAdmissionAndWarrant,
   canRequestClinicalIsolation,
+  canResolveAdmissionPendency,
   canSignObservationConclusionAct,
   evaluateDaysCountdown,
   evaluateSla72hStatus,
   getAdmissionStepIndex,
   redactAdmissionForViewer,
   resolveAdmissionStage,
-  resolveDefinitiveBlockByCrimeFamily
+  resolveDefinitiveBlockByCrimeFamily,
+  resolvePhysicalIntegrityStatus
 } from '../../utils/admissionWorkflow';
 import {
   getCellEffectiveOccupancy,
@@ -99,6 +108,7 @@ type AdmissionFilter =
 
 type ActiveCardAction = {
   admissionId: string;
+  pendencyId?: string;
   mode:
     | 'BIOMETRICS_PROPERTY'
     | 'TRIAGE_CELL'
@@ -111,6 +121,7 @@ type ActiveCardAction = {
     | 'OBSERVATION_ACT'
     | 'INDIVIDUAL_PLAN'
     | 'HOMOLOGATE'
+    | 'PENDENCY_RESOLVE'
     | 'PRINT_DOCS';
 } | null;
 
@@ -228,6 +239,44 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
   // Etapa 5: Homologação (Diretor)
   const [initialRegime, setInitialRegime] = useState<'FECHADO' | 'SEMI_ABERTO' | 'ABERTO'>('FECHADO');
   const [homologNotes, setHomologNotes] = useState('');
+
+  // Regularização de Pendências da Ficha de Primeira Entrada
+  const [pendResolutionNote, setPendResolutionNote] = useState('');
+  const [pendDocType, setPendDocType] = useState<IdDocumentType>('BI');
+  const [pendDocNumber, setPendDocNumber] = useState('');
+  const [pendCrimeCategory, setPendCrimeCategory] = useState('');
+  const [pendPenalArticle, setPendPenalArticle] = useState('');
+  const [pendMandateNumber, setPendMandateNumber] = useState('');
+  const [pendCourtName, setPendCourtName] = useState('');
+  const [pendMandateIssueDate, setPendMandateIssueDate] = useState('');
+  const [pendTitleStatus, setPendTitleStatus] = useState<LegitimatingTitleStatus>('VALIDO');
+  const [pendIntegrityStatus, setPendIntegrityStatus] =
+    useState<PhysicalIntegrityStatus>('SEM_FERIMENTOS_VISIVEIS');
+  const [pendIntegrityNotes, setPendIntegrityNotes] = useState('');
+  const [pendEndorsementStatus, setPendEndorsementStatus] =
+    useState<WarrantEndorsementStatus>('AVERBADO');
+  const [pendDateOfBirth, setPendDateOfBirth] = useState('');
+  const [pendDeclaredAge, setPendDeclaredAge] = useState('');
+  const [pendAgeVerifStatus, setPendAgeVerifStatus] =
+    useState<AgeVerificationStatus>('CONFIRMADA');
+  const [pendFatherName, setPendFatherName] = useState('');
+  const [pendMotherName, setPendMotherName] = useState('');
+  const [pendNeighborhood, setPendNeighborhood] = useState('');
+  const [pendResidenceAddress, setPendResidenceAddress] = useState('');
+  const [pendEmergencyName, setPendEmergencyName] = useState('');
+  const [pendEmergencyPhone, setPendEmergencyPhone] = useState('');
+  const pendencyOpIdRef = useRef<{ key: string; operationId: string } | null>(null);
+
+  const getStablePendencyOpId = (admissionId: string, pendencyId: string) => {
+    const key = `${admissionId}:${pendencyId}`;
+    if (!pendencyOpIdRef.current || pendencyOpIdRef.current.key !== key) {
+      pendencyOpIdRef.current = {
+        key,
+        operationId: `op-pend-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      };
+    }
+    return pendencyOpIdRef.current.operationId;
+  };
 
   const role = currentUser.assignments.role;
   const registerPerm = useMemo(
@@ -825,6 +874,135 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
     }
   };
 
+  // REGULARIZAÇÃO DE PENDÊNCIAS DA FICHA DE PRIMEIRA ENTRADA
+  const handleResolvePendency = async (adm: AdmissionRecord, pend: AdmissionPendencyItem) => {
+    if (pend.category === 'IDENTIFICACAO' && !pendDocNumber.trim()) {
+      setFeedback({ type: 'err', text: 'Informe o número do documento oficial para regularizar a identificação.' });
+      return;
+    }
+    if (
+      pend.category === 'DOCUMENTACAO_PENAL' &&
+      (!pendCrimeCategory.trim() || !pendPenalArticle.trim())
+    ) {
+      setFeedback({ type: 'err', text: 'Informe a categoria criminal e o artigo do CPA.' });
+      return;
+    }
+    if (
+      pend.category === 'ADMINISTRATIVO_FILIACAO' &&
+      !pendFatherName.trim() &&
+      !pendMotherName.trim()
+    ) {
+      setFeedback({ type: 'err', text: 'Informe pelo menos o nome do pai ou da mãe para regularizar a filiação.' });
+      return;
+    }
+    if (
+      pend.category === 'ADMINISTRATIVO_MORADA' &&
+      !pendNeighborhood.trim() &&
+      !pendResidenceAddress.trim()
+    ) {
+      setFeedback({ type: 'err', text: 'Informe o bairro ou a morada completa para regularizar a residência.' });
+      return;
+    }
+    if (
+      pend.category === 'ADMINISTRATIVO_CONTACTO' &&
+      (!pendEmergencyName.trim() || !pendEmergencyPhone.trim())
+    ) {
+      setFeedback({ type: 'err', text: 'Informe o nome e o telefone do contacto familiar.' });
+      return;
+    }
+
+    const linkedInmate = allInmates.find((i) => i.inmateId === adm.inmateId);
+    const basePayload: Parameters<typeof resolveAdmissionPendencyViaApi>[2] = {
+      operationId: getStablePendencyOpId(adm.admissionId, pend.pendencyId),
+      ...(linkedInmate?.version !== undefined ? { expectedVersion: linkedInmate.version } : {}),
+      resolutionNote: pendResolutionNote.trim() || undefined
+    };
+
+    if (pend.category === 'IDENTIFICACAO') {
+      basePayload.idDocumentType = pendDocType;
+      basePayload.idDocumentNumber = pendDocNumber.trim();
+      if (pendDocType === 'BI') {
+        basePayload.biNumber = pendDocNumber.trim();
+      }
+    } else if (pend.category === 'DOCUMENTACAO_PENAL') {
+      basePayload.crimeCategory = pendCrimeCategory.trim();
+      basePayload.penalCodeArticle = pendPenalArticle.trim();
+    } else if (pend.category === 'TITULO_LEGITIMADOR') {
+      basePayload.titleValidationStatus = pendTitleStatus;
+      if (pendMandateNumber.trim()) basePayload.mandateNumber = pendMandateNumber.trim();
+      if (pendCourtName.trim()) basePayload.courtName = pendCourtName.trim();
+      if (pendMandateIssueDate.trim()) basePayload.mandateIssueDate = pendMandateIssueDate.trim();
+    } else if (pend.category === 'INTEGRIDADE_AVALIACAO') {
+      basePayload.integrityStatus = pendIntegrityStatus;
+      if (pendIntegrityNotes.trim()) basePayload.integrityNotes = pendIntegrityNotes.trim();
+    } else if (pend.category === 'SIGILO_CLINICO') {
+      basePayload.confidentialityAcknowledged = true;
+    } else if (pend.category === 'AVERBAMENTO_MANDADO') {
+      basePayload.warrantEndorsementStatus = pendEndorsementStatus;
+    } else if (pend.category === 'IDADE_APURAMENTO') {
+      if (pendDateOfBirth.trim()) basePayload.dateOfBirth = pendDateOfBirth.trim();
+      if (pendDeclaredAge.trim()) basePayload.declaredAgeYears = Number(pendDeclaredAge);
+      basePayload.ageVerificationStatus = pendAgeVerifStatus;
+    } else if (pend.category === 'ADMINISTRATIVO_FILIACAO') {
+      basePayload.fatherName = pendFatherName.trim();
+      basePayload.motherName = pendMotherName.trim();
+      basePayload.filiationStatus = 'PREENCHIDO';
+    } else if (pend.category === 'ADMINISTRATIVO_MORADA') {
+      basePayload.neighborhood = pendNeighborhood.trim();
+      basePayload.residenceAddress = pendResidenceAddress.trim();
+      basePayload.residenceStatus = 'PREENCHIDO';
+    } else if (pend.category === 'ADMINISTRATIVO_CONTACTO') {
+      basePayload.emergencyContactName = pendEmergencyName.trim();
+      basePayload.emergencyContactPhone = pendEmergencyPhone.trim();
+      basePayload.contactStatus = 'PREENCHIDO';
+    }
+
+    if (!apiActive) {
+      const res = pnapStore.resolveAdmissionPendencyOffline(
+        currentUser,
+        adm.admissionId,
+        pend.pendencyId,
+        basePayload
+      );
+      setFeedback({ type: res.success ? 'ok' : 'err', text: res.message });
+      if (res.success) {
+        pendencyOpIdRef.current = null;
+        setActiveAction(null);
+      }
+      return;
+    }
+
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await resolveAdmissionPendencyViaApi(adm.admissionId, pend.pendencyId, basePayload);
+      await syncAfterAdmissionAction(res.admission, res.inmate);
+      if (basePayload.operationId) {
+        pnapStore.markOfflineOperationSynced(basePayload.operationId, {
+          admissionId: res.admission.admissionId,
+          inmateId: res.inmate.inmateId
+        });
+      }
+      pendencyOpIdRef.current = null;
+      setFeedback({
+        type: 'ok',
+        text: `Pendência (${pend.category}) regularizada na FUR ${adm.matricula}.`
+      });
+      setActiveAction(null);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Erro ao regularizar pendência.';
+      if (basePayload.operationId) {
+        pnapStore.markOfflineOperationSyncFailed(basePayload.operationId, errMsg);
+      }
+      setFeedback({
+        type: 'err',
+        text: errMsg
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const printDocAdm = useMemo(
     () =>
       activeAction?.mode === 'PRINT_DOCS'
@@ -966,6 +1144,15 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
                 Boolean(adm.livroEntradaNumber) ||
                 Boolean(adm.integrityCheck?.returnedToOrigin));
 
+            const integrityDisplay = resolvePhysicalIntegrityStatus(adm.integrityCheck);
+            const allPendencies = adm.pendingDocumentations || [];
+            const openPendencies = allPendencies.filter((p) => p.status !== 'RESOLVIDA');
+            const placementStatus =
+              adm.physicalPlacementStatus || adm.triageAllocation?.physicalPlacementStatus;
+            const hasBlockingHomologation =
+              adm.titleValidationStatus === 'IRREGULAR_EM_REVISAO' ||
+              openPendencies.some((p) => p.blockingHomologation);
+
             return (
               <div
                 key={adm.admissionId}
@@ -1086,14 +1273,86 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
                     <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                       <span>{estObj?.name || adm.establishmentId}</span>
                       <span className="text-slate-600">·</span>
-                      <span className="text-amber-300">{adm.crime}</span>
+                      <span
+                        className={
+                          adm.penalClassificationStatus === 'PENDENTE_DE_DOCUMENTACAO'
+                            ? 'text-amber-300 font-semibold'
+                            : 'text-amber-300'
+                        }
+                      >
+                        {adm.penalClassificationStatus === 'PENDENTE_DE_DOCUMENTACAO'
+                          ? 'CPA Pendente (Dec. 272/16)'
+                          : adm.crime}
+                      </span>
                       {adm.admissionModality && (
                         <>
                           <span className="text-slate-600">·</span>
                           <span>{ADMISSION_MODALITY_LABELS[adm.admissionModality]}</span>
                         </>
                       )}
+                      {adm.titleValidationStatus && (
+                        <>
+                          <span className="text-slate-600">·</span>
+                          <span
+                            className={
+                              adm.titleValidationStatus === 'IRREGULAR_EM_REVISAO'
+                                ? 'text-rose-400 font-semibold'
+                                : adm.titleValidationStatus === 'PENDENTE_ESCLARECIMENTO'
+                                ? 'text-amber-300 font-semibold'
+                                : 'text-emerald-300'
+                            }
+                          >
+                            Título: {adm.titleValidationStatus}
+                          </span>
+                        </>
+                      )}
+                      <span className="text-slate-600">·</span>
+                      <span
+                        className={
+                          integrityDisplay === 'COM_FERIMENTOS'
+                            ? 'text-rose-400 font-semibold'
+                            : integrityDisplay === 'NAO_AVALIADO'
+                            ? 'text-amber-300 font-semibold'
+                            : integrityDisplay === 'SEM_FERIMENTOS_VISIVEIS'
+                            ? 'text-emerald-300'
+                            : 'text-slate-400'
+                        }
+                      >
+                        {integrityDisplay === 'COM_FERIMENTOS'
+                          ? 'Com Ferimentos (Urgente)'
+                          : integrityDisplay === 'SEM_FERIMENTOS_VISIVEIS'
+                          ? 'Sem Ferimentos Visíveis'
+                          : integrityDisplay === 'NAO_AVALIADO'
+                          ? 'Integridade Não Avaliada'
+                          : 'Registo Legado (Sem Tri-Estado)'}
+                      </span>
+                      {placementStatus && (
+                        <>
+                          <span className="text-slate-600">·</span>
+                          <span className="text-sky-300 font-mono text-[10px]">
+                            Alocação: {placementStatus}
+                          </span>
+                        </>
+                      )}
+                      {openPendencies.length > 0 && (
+                        <>
+                          <span className="text-slate-600">·</span>
+                          <span className="text-amber-300 font-semibold">
+                            {openPendencies.length} pendência(s)
+                          </span>
+                        </>
+                      )}
                     </div>
+
+                    {adm.urgentCommunications && adm.urgentCommunications.length > 0 && (
+                      <div className="text-[10px] text-rose-200 font-mono flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        {adm.urgentCommunications.slice(0, 2).map((uc) => (
+                          <span key={uc.communicationId}>
+                            Com. Urgente {uc.protocolNumber} · {uc.recipientEntity}
+                          </span>
+                        ))}
+                      </div>
+                    )}
 
                     {isReturnedOrigin && adm.integrityCheck && (
                       <div className="text-[11px] text-rose-300 bg-rose-950/50 border border-rose-800/60 rounded-lg px-2.5 py-1.5 font-mono">
@@ -1319,6 +1578,114 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
                         {adm.homologation.homologatedByName} · {adm.homologation.digitalSignatureHash}
                       </div>
                     )}
+
+                    {/* Comunicações Urgentes Configuráveis */}
+                    {adm.urgentCommunications && adm.urgentCommunications.length > 0 && (
+                      <div className="border-t border-rose-900/40 pt-2 space-y-1 text-[10px]">
+                        <div className="font-bold text-rose-300 uppercase">
+                          Comunicações Urgentes Registadas
+                        </div>
+                        {adm.urgentCommunications.map((uc) => (
+                          <div key={uc.communicationId} className="text-rose-200 font-mono">
+                            {uc.protocolNumber} · {uc.recipientEntity} ({uc.trigger}) · {uc.sentAt.split('T')[0]}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Lista de Pendências Documentais & Operacionais com RBAC Granular */}
+                    {allPendencies.length > 0 && (
+                      <div className="border-t border-amber-900/40 pt-2 space-y-1.5 text-[10px]">
+                        <div className="font-bold text-amber-300 uppercase">
+                          Pendências da Ficha de Primeira Entrada ({openPendencies.length} abertas)
+                        </div>
+                        {allPendencies.map((p) => {
+                          const pPerm = canResolveAdmissionPendency(currentUser, adm, p.category);
+                          return (
+                            <div
+                              key={p.pendencyId}
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 bg-[#10233f] border border-blue-900/50 rounded-lg px-2.5 py-1.5"
+                            >
+                              <div className="space-y-0.5">
+                                <div className="font-semibold text-slate-200">
+                                  [{p.status}] {p.category}
+                                  {p.blockingHomologation && p.status !== 'RESOLVIDA' && (
+                                    <span className="text-rose-400 ml-1.5">· Bloqueia Homologação</span>
+                                  )}
+                                </div>
+                                <div className="text-slate-400">{p.description}</div>
+                                {p.status === 'RESOLVIDA' && p.resolvedByName && (
+                                  <div className="text-emerald-300 font-mono">
+                                    Resolvida por {p.resolvedByName} em {p.resolvedAt?.split('T')[0]}
+                                    {p.resolutionNote ? ` · ${p.resolutionNote}` : ''}
+                                  </div>
+                                )}
+                              </div>
+                              {p.status !== 'RESOLVIDA' && !isReturnedOrigin && (
+                                pPerm.allowed ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPendResolutionNote('');
+                                      setPendDocType(adm.idDocumentType || 'BI');
+                                      setPendDocNumber('');
+                                      setPendCrimeCategory(
+                                        adm.penalClassificationStatus === 'PENDENTE_DE_DOCUMENTACAO'
+                                          ? ''
+                                          : adm.crime || ''
+                                      );
+                                      setPendPenalArticle(inmate?.legal.penalCodeArticle || '');
+                                      setPendMandateNumber(adm.mandateNumber || '');
+                                      setPendCourtName(adm.courtName || '');
+                                      setPendMandateIssueDate(adm.mandateIssueDate || '');
+                                      setPendTitleStatus('VALIDO');
+                                      setPendIntegrityStatus('SEM_FERIMENTOS_VISIVEIS');
+                                      setPendIntegrityNotes('');
+                                      setPendEndorsementStatus('AVERBADO');
+                                      setPendDateOfBirth(adm.inmateDateOfBirth || '');
+                                      setPendDeclaredAge(
+                                        adm.inmateAgeAtEntry !== undefined
+                                          ? String(adm.inmateAgeAtEntry)
+                                          : ''
+                                      );
+                                      setPendAgeVerifStatus('CONFIRMADA');
+                                      setPendFatherName(inmate?.profile.fatherName || '');
+                                      setPendMotherName(inmate?.profile.motherName || '');
+                                      setPendNeighborhood(inmate?.profile.neighborhood || '');
+                                      setPendResidenceAddress(inmate?.profile.residenceAddress || '');
+                                      setPendEmergencyName(inmate?.profile.emergencyContact?.name || '');
+                                      setPendEmergencyPhone(inmate?.profile.emergencyContact?.phone || '');
+                                      setActiveAction(
+                                        isEditing &&
+                                          activeAction?.mode === 'PENDENCY_RESOLVE' &&
+                                          activeAction?.pendencyId === p.pendencyId
+                                          ? null
+                                          : {
+                                              admissionId: adm.admissionId,
+                                              pendencyId: p.pendencyId,
+                                              mode: 'PENDENCY_RESOLVE'
+                                            }
+                                      );
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-[10px] whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    Regularizar
+                                  </button>
+                                ) : (
+                                  <span
+                                    title={pPerm.reason}
+                                    className="text-[10px] text-slate-500 flex items-center gap-1 shrink-0"
+                                  >
+                                    <Lock className="w-3 h-3" />
+                                    <span>Restrito</span>
+                                  </span>
+                                )
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1388,7 +1755,7 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
                       type="button"
                       onClick={() => {
                         const firstSug = triageSuggestions.compatibleCells[0];
-                        setTriageAllocType(adm.triageAllocation?.allocationType || 'DEFINITIVA');
+                        setTriageAllocType(adm.triageAllocation?.allocationType || 'PROVISORIA');
                         setTriagePavilionId(
                           adm.triageAllocation?.pavilionId || firstSug?.pavilionId || ''
                         );
@@ -2907,12 +3274,261 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
                   </div>
                 )}
 
+                {/* DRAWER REGULARIZAÇÃO DE PENDÊNCIAS */}
+                {isEditing &&
+                  activeAction?.mode === 'PENDENCY_RESOLVE' &&
+                  (() => {
+                    const targetPend = allPendencies.find(
+                      (x) => x.pendencyId === activeAction.pendencyId && x.status !== 'RESOLVIDA'
+                    );
+                    if (!targetPend) return null;
+                    return (
+                      <div className="bg-[#0b192c] p-3 rounded-xl border border-amber-700/60 space-y-2.5 text-xs">
+                        <div className="font-bold text-amber-300">
+                          Regularizar Pendência · {targetPend.category}
+                        </div>
+                        <div className="text-[11px] text-slate-300">{targetPend.description}</div>
+
+                        {targetPend.category === 'IDENTIFICACAO' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <select
+                              value={pendDocType}
+                              onChange={(e) => setPendDocType(e.target.value as IdDocumentType)}
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            >
+                              <option value="BI">Bilhete de Identidade (BI)</option>
+                              <option value="PASSAPORTE">Passaporte</option>
+                              <option value="CEDULA_PESSOAL">Cédula Pessoal</option>
+                              <option value="CARTAO_RESIDENTE">Cartão de Residente</option>
+                              <option value="OUTRO">Outro Documento Oficial</option>
+                            </select>
+                            <input
+                              type="text"
+                              value={pendDocNumber}
+                              onChange={(e) => setPendDocNumber(e.target.value)}
+                              placeholder="Número do documento oficial *"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white font-mono text-[11px]"
+                            />
+                          </div>
+                        )}
+
+                        {targetPend.category === 'DOCUMENTACAO_PENAL' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              value={pendCrimeCategory}
+                              onChange={(e) => setPendCrimeCategory(e.target.value)}
+                              placeholder="Tipificação / Crime CPA *"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                            <input
+                              type="text"
+                              value={pendPenalArticle}
+                              onChange={(e) => setPendPenalArticle(e.target.value)}
+                              placeholder="Artigo do CPA (ex: Art. 391.º CPA) *"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                          </div>
+                        )}
+
+                        {targetPend.category === 'TITULO_LEGITIMADOR' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <select
+                              value={pendTitleStatus}
+                              onChange={(e) =>
+                                setPendTitleStatus(e.target.value as LegitimatingTitleStatus)
+                              }
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            >
+                              <option value="VALIDO">Título Válido e Regularizado</option>
+                              <option value="PENDENTE_ESCLARECIMENTO">Pendente de Esclarecimento</option>
+                              <option value="IRREGULAR_EM_REVISAO">Irregular em Revisão</option>
+                            </select>
+                            <input
+                              type="text"
+                              value={pendMandateNumber}
+                              onChange={(e) => setPendMandateNumber(e.target.value)}
+                              placeholder="N.º do Mandado / Ordem Escrita"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white font-mono text-[11px]"
+                            />
+                            <input
+                              type="text"
+                              value={pendCourtName}
+                              onChange={(e) => setPendCourtName(e.target.value)}
+                              placeholder="Autoridade / Tribunal Emissor"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                            <input
+                              type="date"
+                              value={pendMandateIssueDate}
+                              onChange={(e) => setPendMandateIssueDate(e.target.value)}
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                          </div>
+                        )}
+
+                        {targetPend.category === 'INTEGRIDADE_AVALIACAO' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <select
+                              value={pendIntegrityStatus}
+                              onChange={(e) =>
+                                setPendIntegrityStatus(e.target.value as PhysicalIntegrityStatus)
+                              }
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            >
+                              <option value="SEM_FERIMENTOS_VISIVEIS">Sem Ferimentos Visíveis</option>
+                              <option value="COM_FERIMENTOS">Com Ferimentos (Protocolo Urgente)</option>
+                            </select>
+                            <input
+                              type="text"
+                              value={pendIntegrityNotes}
+                              onChange={(e) => setPendIntegrityNotes(e.target.value)}
+                              placeholder="Registo clínico / lesões observadas"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                          </div>
+                        )}
+
+                        {targetPend.category === 'AVERBAMENTO_MANDADO' && (
+                          <select
+                            value={pendEndorsementStatus}
+                            onChange={(e) =>
+                              setPendEndorsementStatus(e.target.value as WarrantEndorsementStatus)
+                            }
+                            className="w-full bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                          >
+                            <option value="AVERBADO">Averbado pelo Condutor na Portaria</option>
+                            <option value="NAO_APLICAVEL">Não Aplicável à Modalidade</option>
+                          </select>
+                        )}
+
+                        {targetPend.category === 'IDADE_APURAMENTO' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <input
+                              type="date"
+                              value={pendDateOfBirth}
+                              onChange={(e) => setPendDateOfBirth(e.target.value)}
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              max={110}
+                              value={pendDeclaredAge}
+                              onChange={(e) => setPendDeclaredAge(e.target.value)}
+                              placeholder="Idade apurada (anos)"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                            <select
+                              value={pendAgeVerifStatus}
+                              onChange={(e) =>
+                                setPendAgeVerifStatus(e.target.value as AgeVerificationStatus)
+                              }
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            >
+                              <option value="CONFIRMADA">Idade Confirmada</option>
+                              <option value="PRESUMIDA_DOCUMENTADA">Presumida Documentada</option>
+                            </select>
+                          </div>
+                        )}
+
+                        {targetPend.category === 'ADMINISTRATIVO_FILIACAO' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              value={pendFatherName}
+                              onChange={(e) => setPendFatherName(e.target.value)}
+                              placeholder="Nome do Pai"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                            <input
+                              type="text"
+                              value={pendMotherName}
+                              onChange={(e) => setPendMotherName(e.target.value)}
+                              placeholder="Nome da Mãe"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                          </div>
+                        )}
+
+                        {targetPend.category === 'ADMINISTRATIVO_MORADA' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              value={pendNeighborhood}
+                              onChange={(e) => setPendNeighborhood(e.target.value)}
+                              placeholder="Bairro / Município"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                            <input
+                              type="text"
+                              value={pendResidenceAddress}
+                              onChange={(e) => setPendResidenceAddress(e.target.value)}
+                              placeholder="Morada completa"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                          </div>
+                        )}
+
+                        {targetPend.category === 'ADMINISTRATIVO_CONTACTO' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              value={pendEmergencyName}
+                              onChange={(e) => setPendEmergencyName(e.target.value)}
+                              placeholder="Contacto familiar / representante"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                            <input
+                              type="text"
+                              value={pendEmergencyPhone}
+                              onChange={(e) => setPendEmergencyPhone(e.target.value)}
+                              placeholder="Telefone (+244...)"
+                              className="bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                            />
+                          </div>
+                        )}
+
+                        <input
+                          type="text"
+                          value={pendResolutionNote}
+                          onChange={(e) => setPendResolutionNote(e.target.value)}
+                          placeholder="Nota / referência documental da regularização (opcional)"
+                          className="w-full bg-[#10233f] border border-amber-700/70 rounded-xl px-2.5 py-1.5 text-white text-[11px]"
+                        />
+
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setActiveAction(null)}
+                            className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleResolvePendency(adm, targetPend)}
+                            className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            Confirmar Regularização
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                 {/* DRAWER ETAPA 5C: HOMOLOGAR PROCESSO INDIVIDUAL (EXCLUSIVO DIRETOR) */}
                 {isEditing && activeAction?.mode === 'HOMOLOGATE' && (
                   <div className="bg-[#0b192c] p-3 rounded-xl border border-emerald-700/60 space-y-2.5 text-xs">
                     <div className="font-bold text-emerald-300">
                       Etapa 5 — Homologar Processo Individual e Definir Regime Inicial
                     </div>
+                    {hasBlockingHomologation && (
+                      <div className="text-[11px] text-rose-300 bg-rose-950/50 border border-rose-800/60 rounded-lg px-2.5 py-1.5">
+                        Homologação bloqueada: existem pendências impeditivas abertas ou título legitimador em revisão ({adm.titleValidationStatus}). Regularize antes de homologar.
+                      </div>
+                    )}
                     {adm.medicalTriage72h?.operationalRiskAlerts &&
                       adm.medicalTriage72h.operationalRiskAlerts.length > 0 && (
                         <div className="text-[11px] text-amber-300">
@@ -2956,7 +3572,7 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
                       </button>
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || hasBlockingHomologation}
                         onClick={() => handleStage5Action(adm, 'HOMOLOGATE')}
                         className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-50"
                       >
@@ -2976,6 +3592,7 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
                   !actPerm.allowed &&
                   !planPerm.allowed &&
                   !homPerm.allowed &&
+                  openPendencies.every((p) => !canResolveAdmissionPendency(currentUser, adm, p.category).allowed) &&
                   !isReturnedOrigin &&
                   stage !== 'HOMOLOGADO' && (
                     <div className="text-[10px] text-slate-400 flex items-center gap-1 pt-0.5">

@@ -245,13 +245,58 @@ export type LegacyCustodyStatus = 'ATIVO' | 'TRANSFERIDO' | 'LIBERTADO' | 'EVADI
  * Melhoria 1: Bloqueio de Identidade Única Nacional (previne duplicação de matrícula/BI em reentradas ou recapturas)
  */
 export interface IdentityLock {
-  lockKey: string; // ex: BI normalizado ou chave composta nacional
+  lockKey: string; // ex: bi-..., mat-..., doc-<TIPO>-...
   inmateId: string;
   matricula: string;
+  normalizedMatricula?: string;
   normalizedBiNumber: string;
+  idDocumentType?: IdDocumentType;
+  normalizedDocumentNumber?: string;
+  migratedToLockKey?: string;
   fullNameNormalized: string;
   activeCustodyState: CustodyState;
   lastUpdated: string;
+}
+
+export type OperationIdempotencyType =
+  | 'ADMIT_INMATE'
+  | 'JUVENILE_REFERRAL'
+  | 'RETURN_ORIGIN'
+  | 'RESOLVE_PENDENCY';
+
+export interface OperationIdempotencyLock {
+  lockKey: string; // ex: op-<sha256>
+  recordKind: 'OPERATION_LOCK';
+  operationType: OperationIdempotencyType;
+  uid: string;
+  opHash: string;
+  payloadHash?: string;
+  targetId?: string;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  admissionId: string;
+  inmateId?: string;
+  referralId?: string;
+  processNumber?: string;
+  createdAt: string;
+}
+
+export type OfflineSyncStatus = 'PENDING_SYNC' | 'SYNCED' | 'SYNC_FAILED';
+
+export interface OfflineOperationSyncRecord {
+  operationId: string;
+  operationType: OperationIdempotencyType | 'STAGE_ACTION';
+  uid: string;
+  syncStatus: OfflineSyncStatus;
+  targetId?: string;
+  admissionId?: string;
+  inmateId?: string;
+  payloadHash?: string;
+  createdAt: string;
+  updatedAt: string;
+  syncedAt?: string;
+  lastError?: string;
+  attempts: number;
 }
 
 export type ProcessPhaseStatus =
@@ -677,6 +722,8 @@ export type InitialScreeningStatus =
   | 'TRIAGEM_OPERACIONAL_CONCLUIDA'
   | 'AVALIADO_SAUDE';
 
+export type ConfidentialityAckStatus = 'CONFIRMADO' | 'PENDENTE';
+
 export interface HealthAlertSummary {
   hasActiveAlerts: boolean;
   infectiousRisk: boolean;
@@ -688,6 +735,7 @@ export interface HealthAlertSummary {
   clinicalReferralPriority?: ClinicalReferralPriority;
   initialScreeningStatus?: InitialScreeningStatus;
   confidentialityAcknowledged?: boolean;
+  confidentialityAckStatus?: ConfidentialityAckStatus;
   lastTriagedAt?: string;
   gestanteMes?: number;
   restricaoCela?: string;
@@ -892,6 +940,18 @@ export type EducationLevelCode =
   | 'ENSINO_SUPERIOR'
   | 'NAO_DECLARADO';
 
+export type AdministrativeFieldStatus =
+  | 'PREENCHIDO'
+  | 'NAO_DECLARADO'
+  | 'DESCONHECIDO'
+  | 'SEM_MORADA_FIXA'
+  | 'SEM_CONTACTO';
+
+export type AgeVerificationStatus =
+  | 'CONFIRMADA'
+  | 'PRESUMIDA_DOCUMENTADA'
+  | 'DESCONHECIDA';
+
 export interface InmateProfile {
   inmateId: string;
   matricula: string; // ex: LA-2024-0012
@@ -899,10 +959,16 @@ export interface InmateProfile {
   idDocumentType?: IdDocumentType;
   idDocumentNumber?: string;
   idDocumentValidity?: string; // YYYY-MM-DD (quando aplicável)
+  noDocumentReason?: string;
+  provisionalVerificationMethod?: string;
   fullName: string;
   alias?: string;     // Alcunha principal
   otherKnownNames?: string[]; // Alcunhas e outros nomes conhecidos
   dateOfBirth: string;
+  ageYearsAtEntry?: number;
+  ageVerificationStatus?: AgeVerificationStatus;
+  ageEvidenceNote?: string;
+  menor18?: boolean;
   gender: 'M' | 'F';
   nationality?: string;
   maritalStatus?: MaritalStatus;
@@ -910,17 +976,22 @@ export interface InmateProfile {
   educationLevel?: EducationLevelCode;
   fatherName: string;
   motherName: string;
+  filiationStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO'>;
   emergencyContact: {
     name: string;
     relationship: string; // Parente (ex: Mãe, Irmão, Esposa)
     phone: string;
   };
+  contactStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_CONTACTO'>;
+  contactUnavailableReason?: string;
   secondaryEmergencyContact?: {
     name: string;
     relationship: string;
     phone: string;
   };
   neighborhood: string; // Bairro de residência
+  residenceStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_MORADA_FIXA'>;
+  residenceUnavailableReason?: string;
   provinceOfOrigin: string; // Província de naturalidade ou Estrangeiro / Outra
   birthMunicipality?: string;
   birthCommune?: string;
@@ -972,10 +1043,121 @@ export type PreventiveDetentionBasis =
 
 export type AdmissionModality =
   | 'MANDADO_JUDICIAL_MP'
-  | 'APRESENTACAO_VOLUNTARIA'
+  | 'APRESENTACAO_VOLUNTARIA_COM_ORDEM'
+  | 'APRESENTACAO_VOLUNTARIA_ESPONTANEA'
+  | 'APRESENTACAO_VOLUNTARIA' // legado retrocompatível
   | 'TRANSFERENCIA'
   | 'EM_TRANSITO'
-  | 'CAPTURA_FLAGRANTE_EVADIDO';
+  | 'CAPTURA_FLAGRANTE_DELITO'
+  | 'CAPTURA_EVADIDO'
+  | 'CAPTURA_FLAGRANTE_EVADIDO'; // legado retrocompatível
+
+export type LegitimatingTitleStatus =
+  | 'VALIDO'
+  | 'PENDENTE_ESCLARECIMENTO'
+  | 'IRREGULAR_EM_REVISAO';
+
+export type PenalClassificationStatus =
+  | 'CLASSIFICADA_CPA'
+  | 'PENDENTE_DE_DOCUMENTACAO';
+
+export type PhysicalIntegrityStatus =
+  | 'SEM_FERIMENTOS_VISIVEIS'
+  | 'COM_FERIMENTOS'
+  | 'NAO_AVALIADO';
+
+export type PhysicalIntegrityLegacyDisplayStatus =
+  | PhysicalIntegrityStatus
+  | 'LEGADO_SEM_TRI_ESTADO';
+
+export type WarrantEndorsementStatus =
+  | 'AVERBADO'
+  | 'PENDENTE'
+  | 'NAO_APLICAVEL';
+
+export type PhysicalPlacementStatus =
+  | 'PROVISORIA_TRIAGEM'
+  | 'PROVISORIA_SEM_CELA'
+  | 'DEFINITIVA';
+
+export type AdmissionPendencyCategory =
+  | 'IDENTIFICACAO'
+  | 'IDADE_APURAMENTO'
+  | 'DOCUMENTACAO_PENAL'
+  | 'TITULO_LEGITIMADOR'
+  | 'INTEGRIDADE_AVALIACAO'
+  | 'TRIAGEM_CLINICA'
+  | 'SIGILO_CLINICO'
+  | 'ADMINISTRATIVO_FILIACAO'
+  | 'ADMINISTRATIVO_MORADA'
+  | 'ADMINISTRATIVO_CONTACTO'
+  | 'ALOCACAO_DEFINITIVA'
+  | 'AVERBAMENTO_MANDADO';
+
+export type AdmissionPendencyStatus = 'ABERTA' | 'EM_REVISAO' | 'RESOLVIDA';
+
+export interface AdmissionPendencyItem {
+  pendencyId: string;
+  category: AdmissionPendencyCategory;
+  status: AdmissionPendencyStatus;
+  title: string;
+  description: string;
+  blockingHomologation?: boolean;
+  legalRef?: string;
+  openedAt: string;
+  openedByUid: string;
+  openedByName: string;
+  openedByRole: UserRole;
+  resolvedAt?: string;
+  resolvedByUid?: string;
+  resolvedByName?: string;
+  resolvedByRole?: UserRole;
+  resolutionNote?: string;
+  operationId?: string;
+  payloadHash?: string;
+}
+
+export type UrgentCommunicationTrigger =
+  | 'COM_FERIMENTOS'
+  | 'MENOR_16'
+  | 'TITULO_IRREGULAR'
+  | 'TIPIFICACAO_PENDENTE';
+
+export interface UrgentCommunicationRecord {
+  communicationId: string;
+  trigger: UrgentCommunicationTrigger;
+  modality?: AdmissionModality;
+  recipientRole: string;
+  recipientEntity: string;
+  protocolNumber: string;
+  summary: string;
+  sentAt: string;
+  sentByUid: string;
+  sentByName: string;
+  sentByRole: UserRole;
+  status: 'REGISTADA' | 'ENVIADA' | 'CONFIRMADA';
+}
+
+export interface JuvenileJurisdictionalReferralRecord {
+  referralId: string;
+  fullName: string;
+  ageYears?: number;
+  ageVerificationStatus: AgeVerificationStatus;
+  provinceId: ProvinceId;
+  establishmentId: string;
+  admissionModality: AdmissionModality;
+  legalBasisSummary: string;
+  originEntity?: string;
+  escortingOfficerName?: string;
+  recipientCourtOrOrgan: string;
+  protocolNumber: string;
+  referredAt: string;
+  referredByUid: string;
+  referredByName: string;
+  urgentCommunications: UrgentCommunicationRecord[];
+  status: 'ENCAMINHAMENTO_JURISDICIONAL_REGISTADO';
+  operationId?: string;
+}
 
 export type WarrantIssuerType = 'TRIBUNAL' | 'PGR' | 'SIC' | 'POLICIA_NACIONAL';
 
@@ -1020,7 +1202,10 @@ export type DefinitiveBlockCode =
   | 'BLOCO_C_ORDEM_PUBLICA';
 
 export interface AdmissionPhysicalIntegrityCheck {
-  hasVisibleInjuries: boolean;
+  integrityStatus?: PhysicalIntegrityStatus;
+  hasVisibleInjuries?: boolean; // derivado/retrocompatível — nunca usar ausência de integrityStatus como SEM_FERIMENTOS_VISIVEIS
+  integrityNotes?: string;
+  injuryNotes?: string;
   medicalOriginCertificateNumber?: string;
   medicalOriginCertificateAttached?: boolean;
   acuteHealthFlag?: boolean;
@@ -1030,6 +1215,10 @@ export interface AdmissionPhysicalIntegrityCheck {
   escortingOfficerName?: string;
   escortingOfficerRank?: string;
   escortingOfficerOrgan?: string;
+  originEntity?: string;
+  portariaDocumentType?: string;
+  portariaDocumentNumber?: string;
+  warrantEndorsementStatus?: WarrantEndorsementStatus;
   warrantReverseEndorsed?: boolean;
   checkedAt: string;
   checkedByUid: string;
@@ -1314,10 +1503,13 @@ export interface InmateAdmission {
   allocationHistory?: AllocationHistoryEntry[];
   regimeHistory?: RegimeChangeHistoryEntry[];
   allocationType?: 'DEFINITIVA' | 'PROVISORIA';
+  physicalPlacementStatus?: PhysicalPlacementStatus;
   provisionalLocationLabel?: string;
   provisionalReason?: string;
   pendingDefinitiveCell?: boolean;
   physicalLocationLabel?: string;
+  titleValidationStatus?: LegitimatingTitleStatus;
+  penalClassificationStatus?: PenalClassificationStatus;
 }
 
 export interface AllocationHistoryEntry {
@@ -1455,6 +1647,9 @@ export interface InmateLegal {
   legalStatus: Exclude<LegalStatus, 'EXTINTO'>;
   crimeCategory: string; // ex: Roubo Qualificado, Homicídio, Burla por Defraudação
   penalCodeArticle: string;
+  penalClassificationStatus?: PenalClassificationStatus;
+  titleValidationStatus?: LegitimatingTitleStatus;
+  titleValidationNotes?: string;
   initialDetentionDate?: string;
   totalSentenceYears: number;
   totalSentenceMonths: number;
@@ -1793,11 +1988,15 @@ export interface Inmate {
   // Campos da Máquina de Estados Formal & 8 Melhorias (Fase 1)
   version?: number; // Controlo de concorrência otimista (obrigatório em transações Phase 2+)
   custodyState?: CustodyState; // Estado físico formal ortogonal ao jurídico
+  physicalPlacementStatus?: PhysicalPlacementStatus; // 3.ª dimensão ortogonal: colocação física (provisória triagem / sem cela / definitiva)
   consolidatedLegalStatus?: LegalStatus; // Consolidação automática dos N processos judiciais
   activeProcessesCount?: number; // Bloqueia soltura definitiva se > 0
   identityLockKey?: string; // Referência para /pnap_identity_locks/{lockKey}
+  alternativeDocLockKey?: string; // Referência secundária para documento alternativo (/pnap_identity_locks/{docLockKey})
   healthAlerts?: HealthAlertSummary; // Projeção operacional não-clínica
   pendingTransferId?: string; // Guia de transferência ativa em trânsito
+  pendingDocumentations?: AdmissionPendencyItem[]; // Pendências operacionais/jurídicas/clínicas embutidas na FUR
+  urgentCommunications?: UrgentCommunicationRecord[]; // Registo auditado de comunicações urgentes na admissão
   lastMovementAt?: string;
   updatedAt?: string;
   updatedBy?: string;
@@ -1912,6 +2111,11 @@ export interface NationalInmateIndexItem {
   passDueAt?: string;
   reentryCount?: number;
   activeProcessesCount?: number;
+  idDocumentType?: IdDocumentType;
+  idDocumentNumber?: string;
+  ageVerificationStatus?: AgeVerificationStatus;
+  menor18?: boolean;
+  physicalPlacementStatus?: PhysicalPlacementStatus;
 }
 
 export type TransferStatus =
@@ -2100,6 +2304,8 @@ export interface AdmissionRecord {
   modelo4Number?: string;
   modelo4ANumber?: string;
   admissionModality?: AdmissionModality;
+  titleValidationStatus?: LegitimatingTitleStatus;
+  penalClassificationStatus?: PenalClassificationStatus;
   warrantIssuerType?: WarrantIssuerType;
   disposalAuthority?: string;
   mandateNumber?: string;
@@ -2112,8 +2318,13 @@ export interface AdmissionRecord {
   penaltyHalfDate?: string;
   endOfSentenceDate?: string;
   inmateGender?: 'M' | 'F';
+  idDocumentType?: IdDocumentType;
+  idDocumentNumber?: string;
+  biNumber?: string;
   inmateDateOfBirth?: string;
   inmateAgeAtEntry?: number;
+  ageVerificationStatus?: AgeVerificationStatus;
+  menor18?: boolean;
   nationality?: string;
   isForeigner?: boolean;
   consularNotificationSent?: boolean;
@@ -2123,12 +2334,15 @@ export interface AdmissionRecord {
   integrityCheck?: AdmissionPhysicalIntegrityCheck;
   stage?: AdmissionWorkflowStage;
   stageHistory?: AdmissionStageHistoryEntry[];
+  physicalPlacementStatus?: PhysicalPlacementStatus;
   triageAllocation?: {
     pavilionId: string;
     pavilionName?: string;
     blockId: string;
     cellId: string;
     allocationType: 'DEFINITIVA' | 'PROVISORIA';
+    physicalPlacementStatus?: PhysicalPlacementStatus;
+    pendingDefinitiveCell?: boolean;
     physicalLocationLabel?: string;
     directorOverrideReason?: string;
     updatedAt?: string;
@@ -2147,6 +2361,14 @@ export interface AdmissionRecord {
   processPreparedAt?: string;
   processPreparedByName?: string;
   homologation?: AdmissionProcessHomologation;
+  pendingDocumentations?: AdmissionPendencyItem[];
+  urgentCommunications?: UrgentCommunicationRecord[];
+  lastOperationId?: string;
+  processedOperationIds?: string[];
+  syncStatus?: OfflineSyncStatus;
+  operationId?: string;
+  syncError?: string;
+  juvenileReferral?: JuvenileJurisdictionalReferralRecord;
 }
 
 export type ExitModality =

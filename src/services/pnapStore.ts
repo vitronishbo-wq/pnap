@@ -50,6 +50,7 @@ import {
   AdmissionMedicalTriage72h,
   AdmissionModality,
   AdmissionObservationAct,
+  AdmissionPendencyItem,
   AdmissionPhysicalIntegrityCheck,
   AdmissionPropertyItem,
   AdmissionPsychologyInterview,
@@ -58,6 +59,16 @@ import {
   AdmissionStageHistoryEntry,
   AdmissionStateIssuance,
   AdmissionWorkflowStage,
+  AdministrativeFieldStatus,
+  AgeVerificationStatus,
+  ConfidentialityAckStatus,
+  JuvenileJurisdictionalReferralRecord,
+  LegitimatingTitleStatus,
+  PenalClassificationStatus,
+  PhysicalIntegrityStatus,
+  PhysicalPlacementStatus,
+  UrgentCommunicationRecord,
+  WarrantEndorsementStatus,
   CrimeFamilyCode,
   DeathApparentCause,
   DeathRecordData,
@@ -131,6 +142,9 @@ import {
   WorkFitnessQueueItem,
   MatriculaEnsinoFormacao,
   ModalidadeEnsinoFormacao,
+  OfflineOperationSyncRecord,
+  OfflineSyncStatus,
+  OperationIdempotencyType,
   ParecerReabilitacao,
   ParecerReabilitacaoEstado,
   PlanoIndividualReabilitacao,
@@ -214,7 +228,17 @@ import {
   normalizeSearchText
 } from '../utils/inmateSearch';
 import { allocateCellOrProvisional } from '../utils/cellAllocation';
-import { validateAndBuildOperationalHealthAlerts } from '../utils/clinicalConfidentiality';
+import {
+  OPERATIONAL_TEXT_LIMITS,
+  buildAdmitInmatePayloadHash,
+  buildJuvenileReferralPayloadHash,
+  buildOriginReturnPayloadHash,
+  buildResolvePendencyPayloadHash,
+  redactInmateClinicalData,
+  validateAndBuildOperationalHealthAlerts,
+  validateOperationIdFormat,
+  validateOperationalTextFields
+} from '../utils/clinicalConfidentiality';
 import { buildUnifiedMovementRecord, inferMovementCategory } from '../utils/movementLedger';
 import {
   canApproveTransfer,
@@ -231,6 +255,7 @@ import {
   isTransferOpenStatus
 } from '../utils/transferWorkflow';
 import {
+  buildUrgentCommunicationRecord,
   canAssignOrUpdateTriageCell,
   canAttachInitialOpinion,
   canCollectBiometricsAndProperty,
@@ -244,10 +269,12 @@ import {
   canRecordRehabilitationIntake,
   canRegisterAdmissionAndWarrant,
   canRequestClinicalIsolation,
+  canResolveAdmissionPendency,
   canSignObservationConclusionAct,
   computeSentenceMilestones,
   computeSla72hDeadline,
   computeSlaDaysDeadline,
+  evaluateAdmissionAge,
   generateBoletimBiograficoNumber,
   generateCourtOficioNumber,
   generateEspolioReceiptNumber,
@@ -262,7 +289,11 @@ import {
   generateReturnOriginOrderNumber,
   generateUniformAutoNumber,
   isForeignNationality,
+  isValidIdDocumentType,
+  isWarrantEndorsementApplicable,
+  normalizeAdmissionModality,
   resolveDefinitiveBlockByCrimeFamily,
+  validateAdmissionTitleByModality,
   validateMinimumAdmissionAge16
 } from '../utils/admissionWorkflow';
 import {
@@ -472,6 +503,13 @@ function isMeaningfulBi(bi?: string | null): boolean {
   return !['PENDENTE', 'ND', 'SBI', 'SEMBI', 'NAODECLARADO', 'SEMNUMERO', 'UNKNOWN'].includes(cleaned);
 }
 
+function isMeaningfulText(val?: string | null): boolean {
+  if (!val) return false;
+  const cleaned = val.trim().toUpperCase().replace(/[\s._-]+/g, '');
+  if (!cleaned) return false;
+  return !['ND', 'PENDENTE', 'NAODECLARADO', 'NAODECLARADA', 'EMVERIFICACAO', 'EMAPURAMENTO', 'CONTACTOPENDENTE', 'DESCONHECIDO'].includes(cleaned);
+}
+
 // Initial Mock Transitions (Transição Processual: Detido/Preventivo -> Condenado)
 const INITIAL_LEGAL_TRANSITIONS: LegalTransitionRecord[] = [
   {
@@ -571,6 +609,130 @@ class PnapStoreService {
   private judicialCommunications: JudicialCommunicationRecord[] = [];
   private lcPrepWindowDays: number = DEFAULT_LC_OPERATIONAL_PREP_DAYS;
   private listeners: Array<() => void> = [];
+  private offlineIdempotencyLocks = new Map<
+    string,
+    {
+      operationType: OperationIdempotencyType;
+      uid: string;
+      operationId: string;
+      targetId: string;
+      payloadHash: string;
+      admissionId: string;
+      inmateId?: string;
+      referralId?: string;
+      createdAt: string;
+    }
+  >();
+  private offlineSyncLedger = new Map<string, OfflineOperationSyncRecord>();
+
+  private buildOfflineLockKey(uid: string, operationId: string): string {
+    return `${uid}::${operationId}`;
+  }
+
+  private recordOfflinePendingSync(params: {
+    operationId: string;
+    operationType: OperationIdempotencyType;
+    uid: string;
+    targetId?: string;
+    admissionId?: string;
+    inmateId?: string;
+    payloadHash?: string;
+  }): void {
+    if (!params.operationId) return;
+    const nowIso = new Date().toISOString();
+    const prev = this.offlineSyncLedger.get(params.operationId);
+    this.offlineSyncLedger.set(params.operationId, {
+      operationId: params.operationId,
+      operationType: params.operationType,
+      uid: params.uid,
+      targetId: params.targetId || '',
+      ...(params.admissionId ? { admissionId: params.admissionId } : {}),
+      ...(params.inmateId ? { inmateId: params.inmateId } : {}),
+      ...(params.payloadHash ? { payloadHash: params.payloadHash } : {}),
+      syncStatus: 'PENDING_SYNC',
+      attempts: (prev?.attempts || 0) + 1,
+      createdAt: prev?.createdAt || nowIso,
+      updatedAt: nowIso
+    });
+  }
+
+  getOfflineSyncStatus(operationId: string): OfflineSyncStatus | undefined {
+    return this.offlineSyncLedger.get(operationId)?.syncStatus;
+  }
+
+  getOfflineSyncRecords(): OfflineOperationSyncRecord[] {
+    return Array.from(this.offlineSyncLedger.values());
+  }
+
+  markOfflineOperationSynced(
+    operationId: string,
+    target?: { admissionId?: string; inmateId?: string }
+  ): void {
+    if (!operationId) return;
+    const nowIso = new Date().toISOString();
+    const prev = this.offlineSyncLedger.get(operationId);
+    if (prev) {
+      this.offlineSyncLedger.set(operationId, {
+        ...prev,
+        syncStatus: 'SYNCED',
+        ...(target?.admissionId ? { admissionId: target.admissionId } : {}),
+        ...(target?.inmateId ? { inmateId: target.inmateId } : {}),
+        lastError: undefined,
+        updatedAt: nowIso
+      });
+    }
+    const targetAdmId = target?.admissionId || prev?.admissionId;
+    if (targetAdmId) {
+      const admIdx = this.admissions.findIndex((a) => a.admissionId === targetAdmId);
+      if (admIdx >= 0) {
+        this.admissions[admIdx] = {
+          ...this.admissions[admIdx],
+          syncStatus: 'SYNCED',
+          operationId,
+          syncError: undefined
+        };
+      }
+    }
+    this.notify();
+  }
+
+  markOfflineOperationSyncFailed(operationId: string, errorMessage: string): void {
+    if (!operationId) return;
+    const nowIso = new Date().toISOString();
+    const prev = this.offlineSyncLedger.get(operationId);
+    if (prev) {
+      this.offlineSyncLedger.set(operationId, {
+        ...prev,
+        syncStatus: 'SYNC_FAILED',
+        attempts: prev.attempts + 1,
+        lastError: errorMessage,
+        updatedAt: nowIso
+      });
+    } else {
+      this.offlineSyncLedger.set(operationId, {
+        operationId,
+        operationType: 'ADMIT_INMATE',
+        uid: '',
+        targetId: '',
+        syncStatus: 'SYNC_FAILED',
+        attempts: 1,
+        lastError: errorMessage,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      });
+    }
+    const admIdx = this.admissions.findIndex(
+      (a) => a.operationId === operationId || a.lastOperationId === operationId
+    );
+    if (admIdx >= 0) {
+      this.admissions[admIdx] = {
+        ...this.admissions[admIdx],
+        syncStatus: 'SYNC_FAILED',
+        syncError: errorMessage
+      };
+    }
+    this.notify();
+  }
 
   private resolveCustody(inmate: Inmate): CustodyState {
     if (inmate.custodyState) return inmate.custodyState;
@@ -723,6 +885,8 @@ class PnapStoreService {
     query: {
       inmateId?: string;
       biNumber?: string;
+      idDocumentType?: IdDocumentType;
+      idDocumentNumber?: string;
       matricula?: string;
       fullName?: string;
       dateOfBirth?: string;
@@ -731,6 +895,76 @@ class PnapStoreService {
       biometricTemplateHash?: string;
     }
   ): InmatePrecheckResult {
+    const PRECHECK_ALLOWED_ROLES: UserRole[] = [
+      'CENTRAL_ADMIN',
+      'PROVINCIAL_COMMAND',
+      'ESTABLISHMENT_DIRECTOR',
+      'OPERATIONAL_OFFICER',
+      'PENAL_CONTROL',
+      'AUDITOR_INSPECTOR'
+    ];
+    if (!PRECHECK_ALLOWED_ROLES.includes(user.assignments.role)) {
+      this.auditLogs.unshift({
+        eventId: `evt-pre-blk-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        userId: user.uid,
+        userName: user.profile.fullName,
+        userRole: user.assignments.role,
+        userScopeProvince: user.assignments.assignedProvinceId,
+        action: 'BLOCKED_PRECHECK_INMATE',
+        targetResource: 'pnap/inmates/precheck',
+        details: `Tentativa bloqueada de pré-triagem por perfil não autorizado (${user.assignments.role}).`,
+        ipAddress: '10.0.0.1 (Terminal PNAP)',
+        jurisdictionStatus: 'BLOCKED_ATTEMPT'
+      });
+      return {
+        found: false,
+        recommendedFlow: 'FIRST_ADMISSION',
+        allowOperationalReentry: false,
+        blockedReason: `Acesso Negado: Perfil ${user.assignments.role} sem competência de consulta/pré-triagem de entrada.`,
+        requiresHumanValidation: false,
+        candidateMatches: [],
+        activeProcesses: [],
+        paroleSuspendedProcesses: []
+      };
+    }
+
+    if (query.idDocumentType !== undefined && !isValidIdDocumentType(query.idDocumentType)) {
+      return {
+        found: false,
+        recommendedFlow: 'FIRST_ADMISSION',
+        allowOperationalReentry: false,
+        blockedReason: `Tipo de documento de identificação inválido (${String(query.idDocumentType)}).`,
+        requiresHumanValidation: false,
+        candidateMatches: [],
+        activeProcesses: [],
+        paroleSuspendedProcesses: []
+      };
+    }
+
+    const precheckDlp = validateOperationalTextFields([
+      { label: 'inmateId', value: query.inmateId, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'biNumber', value: query.biNumber, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'idDocumentNumber', value: query.idDocumentNumber, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'matricula', value: query.matricula, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'fullName', value: query.fullName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'dateOfBirth', value: query.dateOfBirth, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'fatherName', value: query.fatherName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'motherName', value: query.motherName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX }
+    ]);
+    if (!precheckDlp.ok) {
+      return {
+        found: false,
+        recommendedFlow: 'FIRST_ADMISSION',
+        allowOperationalReentry: false,
+        blockedReason: precheckDlp.message,
+        requiresHumanValidation: false,
+        candidateMatches: [],
+        activeProcesses: [],
+        paroleSuspendedProcesses: []
+      };
+    }
+
     const classification = classifyPrecheckCandidates(this.inmates, query);
 
     if (!classification.bestConfidence || classification.candidates.length === 0) {
@@ -784,7 +1018,7 @@ class PnapStoreService {
         matchedReasons: topCandidate.matchedReasons,
         requiresHumanValidation: true,
         candidateMatches: classification.candidates,
-        inmate: found,
+        inmate: redactInmateClinicalData(found, user.assignments.role),
         custodyState: topCandidate.custodyState,
         activeProcesses: [],
         paroleSuspendedProcesses: [],
@@ -869,7 +1103,7 @@ class PnapStoreService {
       matchedReasons: topCandidate.matchedReasons,
       requiresHumanValidation: false,
       candidateMatches: classification.candidates,
-      inmate: found,
+      inmate: redactInmateClinicalData(found, user.assignments.role),
       custodyState,
       activeProcesses,
       paroleSuspendedProcesses,
@@ -1404,11 +1638,29 @@ class PnapStoreService {
   }
 
   upsertLiveAdmission(admission: AdmissionRecord) {
-    const idx = this.admissions.findIndex((a) => a.admissionId === admission.admissionId);
+    const opId = admission.operationId || admission.lastOperationId;
+    const syncedAdmission: AdmissionRecord =
+      opId && admission.syncStatus !== 'SYNC_FAILED'
+        ? { ...admission, operationId: opId, syncStatus: 'SYNCED', syncError: undefined }
+        : admission;
+    const idx = this.admissions.findIndex((a) => a.admissionId === syncedAdmission.admissionId);
     if (idx >= 0) {
-      this.admissions[idx] = admission;
+      this.admissions[idx] = syncedAdmission;
     } else {
-      this.admissions.unshift(admission);
+      this.admissions.unshift(syncedAdmission);
+    }
+    if (opId && syncedAdmission.syncStatus === 'SYNCED') {
+      const prev = this.offlineSyncLedger.get(opId);
+      if (prev) {
+        this.offlineSyncLedger.set(opId, {
+          ...prev,
+          syncStatus: 'SYNCED',
+          admissionId: syncedAdmission.admissionId,
+          inmateId: syncedAdmission.inmateId,
+          lastError: undefined,
+          updatedAt: new Date().toISOString()
+        });
+      }
     }
     this.notify();
   }
@@ -3344,6 +3596,18 @@ class PnapStoreService {
       crimeCategory: string;
       penalCodeArticle?: string;
       processNumber: string;
+      declaredAgeYears?: number;
+      ageVerificationStatus?: AgeVerificationStatus;
+      noDocumentReason?: string;
+      provisionalVerificationMethod?: string;
+      filiationStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO'>;
+      residenceStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_MORADA_FIXA'>;
+      residenceUnavailableReason?: string;
+      contactStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_CONTACTO'>;
+      contactUnavailableReason?: string;
+      custodyReason?: string;
+      titleValidationStatus?: LegitimatingTitleStatus;
+      penalClassificationStatus?: PenalClassificationStatus;
       legalStatus?: Exclude<LegalStatus, 'EXTINTO'>;
       totalSentenceYears?: number;
       totalSentenceMonths?: number;
@@ -3360,6 +3624,8 @@ class PnapStoreService {
       judicialRecidivismSentenceRef?: string;
       notes?: string;
       existingInmateId?: string;
+      operationId?: string;
+      isInitialTriage?: boolean;
       fieldUpdates?: Array<{
         fieldPath: string;
         fieldLabel: string;
@@ -3368,36 +3634,242 @@ class PnapStoreService {
         origin?: string;
       }>;
     }
-  ): { success: boolean; message: string; inmate?: Inmate; admission?: AdmissionRecord } {
-    if (!this.canOperateProvince(user, input.provinceId)) {
-      return { success: false, message: 'Sem jurisdição provincial para admitir reclusos.' };
-    }
+  ): {
+    success: boolean;
+    message: string;
+    inmate?: Inmate;
+    admission?: AdmissionRecord;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
     const etapa1Perm = canRegisterAdmissionAndWarrant(user, input.provinceId, input.establishmentId);
-    if (!etapa1Perm.allowed) {
-      return { success: false, message: `Acesso Negado (Etapa 1): ${etapa1Perm.reason}` };
-    }
-
-    const ageCheck = validateMinimumAdmissionAge16(input.dateOfBirth);
-    if (!ageCheck.valid) {
+    if (!this.canManagePenalControlClient(user, input.provinceId, input.establishmentId) || !etapa1Perm.allowed) {
       return {
         success: false,
-        message: ageCheck.message || 'Idade mínima legal de 16 anos não cumprida (Art. 5.º e 29.º NEP).'
+        message: etapa1Perm.allowed
+          ? 'Sem competência de Controlo Penal ou jurisdição para admitir reclusos.'
+          : `Acesso Negado (Etapa 1): ${etapa1Perm.reason}`
       };
     }
 
-    if (
-      input.integrityCheck?.hasVisibleInjuries &&
-      !input.integrityCheck.medicalOriginCertificateNumber?.trim()
-    ) {
+    const opCheck = validateOperationIdFormat(input.operationId);
+    if (!opCheck.ok) {
+      return { success: false, message: opCheck.message };
+    }
+    const opId = opCheck.operationId;
+
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'operationId', value: opId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+      { label: 'alias', value: input.alias, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'fatherName', value: input.fatherName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'motherName', value: input.motherName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'profession', value: input.profession, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'neighborhood', value: input.neighborhood, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'residenceAddress', value: input.residenceAddress, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'distinguishingMarks', value: input.distinguishingMarks, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'courtName', value: input.courtName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'disposalAuthority', value: input.disposalAuthority, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'crimeCategory', value: input.crimeCategory, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'penalCodeArticle', value: input.penalCodeArticle, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'notes', value: input.notes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'originEntity', value: input.integrityCheck?.originEntity, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      {
+        label: 'escortingOfficerName',
+        value: input.integrityCheck?.escortingOfficerName,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      {
+        label: 'escortingOfficerRank',
+        value: input.integrityCheck?.escortingOfficerRank,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      {
+        label: 'escortingOfficerOrgan',
+        value: input.integrityCheck?.escortingOfficerOrgan,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      { label: 'integrityNotes', value: input.integrityCheck?.integrityNotes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      {
+        label: 'injuryNotes',
+        value: (input.integrityCheck as { injuryNotes?: string } | undefined)?.injuryNotes,
+        maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX
+      },
+      { label: 'custodyReason', value: input.custodyReason, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'noDocumentReason', value: input.noDocumentReason, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      {
+        label: 'provisionalVerificationMethod',
+        value: input.provisionalVerificationMethod,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      {
+        label: 'residenceUnavailableReason',
+        value: input.residenceUnavailableReason,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      {
+        label: 'contactUnavailableReason',
+        value: input.contactUnavailableReason,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      { label: 'provisionalReason', value: input.provisionalReason, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      {
+        label: 'provisionalLocationLabel',
+        value: input.provisionalLocationLabel,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      {
+        label: 'intakeProperty.clothingItems',
+        value: input.intakeProperty?.clothingItems,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      {
+        label: 'intakeProperty.personalObjects',
+        value: input.intakeProperty?.personalObjects,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      {
+        label: 'intakeProperty.mobilePhones',
+        value: input.intakeProperty?.mobilePhones,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      {
+        label: 'intakeProperty.distinguishingMarks',
+        value: input.intakeProperty?.distinguishingMarks,
+        maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX
+      },
+      ...(input.intakeProperty?.propertyItems || []).flatMap((item, idx) => [
+        {
+          label: `intakeProperty.propertyItems[${idx}].description`,
+          value: item.description,
+          maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+        },
+        {
+          label: `intakeProperty.propertyItems[${idx}].condition`,
+          value: item.condition,
+          maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+        }
+      ])
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
+    const computedPayloadHash = opId
+      ? buildAdmitInmatePayloadHash(user.uid, input as Record<string, unknown>)
+      : '';
+    const explicitReentryTarget = input.reentry && input.existingInmateId?.trim() ? input.existingInmateId.trim() : '';
+
+    if (opId) {
+      const lock = this.offlineIdempotencyLocks.get(this.buildOfflineLockKey(user.uid, opId));
+      if (lock) {
+        if (lock.operationType !== 'ADMIT_INMATE') {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: operationId associado a outro tipo de operação.'
+          };
+        }
+        if (
+          lock.payloadHash !== computedPayloadHash ||
+          (explicitReentryTarget && lock.inmateId !== explicitReentryTarget)
+        ) {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: operationId reutilizado com payload ou alvo distinto.'
+          };
+        }
+        const replayAdm = this.admissions.find((a) => a.admissionId === lock.admissionId);
+        const replayInm = this.inmates.find((i) => i.inmateId === lock.inmateId);
+        if (!replayAdm || !replayInm) {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: registo original associado ao operationId não localizado.'
+          };
+        }
+        if (!this.canManagePenalControlClient(user, replayAdm.provinceId, replayAdm.establishmentId)) {
+          return {
+            success: false,
+            message: 'Acesso Negado: sem competência para aceder ao replay desta admissão.'
+          };
+        }
+        return {
+          success: true,
+          message: `Operação idempotente preservada (${replayInm.profile.matricula}).`,
+          inmate: replayInm,
+          admission: replayAdm,
+          idempotentReplay: true
+        };
+      }
+    }
+
+    if (input.idDocumentType !== undefined && !isValidIdDocumentType(input.idDocumentType)) {
       return {
         success: false,
-        message:
-          'Bloqueio Legal (Art. 13.º al. h) e Art. 89.º al. e)): ferimentos visíveis sem Certificado Médico de procedência. Registe Devolução à Procedência.'
+        message: `Tipo de documento de identificação inválido (${String(input.idDocumentType)}).`
       };
     }
 
-    const normBi = isMeaningfulBi(input.biNumber) ? input.biNumber.trim().toUpperCase() : '';
-    const normMat = input.matricula.trim().toUpperCase();
+    const ageEval = evaluateAdmissionAge({
+      dateOfBirth: input.dateOfBirth,
+      declaredAgeYears: input.declaredAgeYears,
+      ageVerificationStatus: input.ageVerificationStatus
+    });
+    if (ageEval.isUnder16) {
+      return {
+        success: false,
+        message: `Idade apurada (${ageEval.ageYears} anos) inferior a 16 anos (Lei n.º 38/20, art. 17.º): proibido internamento prisional. Registe Encaminhamento Jurisdicional Imediato.`
+      };
+    }
+
+    const normModality = normalizeAdmissionModality(input.admissionModality || 'MANDADO_JUDICIAL_MP');
+    const titleVal = validateAdmissionTitleByModality({
+      modality: normModality,
+      mandateNumber: input.mandateNumber,
+      courtName: input.courtName,
+      disposalAuthority: input.disposalAuthority,
+      mandateIssueDate: input.mandateIssueDate,
+      escortingOfficerName: input.integrityCheck?.escortingOfficerName,
+      escortingOfficerOrgan: input.integrityCheck?.escortingOfficerOrgan,
+      originEntity: input.integrityCheck?.originEntity,
+      requestedTitleStatus: input.titleValidationStatus
+    });
+    if (!titleVal.ok) {
+      return {
+        success: false,
+        message: titleVal.message || 'Modalidade ou título legitimador inválido para entrada direta.'
+      };
+    }
+
+    const docType: IdDocumentType =
+      input.idDocumentType ||
+      (isMeaningfulBi(input.biNumber) || isMeaningfulBi(input.idDocumentNumber) ? 'BI' : 'SEM_DOCUMENTO');
+    const rawDocNum =
+      docType === 'BI'
+        ? (input.biNumber || input.idDocumentNumber || '').trim()
+        : (input.idDocumentNumber || input.biNumber || '').trim();
+    if (docType === 'SEM_DOCUMENTO') {
+      if (!isMeaningfulText(input.noDocumentReason) || !isMeaningfulText(input.provisionalVerificationMethod)) {
+        return {
+          success: false,
+          message:
+            'Quando o cidadão entra SEM DOCUMENTO, indique o motivo da ausência documental e o método de verificação provisória.'
+        };
+      }
+    } else if (!isMeaningfulBi(rawDocNum)) {
+      return {
+        success: false,
+        message: `Informe um número válido para o documento selecionado (${docType}).`
+      };
+    }
+
+    const normBi = docType === 'BI' && isMeaningfulBi(rawDocNum) ? normalizeCompactCode(rawDocNum).toUpperCase() : '';
+    const normAltDoc =
+      docType !== 'BI' && docType !== 'SEM_DOCUMENTO' && isMeaningfulBi(rawDocNum)
+        ? normalizeCompactCode(rawDocNum).toUpperCase()
+        : '';
+    const normMat = normalizeCompactCode(input.matricula).toUpperCase();
     const nowIso = new Date().toISOString();
 
     let validatedAlerts: HealthAlertSummary | undefined;
@@ -3417,13 +3889,27 @@ class PnapStoreService {
       : undefined;
     const duplicate =
       matchedById ||
-      this.inmates.find(
-        (i) =>
-          (normBi &&
-            isMeaningfulBi(i.profile.biNumber) &&
-            i.profile.biNumber.trim().toUpperCase() === normBi) ||
-          (normMat && i.profile.matricula.trim().toUpperCase() === normMat)
-      );
+      this.inmates.find((i) => {
+        if (normBi) {
+          const candBi = isMeaningfulBi(i.profile.biNumber)
+            ? i.profile.biNumber
+            : !i.profile.idDocumentType || i.profile.idDocumentType === 'BI'
+            ? i.profile.idDocumentNumber
+            : '';
+          if (isMeaningfulBi(candBi) && normalizeCompactCode(candBi).toUpperCase() === normBi) {
+            return true;
+          }
+        }
+        if (
+          normAltDoc &&
+          i.profile.idDocumentType === docType &&
+          isMeaningfulBi(i.profile.idDocumentNumber) &&
+          normalizeCompactCode(i.profile.idDocumentNumber).toUpperCase() === normAltDoc
+        ) {
+          return true;
+        }
+        return Boolean(normMat && normalizeCompactCode(i.profile.matricula).toUpperCase() === normMat);
+      });
 
     if (duplicate) {
       const custody = this.resolveCustody(duplicate);
@@ -3493,6 +3979,9 @@ class PnapStoreService {
         inmateId: duplicate.inmateId,
         gender: duplicate.profile.gender,
         legalStatus: input.legalStatus || 'PREVENTIVO',
+        dateOfBirth: duplicate.profile.dateOfBirth,
+        ageYears: duplicate.profile.ageYearsAtEntry,
+        isInitialTriage: input.isInitialTriage !== false,
         allocationType: input.allocationType,
         provisionalLocationLabel: input.provisionalLocationLabel,
         provisionalReason: input.provisionalReason,
@@ -3778,7 +4267,7 @@ class PnapStoreService {
           authorizedByUid: user.uid,
           authorizedByName: user.profile.fullName
         }),
-        custodyReason: input.crimeCategory.trim() || 'Reingresso na Mesma FUR',
+        custodyReason: input.custodyReason?.trim() || input.crimeCategory.trim() || 'Reingresso na Mesma FUR',
         intakeOfficer: user.profile.fullName
       };
       estList[targetEstIdx] = alloc.updatedEst;
@@ -3918,12 +4407,23 @@ class PnapStoreService {
           : {}),
         integrityCheck: reentryIntegrityCheck,
         stage: builtPropRe ? 'CELA_TRIAGEM_ATRIBUIDA' : 'ENTRADA_REGISTADA',
+        physicalPlacementStatus: alloc.physicalPlacementStatus,
+        ...(opId
+          ? {
+              operationId: opId,
+              lastOperationId: opId,
+              processedOperationIds: [opId],
+              syncStatus: 'PENDING_SYNC' as const
+            }
+          : {}),
         triageAllocation: {
           pavilionId: duplicate.pavilionId,
           pavilionName: alloc.pavilionName,
           blockId: duplicate.blockId,
           cellId: duplicate.cellId,
           allocationType: alloc.allocationType,
+          physicalPlacementStatus: alloc.physicalPlacementStatus,
+          pendingDefinitiveCell: alloc.pendingDefinitiveCell,
           physicalLocationLabel: alloc.physicalLocationLabel,
           updatedAt: nowIso,
           updatedBy: user.profile.fullName
@@ -3998,6 +4498,27 @@ class PnapStoreService {
       );
 
       this.admissions.unshift(admission);
+      if (opId) {
+        this.offlineIdempotencyLocks.set(this.buildOfflineLockKey(user.uid, opId), {
+          operationType: 'ADMIT_INMATE',
+          uid: user.uid,
+          operationId: opId,
+          targetId: duplicate.inmateId,
+          payloadHash: computedPayloadHash,
+          admissionId: admission.admissionId,
+          inmateId: duplicate.inmateId,
+          createdAt: nowIso
+        });
+        this.recordOfflinePendingSync({
+          operationId: opId,
+          operationType: 'ADMIT_INMATE',
+          uid: user.uid,
+          targetId: duplicate.inmateId,
+          admissionId: admission.admissionId,
+          inmateId: duplicate.inmateId,
+          payloadHash: computedPayloadHash
+        });
+      }
       this.healthTriages.unshift(
         buildAutoTriagemEntrada72h({ inmate: duplicate, admission, nowIso })
       );
@@ -4054,6 +4575,8 @@ class PnapStoreService {
       inmateId,
       gender: input.gender,
       legalStatus: initLegalStatus,
+      ageYears: ageEval.ageYears,
+      isInitialTriage: true,
       allocationType: input.allocationType,
       provisionalLocationLabel: input.provisionalLocationLabel,
       provisionalReason: input.provisionalReason,
@@ -4070,10 +4593,21 @@ class PnapStoreService {
     const blkId = alloc.blockId;
     const celId = alloc.cellId;
     const admDate = input.admissionDate?.trim() || nowIso.split('T')[0];
-    const mandateNum = input.mandateNumber?.trim() || `MAND-${Date.now().toString().slice(-4)}`;
+    const mandateNum = input.mandateNumber?.trim() || '';
     const sentYears = Math.max(0, Number(input.totalSentenceYears) || 0);
     const sentMonths = Math.max(0, Number(input.totalSentenceMonths) || 0);
-    const penalArticle = input.penalCodeArticle?.trim() || 'Código Penal Angolano';
+    const isPenalPending =
+      input.penalClassificationStatus === 'PENDENTE_DE_DOCUMENTACAO' ||
+      (!isMeaningfulText(input.crimeCategory) && !isMeaningfulText(input.penalCodeArticle));
+    const penalClassStatus: PenalClassificationStatus = isPenalPending
+      ? 'PENDENTE_DE_DOCUMENTACAO'
+      : 'CLASSIFICADA_CPA';
+    const resolvedCrimeCat = isPenalPending
+      ? 'Pendente de documentação'
+      : input.crimeCategory.trim();
+    const penalArticle = isPenalPending
+      ? ''
+      : input.penalCodeArticle?.trim() || '';
 
     const isConvictedFirst = input.intakeFraming === 'CONDENADO_EXECUCAO_PENA';
     const docRefFirst =
@@ -4099,8 +4633,32 @@ class PnapStoreService {
         )
       : null;
     const firstForeigner = isForeignNationality(input.nationality || 'Angolana');
+    const rawIntStatus = input.integrityCheck?.integrityStatus;
+    const resolvedIntegrityStatus: PhysicalIntegrityStatus =
+      rawIntStatus === 'COM_FERIMENTOS' ||
+      rawIntStatus === 'SEM_FERIMENTOS_VISIVEIS' ||
+      rawIntStatus === 'NAO_AVALIADO'
+        ? rawIntStatus
+        : input.integrityCheck?.hasVisibleInjuries === true
+        ? 'COM_FERIMENTOS'
+        : input.integrityCheck?.hasVisibleInjuries === false
+        ? 'SEM_FERIMENTOS_VISIVEIS'
+        : 'NAO_AVALIADO';
+    const hasInjuries = resolvedIntegrityStatus === 'COM_FERIMENTOS';
+
+    const endorseApplicable = isWarrantEndorsementApplicable(normModality);
+    const rawEndorseStatus = input.integrityCheck?.warrantEndorsementStatus;
+    const resolvedEndorseStatus: WarrantEndorsementStatus = !endorseApplicable
+      ? 'NAO_APLICAVEL'
+      : rawEndorseStatus === 'AVERBADO' || rawEndorseStatus === 'PENDENTE'
+      ? rawEndorseStatus
+      : input.integrityCheck?.warrantReverseEndorsed === true
+      ? 'AVERBADO'
+      : 'PENDENTE';
+
     const firstIntegrityCheck: AdmissionPhysicalIntegrityCheck = {
-      hasVisibleInjuries: Boolean(input.integrityCheck?.hasVisibleInjuries),
+      integrityStatus: resolvedIntegrityStatus,
+      hasVisibleInjuries: hasInjuries,
       ...(input.integrityCheck?.medicalOriginCertificateNumber?.trim()
         ? {
             medicalOriginCertificateNumber: input.integrityCheck.medicalOriginCertificateNumber.trim(),
@@ -4109,9 +4667,10 @@ class PnapStoreService {
             )
           }
         : {}),
-      acuteHealthFlag: Boolean(
-        input.integrityCheck?.hasVisibleInjuries || input.integrityCheck?.acuteHealthFlag
-      ),
+      acuteHealthFlag: Boolean(hasInjuries || input.integrityCheck?.acuteHealthFlag),
+      ...(input.integrityCheck?.integrityNotes?.trim()
+        ? { integrityNotes: input.integrityCheck.integrityNotes.trim() }
+        : {}),
       ...(input.integrityCheck?.escortingOfficerName?.trim()
         ? { escortingOfficerName: input.integrityCheck.escortingOfficerName.trim() }
         : {}),
@@ -4121,11 +4680,218 @@ class PnapStoreService {
       ...(input.integrityCheck?.escortingOfficerOrgan?.trim()
         ? { escortingOfficerOrgan: input.integrityCheck.escortingOfficerOrgan.trim() }
         : {}),
-      warrantReverseEndorsed: Boolean(input.integrityCheck?.warrantReverseEndorsed),
+      ...(input.integrityCheck?.originEntity?.trim()
+        ? { originEntity: input.integrityCheck.originEntity.trim() }
+        : {}),
+      ...(input.integrityCheck?.portariaDocumentType?.trim()
+        ? { portariaDocumentType: input.integrityCheck.portariaDocumentType.trim() }
+        : {}),
+      ...(input.integrityCheck?.portariaDocumentNumber?.trim()
+        ? { portariaDocumentNumber: input.integrityCheck.portariaDocumentNumber.trim() }
+        : {}),
+      warrantEndorsementStatus: resolvedEndorseStatus,
+      warrantReverseEndorsed: resolvedEndorseStatus === 'AVERBADO',
       checkedAt: nowIso,
       checkedByUid: user.uid,
       checkedByName: user.profile.fullName
     };
+
+    const resolvedFiliationStatus: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO'> =
+      isMeaningfulText(input.fatherName) || isMeaningfulText(input.motherName)
+        ? 'PREENCHIDO'
+        : input.filiationStatus || 'NAO_DECLARADO';
+    const resolvedResidenceStatus: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_MORADA_FIXA'> =
+      isMeaningfulText(input.neighborhood) || isMeaningfulText(input.residenceAddress)
+        ? 'PREENCHIDO'
+        : input.residenceStatus || 'NAO_DECLARADO';
+    const resolvedContactStatus: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_CONTACTO'> =
+      isMeaningfulText(input.emergencyContact?.name) && isMeaningfulText(input.emergencyContact?.phone)
+        ? 'PREENCHIDO'
+        : input.contactStatus || 'NAO_DECLARADO';
+
+    const urgentComms: UrgentCommunicationRecord[] = [];
+    const pendingDocs: AdmissionPendencyItem[] = [];
+    if (hasInjuries) {
+      urgentComms.push(
+        buildUrgentCommunicationRecord({
+          communicationId: `comm-${Date.now()}-inj`,
+          trigger: 'COM_FERIMENTOS',
+          modality: normModality,
+          summary: `Entrada registada COM_FERIMENTOS para ${input.fullName.trim()} (${input.matricula.trim()}). Assistência clínica imediata acionada.`,
+          actor: { uid: user.uid, fullName: user.profile.fullName, role: user.assignments.role },
+          nowIso,
+          courtName: input.courtName,
+          originEntity: input.integrityCheck?.originEntity
+        })
+      );
+    } else if (resolvedIntegrityStatus === 'NAO_AVALIADO') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-int`,
+        category: 'INTEGRIDADE_AVALIACAO',
+        status: 'ABERTA',
+        title: 'Avaliação de Integridade Física Pendente',
+        description: 'Avaliação de integridade física na entrada não realizada (NAO_AVALIADO).',
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (titleVal.resolvedTitleStatus !== 'VALIDO') {
+      if (titleVal.requiresUrgentCommunication) {
+        urgentComms.push(
+          buildUrgentCommunicationRecord({
+            communicationId: `comm-${Date.now()}-tit`,
+            trigger: 'TITULO_IRREGULAR',
+            modality: normModality,
+            summary: `Título legitimador em revisão (${titleVal.resolvedTitleStatus}) para ${input.fullName.trim()}.`,
+            actor: { uid: user.uid, fullName: user.profile.fullName, role: user.assignments.role },
+            nowIso,
+            courtName: input.courtName,
+            originEntity: input.integrityCheck?.originEntity
+          })
+        );
+      }
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-tit`,
+        category: 'TITULO_LEGITIMADOR',
+        status: 'ABERTA',
+        title: 'Regularização de Título Legitimador',
+        description: `Título legitimador (${titleVal.resolvedTitleStatus}).`,
+        blockingHomologation: titleVal.resolvedTitleStatus === 'IRREGULAR_EM_REVISAO',
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (penalClassStatus === 'PENDENTE_DE_DOCUMENTACAO') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-cpa`,
+        category: 'DOCUMENTACAO_PENAL',
+        status: 'ABERTA',
+        title: 'Classificação Penal CPA Pendente',
+        description: 'Classificação penal CPA pendente de documentação (Decreto Executivo n.º 272/16, art. 7.º).',
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (docType === 'SEM_DOCUMENTO') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-id`,
+        category: 'IDENTIFICACAO',
+        status: 'ABERTA',
+        title: 'Identificação Documental Pendente',
+        description: `Identidade sem documento oficial (${input.noDocumentReason?.trim()}).`,
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (ageEval.ageVerificationStatus === 'DESCONHECIDA') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-age`,
+        category: 'IDADE_APURAMENTO',
+        status: 'ABERTA',
+        title: 'Apuramento Documental de Idade',
+        description: 'Idade à entrada não confirmada documentalmente (DESCONHECIDA).',
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (validatedAlerts?.confidentialityAckStatus === 'PENDENTE') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-sig`,
+        category: 'SIGILO_CLINICO',
+        status: 'ABERTA',
+        title: 'Confirmação de Sigilo Clínico',
+        description: 'Termo operacional de sigilo clínico pendente de confirmação.',
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (resolvedEndorseStatus === 'PENDENTE') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-end`,
+        category: 'AVERBAMENTO_MANDADO',
+        status: 'ABERTA',
+        title: 'Averbamento de Portaria Pendente',
+        description: 'Averbamento do recibo de entrega no mandado pendente.',
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (resolvedFiliationStatus !== 'PREENCHIDO') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-fil`,
+        category: 'ADMINISTRATIVO_FILIACAO',
+        status: 'ABERTA',
+        title: 'Filiação Pendente',
+        description: `Filiação em estado ${resolvedFiliationStatus}.`,
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (resolvedResidenceStatus !== 'PREENCHIDO') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-mor`,
+        category: 'ADMINISTRATIVO_MORADA',
+        status: 'ABERTA',
+        title: 'Morada / Residência Pendente',
+        description: `Morada em estado ${resolvedResidenceStatus}.`,
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (resolvedContactStatus !== 'PREENCHIDO') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-cnt`,
+        category: 'ADMINISTRATIVO_CONTACTO',
+        status: 'ABERTA',
+        title: 'Contacto Familiar Pendente',
+        description: `Contacto familiar/emergência em estado ${resolvedContactStatus}.`,
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
+    if (alloc.physicalPlacementStatus !== 'DEFINITIVA') {
+      pendingDocs.push({
+        pendencyId: `pend-${Date.now()}-aloc`,
+        category: 'ALOCACAO_DEFINITIVA',
+        status: 'ABERTA',
+        title: 'Afetação Definitiva Pendente',
+        description: `Recluso em colocação física ${alloc.physicalPlacementStatus} aguardando afetação definitiva.`,
+        blockingHomologation: false,
+        openedAt: nowIso,
+        openedByUid: user.uid,
+        openedByName: user.profile.fullName,
+        openedByRole: user.assignments.role
+      });
+    }
 
     const inmate: Inmate = {
       inmateId,
@@ -4136,11 +4902,14 @@ class PnapStoreService {
       cellId: celId,
       currentStatus: 'ATIVO',
       custodyState: 'ATIVO_NA_UNIDADE',
+      physicalPlacementStatus: alloc.physicalPlacementStatus,
       activeProcessesCount: 1,
       consolidatedLegalStatus: initLegalStatus,
       reentryCount: 0,
       judicialRecidivismStatus: 'PRIMARIO',
       isTerminalClosure: false,
+      ...(pendingDocs.length > 0 ? { pendingDocumentations: pendingDocs } : {}),
+      ...(urgentComms.length > 0 ? { urgentCommunications: urgentComms } : {}),
       admissionCycles: [
         {
           cycleId,
@@ -4163,11 +4932,20 @@ class PnapStoreService {
         ...(input.alias?.trim() ? { alias: input.alias.trim() } : {}),
         ...(input.otherKnownNames?.length ? { otherKnownNames: input.otherKnownNames } : {}),
         matricula: input.matricula.trim(),
-        biNumber: (input.biNumber || input.idDocumentNumber || '').trim(),
-        ...(input.idDocumentType ? { idDocumentType: input.idDocumentType } : {}),
-        ...(input.idDocumentNumber?.trim() ? { idDocumentNumber: input.idDocumentNumber.trim() } : {}),
+        biNumber: docType === 'BI' ? rawDocNum : '',
+        idDocumentType: docType,
+        ...(rawDocNum ? { idDocumentNumber: rawDocNum } : {}),
         ...(input.idDocumentValidity?.trim() ? { idDocumentValidity: input.idDocumentValidity.trim() } : {}),
-        dateOfBirth: input.dateOfBirth?.trim() || '1990-01-01',
+        ...(docType === 'SEM_DOCUMENTO' && input.noDocumentReason?.trim()
+          ? { noDocumentReason: input.noDocumentReason.trim() }
+          : {}),
+        ...(docType === 'SEM_DOCUMENTO' && input.provisionalVerificationMethod?.trim()
+          ? { provisionalVerificationMethod: input.provisionalVerificationMethod.trim() }
+          : {}),
+        dateOfBirth: input.dateOfBirth?.trim() || '',
+        ...(ageEval.ageYears !== null ? { ageYearsAtEntry: ageEval.ageYears } : {}),
+        ageVerificationStatus: ageEval.ageVerificationStatus,
+        menor18: ageEval.menor18,
         gender: input.gender,
         nationality: input.nationality?.trim() || 'Angolana',
         ...(firstForeigner ? { isForeigner: true } : {}),
@@ -4187,13 +4965,18 @@ class PnapStoreService {
         ...(input.birthMunicipality?.trim() ? { birthMunicipality: input.birthMunicipality.trim() } : {}),
         ...(input.birthCommune?.trim() ? { birthCommune: input.birthCommune.trim() } : {}),
         ...(input.birthCountryOrDetail?.trim() ? { birthCountryOrDetail: input.birthCountryOrDetail.trim() } : {}),
-        fatherName: input.fatherName?.trim() || 'Não declarado',
-        motherName: input.motherName?.trim() || 'Não declarada',
-        neighborhood: input.neighborhood?.trim() || 'Em verificação',
+        fatherName: isMeaningfulText(input.fatherName) ? input.fatherName!.trim() : '',
+        motherName: isMeaningfulText(input.motherName) ? input.motherName!.trim() : '',
+        filiationStatus: resolvedFiliationStatus,
+        neighborhood: isMeaningfulText(input.neighborhood) ? input.neighborhood!.trim() : '',
         ...(input.residenceProvince?.trim() ? { residenceProvince: input.residenceProvince.trim() } : {}),
         ...(input.residenceMunicipality?.trim() ? { residenceMunicipality: input.residenceMunicipality.trim() } : {}),
         ...(input.residenceCommune?.trim() ? { residenceCommune: input.residenceCommune.trim() } : {}),
         ...(input.residenceAddress?.trim() ? { residenceAddress: input.residenceAddress.trim() } : {}),
+        residenceStatus: resolvedResidenceStatus,
+        ...(input.residenceUnavailableReason?.trim()
+          ? { residenceUnavailableReason: input.residenceUnavailableReason.trim() }
+          : {}),
         photoUrl: input.photoUrl?.trim() || buildInlineInmateAvatar(input.fullName),
         ...(input.leftProfilePhotoUrl ? { leftProfilePhotoUrl: input.leftProfilePhotoUrl } : {}),
         ...(input.rightProfilePhotoUrl ? { rightProfilePhotoUrl: input.rightProfilePhotoUrl } : {}),
@@ -4214,10 +4997,16 @@ class PnapStoreService {
           ? { criminalRecordRequested: input.criminalRecordRequested }
           : {}),
         emergencyContact: {
-          name: input.emergencyContact?.name?.trim() || 'Contacto pendente',
+          name: isMeaningfulText(input.emergencyContact?.name)
+            ? input.emergencyContact!.name.trim()
+            : '',
           phone: input.emergencyContact?.phone?.trim() || '',
-          relationship: input.emergencyContact?.relationship?.trim() || 'Familiar'
+          relationship: input.emergencyContact?.relationship?.trim() || ''
         },
+        contactStatus: resolvedContactStatus,
+        ...(input.contactUnavailableReason?.trim()
+          ? { contactUnavailableReason: input.contactUnavailableReason.trim() }
+          : {}),
         ...(input.secondaryEmergencyContact?.name?.trim()
           ? { secondaryEmergencyContact: input.secondaryEmergencyContact }
           : {}),
@@ -4230,7 +5019,9 @@ class PnapStoreService {
         boletimBiograficoNumber: firstBB,
         modelo4Number: firstMod4,
         ...(firstMod4A ? { modelo4ANumber: firstMod4A } : {}),
-        admissionModality: input.admissionModality || 'MANDADO_JUDICIAL_MP',
+        admissionModality: normModality,
+        titleValidationStatus: titleVal.resolvedTitleStatus,
+        penalClassificationStatus: penalClassStatus,
         ...(input.mandateIssueDate ? { mandateIssueDate: input.mandateIssueDate } : {}),
         ...(input.warrantIssuerType ? { warrantIssuerType: input.warrantIssuerType } : {}),
         ...(input.disposalAuthority?.trim() ? { disposalAuthority: input.disposalAuthority.trim() } : {}),
@@ -4264,11 +5055,14 @@ class PnapStoreService {
         ...(input.transitDate?.trim() ? { transitDate: input.transitDate.trim() } : {}),
         ...(input.executingCourtName?.trim() ? { executingCourtName: input.executingCourtName.trim() } : {}),
         ...(input.penalRegime ? { penalRegime: input.penalRegime } : {}),
-        custodyReason: isConvictedFirst
-          ? `Execução de Pena · Sentença/Acórdão ${input.sentenceAcordaoNumber || docRefFirst} (${input.crimeCategory.trim()})`
-          : input.crimeCategory.trim() || 'Prisão Preventiva',
+        custodyReason:
+          input.custodyReason?.trim() ||
+          (isConvictedFirst
+            ? `Execução de Pena · Sentença/Acórdão ${input.sentenceAcordaoNumber || docRefFirst} (${resolvedCrimeCat})`
+            : resolvedCrimeCat),
         initialPavilionId: pavId,
         allocationType: alloc.allocationType,
+        physicalPlacementStatus: alloc.physicalPlacementStatus,
         pendingDefinitiveCell: alloc.pendingDefinitiveCell,
         physicalLocationLabel: alloc.physicalLocationLabel,
         ...(alloc.provisionalLocationLabel
@@ -4300,8 +5094,10 @@ class PnapStoreService {
       },
       legal: {
         legalStatus: initLegalStatus,
-        crimeCategory: input.crimeCategory.trim(),
+        crimeCategory: resolvedCrimeCat,
         penalCodeArticle: penalArticle,
+        penalClassificationStatus: penalClassStatus,
+        titleValidationStatus: titleVal.resolvedTitleStatus,
         totalSentenceYears: sentYears,
         totalSentenceMonths: sentYears * 12 + sentMonths,
         timeServedMonths: 0,
@@ -4454,6 +5250,11 @@ class PnapStoreService {
       modelo4Number: firstMod4,
       ...(firstMod4A ? { modelo4ANumber: firstMod4A } : {}),
       admissionModality: inmate.admission.admissionModality || 'MANDADO_JUDICIAL_MP',
+      titleValidationStatus: titleVal.resolvedTitleStatus,
+      penalClassificationStatus: penalClassStatus,
+      physicalPlacementStatus: alloc.physicalPlacementStatus,
+      ...(urgentComms.length > 0 ? { urgentCommunications: urgentComms } : {}),
+      ...(pendingDocs.length > 0 ? { pendingDocumentations: pendingDocs } : {}),
       ...(inmate.admission.warrantIssuerType
         ? { warrantIssuerType: inmate.admission.warrantIssuerType }
         : {}),
@@ -4478,8 +5279,13 @@ class PnapStoreService {
           }
         : {}),
       inmateGender: inmate.profile.gender,
-      inmateDateOfBirth: inmate.profile.dateOfBirth,
-      ...(ageCheck.ageYears !== null ? { inmateAgeAtEntry: ageCheck.ageYears } : {}),
+      ...(inmate.profile.idDocumentType ? { idDocumentType: inmate.profile.idDocumentType } : {}),
+      ...(inmate.profile.idDocumentNumber ? { idDocumentNumber: inmate.profile.idDocumentNumber } : {}),
+      ...(inmate.profile.biNumber ? { biNumber: inmate.profile.biNumber } : {}),
+      ...(inmate.profile.dateOfBirth ? { inmateDateOfBirth: inmate.profile.dateOfBirth } : {}),
+      ...(ageEval.ageYears !== null ? { inmateAgeAtEntry: ageEval.ageYears } : {}),
+      ageVerificationStatus: ageEval.ageVerificationStatus,
+      menor18: ageEval.menor18,
       nationality: inmate.profile.nationality,
       isForeigner: firstForeigner,
       ...(inmate.profile.consularNotificationSent !== undefined
@@ -4498,12 +5304,22 @@ class PnapStoreService {
         : {}),
       integrityCheck: firstIntegrityCheck,
       stage: builtPropFirst ? 'CELA_TRIAGEM_ATRIBUIDA' : 'ENTRADA_REGISTADA',
+      ...(opId
+        ? {
+            operationId: opId,
+            lastOperationId: opId,
+            processedOperationIds: [opId],
+            syncStatus: 'PENDING_SYNC' as const
+          }
+        : {}),
       triageAllocation: {
         pavilionId: pavId,
         pavilionName: alloc.pavilionName,
         blockId: blkId,
         cellId: celId,
         allocationType: alloc.allocationType,
+        physicalPlacementStatus: alloc.physicalPlacementStatus,
+        pendingDefinitiveCell: alloc.pendingDefinitiveCell,
         physicalLocationLabel: alloc.physicalLocationLabel,
         updatedAt: nowIso,
         updatedBy: user.profile.fullName
@@ -4597,6 +5413,27 @@ class PnapStoreService {
     this.inmates.unshift(inmate);
     INMATES_LOCAL_DB.unshift(inmate);
     this.admissions.unshift(admission);
+    if (opId) {
+      this.offlineIdempotencyLocks.set(this.buildOfflineLockKey(user.uid, opId), {
+        operationType: 'ADMIT_INMATE',
+        uid: user.uid,
+        operationId: opId,
+        targetId: '',
+        payloadHash: computedPayloadHash,
+        admissionId: admission.admissionId,
+        inmateId,
+        createdAt: nowIso
+      });
+      this.recordOfflinePendingSync({
+        operationId: opId,
+        operationType: 'ADMIT_INMATE',
+        uid: user.uid,
+        targetId: inmateId,
+        admissionId: admission.admissionId,
+        inmateId,
+        payloadHash: computedPayloadHash
+      });
+    }
     this.healthTriages.unshift(buildAutoTriagemEntrada72h({ inmate, admission, nowIso }));
     this.syncNationalIndexFromInmate(inmate);
     this.auditLogs.unshift({
@@ -6584,6 +7421,8 @@ class PnapStoreService {
         inmateId: inmate.inmateId,
         gender: inmate.profile.gender,
         legalStatus: inmate.consolidatedLegalStatus || inmate.legal.legalStatus,
+        dateOfBirth: inmate.profile.dateOfBirth,
+        ageYears: inmate.profile.ageYearsAtEntry,
         preferredPavilionId: input?.targetPavilionId,
         preferredBlockId: input?.targetBlockId,
         preferredCellId: input?.targetCellId
@@ -7392,9 +8231,34 @@ class PnapStoreService {
     inmate.pavilionId = destPav.pavilionId;
     inmate.blockId = destBlk.blockId;
     inmate.cellId = destCell.cellId;
+    const nextPlacementStatus: PhysicalPlacementStatus =
+      movTipo === 'AFETACAO_DEFINITIVA'
+        ? 'DEFINITIVA'
+        : movTipo === 'ALOCACAO_INICIAL_TRIAGEM'
+        ? 'PROVISORIA_TRIAGEM'
+        : inmate.physicalPlacementStatus || inmate.admission?.physicalPlacementStatus || 'PROVISORIA_TRIAGEM';
+    inmate.physicalPlacementStatus = nextPlacementStatus;
+    if (movTipo === 'AFETACAO_DEFINITIVA' && inmate.pendingDocumentations?.length) {
+      inmate.pendingDocumentations = inmate.pendingDocumentations.map((p) =>
+        p.category === 'ALOCACAO_DEFINITIVA' && p.status !== 'RESOLVIDA'
+          ? {
+              ...p,
+              status: 'RESOLVIDA' as const,
+              resolvedAt: nowIso,
+              resolvedByUid: user.uid,
+              resolvedByName: user.profile.fullName,
+              resolvedByRole: user.assignments.role
+            }
+          : p
+      );
+    }
     inmate.admission = {
       ...nextAdmission,
-      allocationType: input.allocationType || nextAdmission.allocationType || 'DEFINITIVA',
+      allocationType:
+        movTipo === 'AFETACAO_DEFINITIVA'
+          ? 'DEFINITIVA'
+          : input.allocationType || nextAdmission.allocationType || 'PROVISORIA',
+      physicalPlacementStatus: nextPlacementStatus,
       pendingDefinitiveCell:
         movTipo === 'AFETACAO_DEFINITIVA'
           ? false
@@ -7427,6 +8291,32 @@ class PnapStoreService {
     inmate.version = (inmate.version || 1) + 1;
     inmate.updatedAt = nowIso;
     inmate.updatedBy = user.profile.fullName;
+
+    if (inmate.admission?.admissionId) {
+      const admIdx = this.admissions.findIndex((a) => a.admissionId === inmate.admission.admissionId);
+      if (admIdx >= 0) {
+        const curAdm = this.admissions[admIdx];
+        this.admissions[admIdx] = {
+          ...curAdm,
+          physicalPlacementStatus: nextPlacementStatus,
+          ...(inmate.pendingDocumentations ? { pendingDocumentations: inmate.pendingDocumentations } : {}),
+          triageAllocation: curAdm.triageAllocation
+            ? {
+                ...curAdm.triageAllocation,
+                pavilionId: destPav.pavilionId,
+                pavilionName: destPav.name,
+                blockId: destBlk.blockId,
+                cellId: destCell.cellId,
+                allocationType: movTipo === 'AFETACAO_DEFINITIVA' ? 'DEFINITIVA' : 'PROVISORIA',
+                physicalPlacementStatus: nextPlacementStatus,
+                physicalLocationLabel: atomic.physicalLocationLabel,
+                updatedAt: nowIso,
+                updatedBy: user.profile.fullName
+              }
+            : undefined
+        };
+      }
+    }
 
     const auditId = `evt-reloc-${Date.now()}`;
     const movement = buildUnifiedMovementRecord({
@@ -7822,6 +8712,20 @@ class PnapStoreService {
       postHaircutPhotoUrl?: string;
     }
   ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate } {
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'clothingItems', value: input.clothingItems, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'personalObjects', value: input.personalObjects, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'mobilePhones', value: input.mobilePhones, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'distinguishingMarks', value: input.distinguishingMarks, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      ...(input.propertyItems || []).flatMap((item, idx) => [
+        { label: `propertyItems[${idx}].description`, value: item.description, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+        { label: `propertyItems[${idx}].condition`, value: item.condition, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX }
+      ])
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Registo de internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -7967,6 +8871,24 @@ class PnapStoreService {
       isolationReason?: string;
     }
   ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate } {
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'isolationReason', value: input.isolationReason, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'provisionalReason', value: input.provisionalReason, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      {
+        label: 'provisionalLocationLabel',
+        value: input.provisionalLocationLabel,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      {
+        label: 'directorOverrideReason',
+        value: input.directorOverrideReason,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Registo de internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -8042,7 +8964,9 @@ class PnapStoreService {
       inmateId: adm.inmateId,
       gender: inmate.profile.gender,
       legalStatus: inmate.consolidatedLegalStatus || inmate.legal.legalStatus,
-      allocationType: input.allocationType || 'DEFINITIVA',
+      ageYears: inmate.profile.ageYearsAtEntry,
+      isInitialTriage: true,
+      allocationType: input.allocationType || 'PROVISORIA',
       provisionalLocationLabel: input.provisionalLocationLabel,
       provisionalReason: input.provisionalReason,
       preferredPavilionId: input.pavilionId,
@@ -8063,12 +8987,14 @@ class PnapStoreService {
     const updatedAdm: AdmissionRecord = {
       ...adm,
       stage: nextStage,
+      physicalPlacementStatus: alloc.physicalPlacementStatus,
       triageAllocation: {
         pavilionId: alloc.pavilionId,
         pavilionName: alloc.pavilionName,
         blockId: alloc.blockId,
         cellId: alloc.cellId,
         allocationType: alloc.allocationType,
+        physicalPlacementStatus: alloc.physicalPlacementStatus,
         physicalLocationLabel: alloc.physicalLocationLabel,
         ...(input.directorOverrideReason?.trim()
           ? { directorOverrideReason: input.directorOverrideReason.trim() }
@@ -8092,9 +9018,11 @@ class PnapStoreService {
     inmate.pavilionId = alloc.pavilionId;
     inmate.blockId = alloc.blockId;
     inmate.cellId = alloc.cellId;
+    inmate.physicalPlacementStatus = alloc.physicalPlacementStatus;
     inmate.admission = {
       ...inmate.admission,
       allocationType: alloc.allocationType,
+      physicalPlacementStatus: alloc.physicalPlacementStatus,
       pendingDefinitiveCell: alloc.pendingDefinitiveCell,
       physicalLocationLabel: alloc.physicalLocationLabel
     };
@@ -8150,11 +9078,20 @@ class PnapStoreService {
     const adm = this.admissions[idx];
     const perm = canPerformMedicalExam72h(user, adm);
     if (!perm.allowed) return { success: false, message: `Acesso Negado: ${perm.reason}` };
+    const role = user.assignments.role;
+    if (role !== 'HEALTH_SPECIALIST') {
+      const dlpCheck = validateOperationalTextFields([
+        { label: 'criminologicalNotes', value: input.criminologicalNotes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+        { label: 'initialOpinionSummary', value: input.initialOpinionSummary, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX }
+      ]);
+      if (!dlpCheck.ok) {
+        return { success: false, message: dlpCheck.message };
+      }
+    }
     const inmate = this.inmates.find((i) => i.inmateId === adm.inmateId);
     if (!inmate) return { success: false, message: 'FUR associada não encontrada.' };
 
     const nowIso = new Date().toISOString();
-    const role = user.assignments.role;
     const alerts = [...(adm.medicalTriage72h?.operationalRiskAlerts || [])];
     if (input.suicideRisk) alerts.push('Vigilância Anti-Autoagressão');
     if (input.infectiousRisk || input.triageOutcome === 'ISOLAMENTO_SANITARIO') {
@@ -8362,6 +9299,14 @@ class PnapStoreService {
       notes?: string;
     }
   ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate } {
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'initialOpinionSummary', value: input.initialOpinionSummary, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'notes', value: input.notes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Registo de internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -8439,6 +9384,22 @@ class PnapStoreService {
     const perm = canHomologateIndividualProcess(user, adm);
     if (!perm.allowed) return { success: false, message: `Acesso Negado: ${perm.reason}` };
 
+    if (adm.titleValidationStatus === 'IRREGULAR_EM_REVISAO') {
+      return {
+        success: false,
+        message: 'Homologação bloqueada: Título legitimador irregular em revisão. Regularize antes de homologar.'
+      };
+    }
+    const blockingPendency = (adm.pendingDocumentations || []).find(
+      (p) => p.status !== 'RESOLVIDA' && p.blockingHomologation
+    );
+    if (blockingPendency) {
+      return {
+        success: false,
+        message: `Homologação bloqueada por pendência crítica (${blockingPendency.category}): ${blockingPendency.description}`
+      };
+    }
+
     const regime = input.initialRegime || 'FECHADO';
     const sigHash = generateDigitalSignatureHash(user, admissionId, nowIso);
     const updatedAdm: AdmissionRecord = {
@@ -8482,29 +9443,786 @@ class PnapStoreService {
     };
   }
 
-  // Momento Zero: Devolução à Procedência por Ferimentos sem Certificado Médico
+  registerJuvenileJurisdictionalReferralOffline(
+    user: PnapUser,
+    input: {
+      operationId?: string;
+      provinceId: ProvinceId;
+      establishmentId: string;
+      fullName: string;
+      dateOfBirth?: string;
+      declaredAgeYears?: number;
+      ageVerificationStatus?: AgeVerificationStatus;
+      admissionModality?: AdmissionModality;
+      legalBasisSummary: string;
+      originEntity?: string;
+      escortingOfficerName?: string;
+      recipientEntityOverride?: string;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    referral?: JuvenileJurisdictionalReferralRecord;
+    admission?: AdmissionRecord;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
+    const perm = canRegisterAdmissionAndWarrant(user, input.provinceId, input.establishmentId);
+    if (!this.canManagePenalControlClient(user, input.provinceId, input.establishmentId) || !perm.allowed) {
+      return {
+        success: false,
+        message: perm.allowed
+          ? 'Sem competência de Controlo Penal para registar encaminhamento jurisdicional.'
+          : `Acesso Negado: ${perm.reason}`
+      };
+    }
+
+    const opCheck = validateOperationIdFormat(input.operationId);
+    if (!opCheck.ok) {
+      return { success: false, message: opCheck.message };
+    }
+    const opId = opCheck.operationId;
+
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'operationId', value: opId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+      { label: 'legalBasisSummary', value: input.legalBasisSummary, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'originEntity', value: input.originEntity, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'escortingOfficerName', value: input.escortingOfficerName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'recipientEntityOverride', value: input.recipientEntityOverride, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
+    const targetScopeId = `${input.provinceId}:${input.establishmentId.trim()}`;
+    const computedPayloadHash = opId
+      ? buildJuvenileReferralPayloadHash(user.uid, input as Record<string, unknown>)
+      : '';
+
+    if (opId) {
+      const lock = this.offlineIdempotencyLocks.get(this.buildOfflineLockKey(user.uid, opId));
+      if (lock) {
+        if (lock.operationType !== 'JUVENILE_REFERRAL') {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: operationId associado a outro tipo de operação.'
+          };
+        }
+        if (lock.payloadHash !== computedPayloadHash || lock.targetId !== targetScopeId) {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: operationId reutilizado com payload ou alvo distinto do encaminhamento original.'
+          };
+        }
+        const existingAdm = this.admissions.find((a) => a.admissionId === lock.admissionId);
+        if (!existingAdm) {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: encaminhamento original associado ao operationId não localizado.'
+          };
+        }
+        return {
+          success: true,
+          message: `Encaminhamento jurisdicional preservado (idempotente).`,
+          referral: existingAdm.juvenileReferral,
+          admission: existingAdm,
+          idempotentReplay: true
+        };
+      }
+    }
+
+    const ageEval = evaluateAdmissionAge({
+      dateOfBirth: input.dateOfBirth,
+      declaredAgeYears: input.declaredAgeYears,
+      ageVerificationStatus: input.ageVerificationStatus
+    });
+    if (ageEval.ageYears === null || ageEval.ageYears >= 16) {
+      return {
+        success: false,
+        message: 'Encaminhamento jurisdicional por idade inferior a 16 anos aplica-se apenas quando idade apurada < 16.'
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const modality = normalizeAdmissionModality(input.admissionModality || 'MANDADO_JUDICIAL_MP');
+    const referralId = `jur-m16-${Date.now()}`;
+    const comm = buildUrgentCommunicationRecord({
+      communicationId: `comm-${Date.now()}-m16`,
+      trigger: 'MENOR_16',
+      modality,
+      summary: `Menor de 16 anos (${ageEval.ageYears} anos) apresentado à unidade sem possibilidade legal de internamento prisional.`,
+      actor: { uid: user.uid, fullName: user.profile.fullName, role: user.assignments.role },
+      nowIso,
+      originEntity: input.originEntity,
+      recipientEntityOverride: input.recipientEntityOverride
+    });
+    const referral: JuvenileJurisdictionalReferralRecord = {
+      referralId,
+      fullName: input.fullName.trim(),
+      ageYears: ageEval.ageYears,
+      ageVerificationStatus: ageEval.ageVerificationStatus,
+      provinceId: input.provinceId,
+      establishmentId: input.establishmentId,
+      admissionModality: modality,
+      legalBasisSummary: input.legalBasisSummary?.trim() || 'Apresentação inicial < 16 anos',
+      ...(input.originEntity?.trim() ? { originEntity: input.originEntity.trim() } : {}),
+      ...(input.escortingOfficerName?.trim() ? { escortingOfficerName: input.escortingOfficerName.trim() } : {}),
+      recipientCourtOrOrgan: comm.recipientEntity,
+      protocolNumber: comm.protocolNumber,
+      referredAt: nowIso,
+      referredByUid: user.uid,
+      referredByName: user.profile.fullName,
+      urgentCommunications: [comm],
+      status: 'ENCAMINHAMENTO_JURISDICIONAL_REGISTADO',
+      ...(opId ? { operationId: opId } : {})
+    };
+    const adm: AdmissionRecord = {
+      admissionId: referralId,
+      inmateId: `MENOR16-${Date.now()}`,
+      fullName: referral.fullName,
+      matricula: 'ENCAMINHAMENTO-MENOR16',
+      provinceId: input.provinceId,
+      establishmentId: input.establishmentId,
+      courtName: comm.recipientEntity,
+      crime: 'Encaminhamento Jurisdicional (Menor < 16 anos · Lei n.º 38/20)',
+      timestamp: nowIso,
+      registeredBy: user.profile.fullName,
+      admissionModality: modality,
+      inmateAgeAtEntry: ageEval.ageYears,
+      ageVerificationStatus: ageEval.ageVerificationStatus,
+      menor18: true,
+      stage: 'DEVOLVIDO_PROCEDENCIA',
+      urgentCommunications: [comm],
+      ...(opId
+        ? {
+            operationId: opId,
+            lastOperationId: opId,
+            processedOperationIds: [opId],
+            syncStatus: 'PENDING_SYNC' as const
+          }
+        : {}),
+      juvenileReferral: referral
+    };
+    this.admissions.unshift(adm);
+    if (opId) {
+      this.offlineIdempotencyLocks.set(this.buildOfflineLockKey(user.uid, opId), {
+        operationType: 'JUVENILE_REFERRAL',
+        uid: user.uid,
+        operationId: opId,
+        targetId: targetScopeId,
+        payloadHash: computedPayloadHash,
+        admissionId: referralId,
+        referralId,
+        createdAt: nowIso
+      });
+      this.recordOfflinePendingSync({
+        operationId: opId,
+        operationType: 'JUVENILE_REFERRAL',
+        uid: user.uid,
+        targetId: targetScopeId,
+        admissionId: referralId,
+        payloadHash: computedPayloadHash
+      });
+    }
+    this.auditLogs.unshift({
+      eventId: `evt-m16-${Date.now()}`,
+      timestamp: nowIso,
+      userId: user.uid,
+      userName: user.profile.fullName,
+      userRole: user.assignments.role,
+      userScopeProvince: input.provinceId,
+      action: 'ADMISSION_MINOR_UNDER_16_JURISDICTIONAL_REFERRAL',
+      targetResource: `pnap/admissions/${referralId}`,
+      details: `Encaminhamento jurisdicional (<16 anos) para ${referral.fullName} -> ${comm.recipientEntity} (${comm.protocolNumber}).`,
+      ipAddress: '10.0.0.1 (Terminal PNAP)',
+      jurisdictionStatus: 'AUTHORIZED'
+    });
+    this.notify();
+    return {
+      success: true,
+      message: `Encaminhamento jurisdicional registado (${comm.protocolNumber}) para ${comm.recipientEntity}.`,
+      referral,
+      admission: adm
+    };
+  }
+
+  resolveAdmissionPendencyOffline(
+    user: PnapUser,
+    admissionId: string,
+    pendencyId: string,
+    input: {
+      operationId?: string;
+      expectedVersion?: number;
+      resolutionNote?: string;
+      idDocumentType?: IdDocumentType;
+      idDocumentNumber?: string;
+      biNumber?: string;
+      idDocumentValidity?: string;
+      dateOfBirth?: string;
+      declaredAgeYears?: number;
+      ageVerificationStatus?: AgeVerificationStatus;
+      crimeCategory?: string;
+      penalCodeArticle?: string;
+      titleValidationStatus?: LegitimatingTitleStatus;
+      mandateNumber?: string;
+      courtName?: string;
+      mandateIssueDate?: string;
+      disposalAuthority?: string;
+      integrityStatus?: PhysicalIntegrityStatus;
+      integrityNotes?: string;
+      confidentialityAcknowledged?: boolean;
+      warrantEndorsementStatus?: WarrantEndorsementStatus;
+      fatherName?: string;
+      motherName?: string;
+      filiationStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO'>;
+      residenceAddress?: string;
+      neighborhood?: string;
+      residenceStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_MORADA_FIXA'>;
+      emergencyContactName?: string;
+      emergencyContactRelationship?: string;
+      emergencyContactPhone?: string;
+      contactStatus?: Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_CONTACTO'>;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    admission?: AdmissionRecord;
+    inmate?: Inmate;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+  } {
+    const opCheck = validateOperationIdFormat(input.operationId);
+    if (!opCheck.ok) {
+      return { success: false, message: opCheck.message };
+    }
+    const opId = opCheck.operationId;
+
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'operationId', value: opId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+      { label: 'resolutionNote', value: input.resolutionNote, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'integrityNotes', value: input.integrityNotes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'crimeCategory', value: input.crimeCategory, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'penalCodeArticle', value: input.penalCodeArticle, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'mandateNumber', value: input.mandateNumber, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'courtName', value: input.courtName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'disposalAuthority', value: input.disposalAuthority, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'fatherName', value: input.fatherName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'motherName', value: input.motherName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'neighborhood', value: input.neighborhood, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'residenceAddress', value: input.residenceAddress, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'emergencyContactName', value: input.emergencyContactName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      {
+        label: 'emergencyContactRelationship',
+        value: input.emergencyContactRelationship,
+        maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+      },
+      { label: 'emergencyContactPhone', value: input.emergencyContactPhone, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
+    if (opId) {
+      const lock = this.offlineIdempotencyLocks.get(this.buildOfflineLockKey(user.uid, opId));
+      if (lock) {
+        if (lock.operationType !== 'RESOLVE_PENDENCY') {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: operationId associado a outro tipo de operação.'
+          };
+        }
+        if (lock.admissionId !== admissionId) {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: operationId reutilizado para internamento alvo distinto.'
+          };
+        }
+        const lockAdm = this.admissions.find((a) => a.admissionId === lock.admissionId);
+        const lockInm = lockAdm ? this.inmates.find((i) => i.inmateId === lockAdm.inmateId) : undefined;
+        const replayed = lockAdm?.pendingDocumentations?.find((p) => p.pendencyId === lock.targetId);
+        if (!lockAdm || !lockInm || !replayed || replayed.status !== 'RESOLVIDA') {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: registo original da pendência não localizado ou inconsistente.'
+          };
+        }
+        if (pendencyId !== replayed.pendencyId && pendencyId !== replayed.category) {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: operationId reutilizado para pendência distinta.'
+          };
+        }
+        const replayHash = buildResolvePendencyPayloadHash(
+          user.uid,
+          admissionId,
+          replayed.pendencyId,
+          input as Record<string, unknown>
+        );
+        if (lock.payloadHash !== replayHash) {
+          return {
+            success: false,
+            conflict: true,
+            message: 'Conflito de idempotência: operationId reutilizado com payload distinto da resolução original.'
+          };
+        }
+        const permReplay = canResolveAdmissionPendency(user, lockAdm, replayed.category);
+        if (!permReplay.allowed) return { success: false, message: `Acesso Negado: ${permReplay.reason}` };
+        return {
+          success: true,
+          message: `Pendência ${replayed.category} preservada (idempotente).`,
+          admission: lockAdm,
+          inmate: lockInm,
+          idempotentReplay: true
+        };
+      }
+    }
+
+    const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
+    if (idx < 0) return { success: false, message: 'Registo de internamento não encontrado.' };
+    const adm = this.admissions[idx];
+    const inmate = this.inmates.find((i) => i.inmateId === adm.inmateId);
+    if (!inmate) return { success: false, message: 'FUR associada não encontrada.' };
+    const pendingList = adm.pendingDocumentations || [];
+
+    const target =
+      pendingList.find((p) => p.pendencyId === pendencyId) ||
+      pendingList.find((p) => p.category === pendencyId && p.status !== 'RESOLVIDA') ||
+      pendingList.find((p) => p.category === pendencyId);
+    if (!target) return { success: false, message: 'Pendência não encontrada neste internamento.' };
+
+    const perm = canResolveAdmissionPendency(user, adm, target.category);
+    if (!perm.allowed) return { success: false, message: `Acesso Negado: ${perm.reason}` };
+
+    if (target.status === 'RESOLVIDA') {
+      return {
+        success: false,
+        message: `Pendência ${target.category} (${target.pendencyId}) já foi regularizada anteriormente.`
+      };
+    }
+
+    if (input.expectedVersion !== undefined && (inmate.version || 1) !== input.expectedVersion) {
+      return {
+        success: false,
+        message: `Conflito de versão: esperado ${input.expectedVersion}, atual ${inmate.version || 1}.`
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    let updatedAdm: AdmissionRecord = { ...adm };
+
+    if (target.category === 'IDENTIFICACAO') {
+      const targetDocType = input.idDocumentType ?? 'BI';
+      if (!isValidIdDocumentType(targetDocType) || targetDocType === 'SEM_DOCUMENTO') {
+        return {
+          success: false,
+          message: `Tipo de documento inválido (${String(targetDocType)}). Utilize BI ou documento alternativo válido.`
+        };
+      }
+      const rawNum = (
+        targetDocType === 'BI'
+          ? input.biNumber || input.idDocumentNumber || ''
+          : input.idDocumentNumber || input.biNumber || ''
+      ).trim();
+      if (!isMeaningfulBi(rawNum)) {
+        return { success: false, message: 'Informe B.I. ou documento alternativo válido para regularização.' };
+      }
+      const normNum = normalizeCompactCode(rawNum).toUpperCase();
+      const conflict = this.inmates.find(
+        (i) =>
+          i.inmateId !== inmate.inmateId &&
+          ((targetDocType === 'BI' &&
+            isMeaningfulBi(i.profile.biNumber) &&
+            normalizeCompactCode(i.profile.biNumber).toUpperCase() === normNum) ||
+            (i.profile.idDocumentType === targetDocType &&
+              isMeaningfulBi(i.profile.idDocumentNumber) &&
+              normalizeCompactCode(i.profile.idDocumentNumber).toUpperCase() === normNum))
+      );
+      if (conflict) {
+        return {
+          success: false,
+          message: `Documento (${targetDocType} ${rawNum}) já associado à FUR ${conflict.profile.matricula}.`
+        };
+      }
+      inmate.profile = {
+        ...inmate.profile,
+        idDocumentType: targetDocType,
+        idDocumentNumber: rawNum,
+        ...(targetDocType === 'BI' ? { biNumber: rawNum } : {}),
+        ...(input.idDocumentValidity?.trim() ? { idDocumentValidity: input.idDocumentValidity.trim() } : {})
+      };
+      updatedAdm.idDocumentType = targetDocType;
+      updatedAdm.idDocumentNumber = rawNum;
+      if (targetDocType === 'BI') {
+        updatedAdm.biNumber = rawNum;
+      }
+    } else if (target.category === 'DOCUMENTACAO_PENAL') {
+      const cat = input.crimeCategory?.trim() || '';
+      const art = input.penalCodeArticle?.trim() || '';
+      if (!isMeaningfulText(cat) || !isMeaningfulText(art)) {
+        return { success: false, message: 'Informe categoria criminal e artigo do CPA válidos.' };
+      }
+      inmate.legal = {
+        ...inmate.legal,
+        crimeCategory: cat,
+        penalCodeArticle: art,
+        penalClassificationStatus: 'CLASSIFICADA_CPA'
+      };
+      inmate.admission = { ...inmate.admission, penalClassificationStatus: 'CLASSIFICADA_CPA' };
+      updatedAdm.crime = cat;
+      updatedAdm.penalClassificationStatus = 'CLASSIFICADA_CPA';
+    } else if (target.category === 'TITULO_LEGITIMADOR') {
+      const vRes = validateAdmissionTitleByModality({
+        modality: normalizeAdmissionModality(adm.admissionModality || 'MANDADO_JUDICIAL_MP'),
+        mandateNumber: input.mandateNumber ?? adm.mandateNumber,
+        courtName: input.courtName ?? adm.courtName,
+        disposalAuthority: input.disposalAuthority ?? adm.disposalAuthority,
+        mandateIssueDate: input.mandateIssueDate ?? adm.mandateIssueDate,
+        escortingOfficerName: adm.integrityCheck?.escortingOfficerName,
+        escortingOfficerOrgan: adm.integrityCheck?.escortingOfficerOrgan,
+        originEntity: adm.integrityCheck?.originEntity,
+        requestedTitleStatus: input.titleValidationStatus || 'VALIDO'
+      });
+      if (!vRes.ok) return { success: false, message: vRes.message || 'Título inválido.' };
+      const nextMandate = (input.mandateNumber ?? adm.mandateNumber ?? '').trim();
+      const nextCourt = (input.courtName ?? adm.courtName ?? '').trim();
+      updatedAdm.mandateNumber = nextMandate;
+      updatedAdm.courtName = nextCourt;
+      updatedAdm.titleValidationStatus = vRes.resolvedTitleStatus;
+      inmate.legal.titleValidationStatus = vRes.resolvedTitleStatus;
+      inmate.admission.mandateNumber = nextMandate;
+      inmate.admission.courtName = nextCourt;
+      inmate.admission.titleValidationStatus = vRes.resolvedTitleStatus;
+    } else if (target.category === 'INTEGRIDADE_AVALIACAO') {
+      const nextStatus = input.integrityStatus || 'SEM_FERIMENTOS_VISIVEIS';
+      const hasInj = nextStatus === 'COM_FERIMENTOS';
+      updatedAdm.integrityCheck = {
+        ...(adm.integrityCheck || { checkedAt: nowIso, checkedByUid: user.uid, checkedByName: user.profile.fullName }),
+        integrityStatus: nextStatus,
+        hasVisibleInjuries: hasInj,
+        ...(hasInj ? { acuteHealthFlag: true } : {}),
+        ...(input.integrityNotes?.trim() ? { integrityNotes: input.integrityNotes.trim() } : {})
+      };
+      if (hasInj) {
+        const comm = buildUrgentCommunicationRecord({
+          communicationId: `comm-${Date.now()}-int`,
+          trigger: 'COM_FERIMENTOS',
+          modality: adm.admissionModality,
+          summary: `Avaliação posterior registou COM_FERIMENTOS para ${inmate.profile.fullName}.`,
+          actor: { uid: user.uid, fullName: user.profile.fullName, role: user.assignments.role },
+          nowIso,
+          courtName: adm.courtName
+        });
+        updatedAdm.urgentCommunications = [comm, ...(updatedAdm.urgentCommunications || [])];
+        inmate.urgentCommunications = [comm, ...(inmate.urgentCommunications || [])];
+        updatedAdm.medicalTriage72h = {
+          ...(adm.medicalTriage72h || { status: 'PENDENTE', dueAt: computeSla72hDeadline(adm.timestamp) }),
+          immediateRequired: true
+        };
+      }
+    } else if (target.category === 'SIGILO_CLINICO') {
+      if (input.confidentialityAcknowledged !== true) {
+        return {
+          success: false,
+          message: 'A regularização de SIGILO_CLINICO exige confirmação explícita (confidentialityAcknowledged: true).'
+        };
+      }
+      inmate.healthAlerts = {
+        ...(inmate.healthAlerts || {
+          hasActiveAlerts: false,
+          infectiousRisk: false,
+          suicideRisk: false,
+          mobilityRestricted: false,
+          allergyFlags: [],
+          dietFlags: []
+        }),
+        confidentialityAcknowledged: true,
+        confidentialityAckStatus: 'CONFIRMADO'
+      };
+    } else if (target.category === 'AVERBAMENTO_MANDADO') {
+      const nextEndorse = input.warrantEndorsementStatus || 'AVERBADO';
+      updatedAdm.integrityCheck = {
+        ...(adm.integrityCheck || { checkedAt: nowIso, checkedByUid: user.uid, checkedByName: user.profile.fullName }),
+        warrantEndorsementStatus: nextEndorse,
+        warrantReverseEndorsed: nextEndorse === 'AVERBADO'
+      };
+    } else if (target.category === 'IDADE_APURAMENTO') {
+      const ageEval = evaluateAdmissionAge({
+        dateOfBirth: input.dateOfBirth,
+        declaredAgeYears: input.declaredAgeYears,
+        ageVerificationStatus: input.ageVerificationStatus || 'CONFIRMADA'
+      });
+      if (ageEval.isUnder16 || ageEval.ageYears === null) {
+        return { success: false, message: 'Idade inválida ou inferior a 16 anos (requer encaminhamento jurisdicional).' };
+      }
+      inmate.profile = {
+        ...inmate.profile,
+        ...(input.dateOfBirth ? { dateOfBirth: input.dateOfBirth } : {}),
+        ageYearsAtEntry: ageEval.ageYears,
+        ageVerificationStatus: ageEval.ageVerificationStatus,
+        menor18: ageEval.menor18
+      };
+      updatedAdm.inmateAgeAtEntry = ageEval.ageYears;
+      updatedAdm.ageVerificationStatus = ageEval.ageVerificationStatus;
+      updatedAdm.menor18 = ageEval.menor18;
+    } else if (target.category === 'ADMINISTRATIVO_FILIACAO') {
+      const nextFather =
+        input.fatherName !== undefined ? input.fatherName.trim() : inmate.profile.fatherName?.trim() || '';
+      const nextMother =
+        input.motherName !== undefined ? input.motherName.trim() : inmate.profile.motherName?.trim() || '';
+      const targetFilStatus = input.filiationStatus || 'PREENCHIDO';
+      if (
+        (input.fatherName === undefined && input.motherName === undefined) ||
+        (targetFilStatus === 'PREENCHIDO' && !isMeaningfulText(nextFather) && !isMeaningfulText(nextMother))
+      ) {
+        return {
+          success: false,
+          message: 'Informe pelo menos o nome do pai ou da mãe válido para regularizar a filiação.'
+        };
+      }
+      inmate.profile = {
+        ...inmate.profile,
+        ...(input.fatherName !== undefined ? { fatherName: nextFather } : {}),
+        ...(input.motherName !== undefined ? { motherName: nextMother } : {}),
+        filiationStatus: targetFilStatus
+      };
+    } else if (target.category === 'ADMINISTRATIVO_MORADA') {
+      const nextNeighborhood =
+        input.neighborhood !== undefined
+          ? input.neighborhood.trim()
+          : inmate.profile.neighborhood?.trim() || '';
+      const nextAddress =
+        input.residenceAddress !== undefined
+          ? input.residenceAddress.trim()
+          : inmate.profile.residenceAddress?.trim() || '';
+      const targetResStatus = input.residenceStatus || 'PREENCHIDO';
+      if (
+        (input.neighborhood === undefined && input.residenceAddress === undefined) ||
+        (targetResStatus === 'PREENCHIDO' && !isMeaningfulText(nextNeighborhood) && !isMeaningfulText(nextAddress))
+      ) {
+        return {
+          success: false,
+          message: 'Informe bairro ou endereço de residência válido para regularizar a morada.'
+        };
+      }
+      inmate.profile = {
+        ...inmate.profile,
+        ...(input.neighborhood !== undefined ? { neighborhood: nextNeighborhood } : {}),
+        ...(input.residenceAddress !== undefined ? { residenceAddress: nextAddress } : {}),
+        residenceStatus: targetResStatus
+      };
+    } else if (target.category === 'ADMINISTRATIVO_CONTACTO') {
+      const nextName =
+        input.emergencyContactName !== undefined
+          ? input.emergencyContactName.trim()
+          : inmate.profile.emergencyContact?.name?.trim() || '';
+      const nextPhone =
+        input.emergencyContactPhone !== undefined
+          ? input.emergencyContactPhone.trim()
+          : inmate.profile.emergencyContact?.phone?.trim() || '';
+      const nextRel =
+        input.emergencyContactRelationship !== undefined
+          ? input.emergencyContactRelationship.trim()
+          : inmate.profile.emergencyContact?.relationship?.trim() || 'Familiar';
+      const targetContactStatus = input.contactStatus || 'PREENCHIDO';
+      if (
+        (input.emergencyContactName === undefined && input.emergencyContactPhone === undefined) ||
+        (targetContactStatus === 'PREENCHIDO' && (!isMeaningfulText(nextName) || !isMeaningfulText(nextPhone)))
+      ) {
+        return {
+          success: false,
+          message: 'Informe nome e telefone válidos do contacto familiar/emergência para regularizar o contacto.'
+        };
+      }
+      inmate.profile = {
+        ...inmate.profile,
+        emergencyContact: {
+          name: nextName,
+          relationship: nextRel,
+          phone: nextPhone
+        },
+        contactStatus: targetContactStatus
+      };
+      updatedAdm.familyContactSummary = `${nextName} (${nextRel}) · ${nextPhone}`;
+    }
+
+    const computedPayloadHash = opId
+      ? buildResolvePendencyPayloadHash(user.uid, admissionId, target.pendencyId, input as Record<string, unknown>)
+      : '';
+
+    const updatedPending = pendingList.map((p) =>
+      p.pendencyId === target.pendencyId
+        ? {
+            ...p,
+            status: 'RESOLVIDA' as const,
+            resolvedAt: nowIso,
+            resolvedByUid: user.uid,
+            resolvedByName: user.profile.fullName,
+            resolvedByRole: user.assignments.role,
+            ...(input.resolutionNote?.trim() ? { resolutionNote: input.resolutionNote.trim() } : {}),
+            ...(opId ? { operationId: opId, payloadHash: computedPayloadHash } : {})
+          }
+        : p
+    );
+    updatedAdm.pendingDocumentations = updatedPending;
+    if (opId) {
+      updatedAdm.processedOperationIds = [
+        ...(adm.processedOperationIds || []).slice(-19),
+        opId
+      ];
+      updatedAdm.operationId = opId;
+      updatedAdm.syncStatus = 'PENDING_SYNC';
+    }
+    inmate.pendingDocumentations = updatedPending;
+    inmate.version = (inmate.version || 1) + 1;
+    inmate.updatedAt = nowIso;
+    inmate.updatedBy = user.profile.fullName;
+    this.admissions[idx] = updatedAdm;
+    if (opId) {
+      this.offlineIdempotencyLocks.set(this.buildOfflineLockKey(user.uid, opId), {
+        operationType: 'RESOLVE_PENDENCY',
+        uid: user.uid,
+        operationId: opId,
+        targetId: target.pendencyId,
+        payloadHash: computedPayloadHash,
+        admissionId,
+        inmateId: inmate.inmateId,
+        createdAt: nowIso
+      });
+      this.recordOfflinePendingSync({
+        operationId: opId,
+        operationType: 'RESOLVE_PENDENCY',
+        uid: user.uid,
+        targetId: target.pendencyId,
+        admissionId,
+        inmateId: inmate.inmateId,
+        payloadHash: computedPayloadHash
+      });
+    }
+    this.syncNationalIndexFromInmate(inmate);
+    this.notify();
+    return {
+      success: true,
+      message: `Pendência ${target.category} regularizada na mesma FUR (${inmate.profile.matricula}).`,
+      admission: updatedAdm,
+      inmate
+    };
+  }
+
+  // Momento Zero: Devolução formal à procedência (Art. 13.º al. h) e 89.º al. e))
   registerOriginReturnAdmissionOffline(
     user: PnapUser,
     input: {
+      operationId?: string;
       provinceId: ProvinceId;
       establishmentId: string;
       fullName: string;
       matricula?: string;
-      mandateNumber: string;
-      courtName: string;
+      mandateNumber?: string;
+      courtName?: string;
       escortingOfficerName: string;
       escortingOfficerRank?: string;
       escortingOfficerOrgan?: string;
+      originEntity?: string;
       directorReturnOrderRef: string;
       returnReason: string;
+      integrityStatus?: PhysicalIntegrityStatus;
+      injuryNotes?: string;
+      integrityNotes?: string;
     }
-  ): { success: boolean; message: string; admission?: AdmissionRecord } {
-    const perm = canIssueOriginReturnOrder(user, input.provinceId, input.establishmentId);
+  ): { success: boolean; message: string; admission?: AdmissionRecord; idempotentReplay?: boolean; conflict?: boolean } {
+    const estId = input.establishmentId?.trim() || '';
+    const perm = canIssueOriginReturnOrder(user, input.provinceId, estId);
     if (!perm.allowed) return { success: false, message: `Acesso Negado: ${perm.reason}` };
-    if (!input.directorReturnOrderRef?.trim() || !input.fullName?.trim()) {
+
+    const opCheck = validateOperationIdFormat(input.operationId);
+    if (!opCheck.ok || !opCheck.operationId) {
       return {
         success: false,
-        message: 'Nome do conduzido e referência do despacho de devolução do Diretor são obrigatórios.'
+        message: opCheck.ok
+          ? 'operationId válido e determinístico é obrigatório para devolução à procedência.'
+          : opCheck.message
+      };
+    }
+    const opId = opCheck.operationId;
+
+    if (
+      !input.directorReturnOrderRef?.trim() ||
+      !input.fullName?.trim() ||
+      !input.escortingOfficerName?.trim()
+    ) {
+      return {
+        success: false,
+        message: 'Nome do conduzido, agente condutor e referência do despacho de devolução do Diretor são obrigatórios.'
+      };
+    }
+    if (!input.returnReason?.trim()) {
+      return {
+        success: false,
+        message: 'Fundamente formalmente o motivo da devolução à procedência (returnReason).'
+      };
+    }
+
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'operationId', value: opId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+      { label: 'fullName', value: input.fullName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'matricula', value: input.matricula, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'mandateNumber', value: input.mandateNumber, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'courtName', value: input.courtName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'escortingOfficerName', value: input.escortingOfficerName, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'escortingOfficerRank', value: input.escortingOfficerRank, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'escortingOfficerOrgan', value: input.escortingOfficerOrgan, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'originEntity', value: input.originEntity, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'directorReturnOrderRef', value: input.directorReturnOrderRef, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'returnReason', value: input.returnReason, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'injuryNotes', value: input.injuryNotes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'integrityNotes', value: input.integrityNotes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
+    const targetScopeId = `${input.provinceId}:${estId}`;
+    const computedPayloadHash = buildOriginReturnPayloadHash(user.uid, {
+      ...input,
+      establishmentId: estId
+    } as Record<string, unknown>);
+
+    const lock = this.offlineIdempotencyLocks.get(this.buildOfflineLockKey(user.uid, opId));
+    if (lock) {
+      if (lock.operationType !== 'RETURN_ORIGIN') {
+        return {
+          success: false,
+          conflict: true,
+          message: 'Conflito de idempotência: operationId associado a outro tipo de operação.'
+        };
+      }
+      if (lock.payloadHash !== computedPayloadHash || lock.targetId !== targetScopeId) {
+        return {
+          success: false,
+          conflict: true,
+          message: 'Conflito de idempotência: operationId reutilizado com payload ou alvo distinto da devolução original.'
+        };
+      }
+      const existingAdm = this.admissions.find((a) => a.admissionId === lock.admissionId);
+      if (!existingAdm) {
+        return {
+          success: false,
+          conflict: true,
+          message: 'Conflito de idempotência: devolução original associada ao operationId não localizada.'
+        };
+      }
+      return {
+        success: true,
+        message: `Devolução à procedência preservada (idempotente · ${existingAdm.integrityCheck?.directorReturnOrderRef || ''}).`,
+        admission: existingAdm,
+        idempotentReplay: true
       };
     }
 
@@ -8512,6 +10230,25 @@ class PnapStoreService {
     const admissionId = `adm-dev-${Date.now()}`;
     const orderNum =
       input.directorReturnOrderRef.trim() || generateReturnOriginOrderNumber(input.provinceId);
+    const resolvedIntegrityStatus: PhysicalIntegrityStatus =
+      input.integrityStatus === 'SEM_FERIMENTOS_VISIVEIS' ||
+      input.integrityStatus === 'COM_FERIMENTOS' ||
+      input.integrityStatus === 'NAO_AVALIADO'
+        ? input.integrityStatus
+        : 'NAO_AVALIADO';
+    const hasVisibleInjuries = resolvedIntegrityStatus === 'COM_FERIMENTOS';
+
+    const urgentComm = hasVisibleInjuries
+      ? buildUrgentCommunicationRecord({
+          communicationId: `comm-${Date.now()}-ret`,
+          trigger: 'COM_FERIMENTOS',
+          summary: `Sinalização de ferimentos visíveis na devolução formal à procedência (${orderNum}) de ${input.fullName.trim()}. Assistência médica imediata acionada.`,
+          actor: { uid: user.uid, fullName: user.profile.fullName, role: user.assignments.role },
+          nowIso,
+          courtName: input.courtName?.trim(),
+          originEntity: input.originEntity?.trim() || input.escortingOfficerOrgan?.trim()
+        })
+      : undefined;
 
     const record: AdmissionRecord = {
       admissionId,
@@ -8519,28 +10256,45 @@ class PnapStoreService {
       fullName: input.fullName.trim(),
       matricula: input.matricula?.trim() || 'DEVOLVIDO',
       provinceId: input.provinceId,
-      establishmentId: input.establishmentId,
-      courtName: input.courtName.trim() || 'Autoridade Condutora',
-      crime: 'Entrada recusada por integridade física sem certificado médico',
+      establishmentId: estId,
+      courtName: input.courtName?.trim() || 'Autoridade Condutora',
+      crime: 'Devolução formal à procedência (Despacho da Direção)',
       timestamp: nowIso,
       registeredBy: user.profile.fullName,
-      mandateNumber: input.mandateNumber.trim() || 'N/D',
+      mandateNumber: input.mandateNumber?.trim() || 'N/D',
       stage: 'DEVOLVIDO_PROCEDENCIA',
+      operationId: opId,
+      lastOperationId: opId,
+      processedOperationIds: [opId],
+      syncStatus: 'PENDING_SYNC',
       integrityCheck: {
-        hasVisibleInjuries: true,
-        medicalOriginCertificateAttached: false,
+        integrityStatus: resolvedIntegrityStatus,
+        hasVisibleInjuries,
+        ...(hasVisibleInjuries ? { acuteHealthFlag: true } : {}),
+        ...(input.injuryNotes?.trim() ? { injuryNotes: input.injuryNotes.trim() } : {}),
+        ...(input.integrityNotes?.trim() ? { integrityNotes: input.integrityNotes.trim() } : {}),
+        ...(input.originEntity?.trim() ? { originEntity: input.originEntity.trim() } : {}),
         returnedToOrigin: true,
         directorReturnOrderRef: orderNum,
-        returnReason:
-          input.returnReason.trim() ||
-          'Ferimentos visíveis sem Certificado Médico de procedência (Art. 13.º al. h))',
+        returnReason: input.returnReason.trim(),
         escortingOfficerName: input.escortingOfficerName.trim(),
-        escortingOfficerRank: input.escortingOfficerRank?.trim(),
-        escortingOfficerOrgan: input.escortingOfficerOrgan?.trim(),
+        ...(input.escortingOfficerRank?.trim() ? { escortingOfficerRank: input.escortingOfficerRank.trim() } : {}),
+        ...(input.escortingOfficerOrgan?.trim() ? { escortingOfficerOrgan: input.escortingOfficerOrgan.trim() } : {}),
         checkedAt: nowIso,
         checkedByUid: user.uid,
         checkedByName: user.profile.fullName
       },
+      ...(hasVisibleInjuries
+        ? {
+            medicalTriage72h: {
+              status: 'PENDENTE',
+              dueAt: computeSla72hDeadline(nowIso),
+              immediateRequired: true,
+              operationalRiskAlerts: ['Lesões à Entrada · Assistência Médica Imediata Obrigatória']
+            }
+          }
+        : {}),
+      ...(urgentComm ? { urgentCommunications: [urgentComm] } : {}),
       stageHistory: [
         {
           stage: 'DEVOLVIDO_PROCEDENCIA',
@@ -8548,12 +10302,31 @@ class PnapStoreService {
           actorUid: user.uid,
           actorName: user.profile.fullName,
           actorRole: user.assignments.role,
-          detail: `Devolução à procedência (${orderNum}) · ${input.escortingOfficerName}`
+          detail: `Devolução formal à procedência (${orderNum}) · ${input.escortingOfficerName.trim()}${
+            hasVisibleInjuries ? ' · Alerta clínico imediato acionado' : ''
+          }`
         }
       ]
     };
 
     this.admissions.unshift(record);
+    this.offlineIdempotencyLocks.set(this.buildOfflineLockKey(user.uid, opId), {
+      operationType: 'RETURN_ORIGIN',
+      uid: user.uid,
+      operationId: opId,
+      targetId: targetScopeId,
+      payloadHash: computedPayloadHash,
+      admissionId,
+      createdAt: nowIso
+    });
+    this.recordOfflinePendingSync({
+      operationId: opId,
+      operationType: 'RETURN_ORIGIN',
+      uid: user.uid,
+      targetId: targetScopeId,
+      admissionId,
+      payloadHash: computedPayloadHash
+    });
     this.auditLogs.unshift({
       eventId: `evt-dev-${Date.now()}`,
       timestamp: nowIso,
@@ -8561,9 +10334,9 @@ class PnapStoreService {
       userName: user.profile.fullName,
       userRole: user.assignments.role,
       userScopeProvince: input.provinceId,
-      action: 'ADMISSION_RETURNED_TO_ORIGIN_INJURY',
+      action: 'ADMISSION_RETURNED_TO_ORIGIN',
       targetResource: `pnap/admissions/${admissionId}`,
-      details: `Devolução à procedência (${orderNum}): ${record.fullName} · Condutor: ${input.escortingOfficerName}.`,
+      details: `Devolução formal à procedência (${orderNum}): ${record.fullName} · Condutor: ${input.escortingOfficerName.trim()} · Integridade: ${resolvedIntegrityStatus}.`,
       ipAddress: '10.0.0.1 (Terminal PNAP)',
       jurisdictionStatus: 'AUTHORIZED'
     });
@@ -8593,7 +10366,12 @@ class PnapStoreService {
           mode: 'REHABILITATION';
           familyEnvironment: string;
           effectiveEducation: string;
+          profissaoAnterior?: string;
           workAptitude: string;
+          aptidoes?: string[];
+          contactosFamiliares?: string;
+          necessidadesEscolares?: string;
+          necessidadesLaborais?: string;
           socioEconomicStatus: string;
           internalConflictsOrCoDefendants?: string;
           observationPavilion30DaysConfirmed: boolean;
@@ -8602,8 +10380,41 @@ class PnapStoreService {
           isPregnant8thMonth?: boolean;
           hasChildUnder3Years?: boolean;
           mandatorySeparationsApplied?: string[];
+          operationId?: string;
         }
   ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate } {
+    const rawAny = input as Record<string, unknown>;
+    const dlpCheck = validateOperationalTextFields(
+      input.mode === 'PSYCHOLOGY'
+        ? [{ label: 'observations', value: input.observations, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX }]
+        : [
+            { label: 'operationId', value: rawAny.operationId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+            { label: 'familyEnvironment', value: input.familyEnvironment, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+            { label: 'effectiveEducation', value: input.effectiveEducation, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+            { label: 'profissaoAnterior', value: rawAny.profissaoAnterior, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+            { label: 'workAptitude', value: input.workAptitude, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+            { label: 'socioEconomicStatus', value: input.socioEconomicStatus, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+            { label: 'contactosFamiliares', value: rawAny.contactosFamiliares, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+            { label: 'necessidadesEscolares', value: rawAny.necessidadesEscolares, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+            { label: 'necessidadesLaborais', value: rawAny.necessidadesLaborais, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+            {
+              label: 'internalConflictsOrCoDefendants',
+              value: input.internalConflictsOrCoDefendants,
+              maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX
+            },
+            ...(Array.isArray(rawAny.aptidoes)
+              ? rawAny.aptidoes.map((a, idx) => ({
+                  label: `aptidoes[${idx}]`,
+                  value: a,
+                  maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX
+                }))
+              : [])
+          ]
+    );
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Registo de internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -8806,6 +10617,19 @@ class PnapStoreService {
       expectedVersion?: number;
     }
   ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate; conflict?: boolean } {
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'operationId', value: input.operationId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+      { label: 'oficioNumber', value: input.oficioNumber, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'diretorProvincialRef', value: input.diretorProvincialRef, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'delegadoMinintRef', value: input.delegadoMinintRef, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'copiaDiretorGeralRef', value: input.copiaDiretorGeralRef, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'courtConfirmationNotes', value: input.courtConfirmationNotes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'observacoes', value: input.observacoes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Registo de internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -8925,6 +10749,15 @@ class PnapStoreService {
       expectedVersion?: number;
     }
   ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate; conflict?: boolean } {
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'operationId', value: input.operationId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+      { label: 'provincialDispatchRef', value: input.provincialDispatchRef, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'summaryNotes', value: input.summaryNotes, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Registo de internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -14778,6 +16611,15 @@ class PnapStoreService {
       expectedVersion?: number;
     }
   ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate; conflict?: boolean } {
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'operationId', value: input.operationId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+      { label: 'propostaDocRef', value: input.propostaDocRef, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'motivo', value: input.motivo, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -14852,6 +16694,15 @@ class PnapStoreService {
       expectedVersion?: number;
     }
   ): { success: boolean; message: string; admission?: AdmissionRecord; inmate?: Inmate; conflict?: boolean } {
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'operationId', value: input.operationId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+      { label: 'despachoSpRef', value: input.despachoSpRef, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'decisaoNotas', value: input.decisaoNotas, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
     const idx = this.admissions.findIndex((a) => a.admissionId === admissionId);
     if (idx < 0) return { success: false, message: 'Internamento não encontrado.' };
     const adm = this.admissions[idx];
@@ -14942,6 +16793,21 @@ class PnapStoreService {
     idempotentReplay?: boolean;
     conflict?: boolean;
   } {
+    const dlpCheck = validateOperationalTextFields([
+      { label: 'operationId', value: input.operationId, maxLength: OPERATIONAL_TEXT_LIMITS.OPERATION_ID_MAX, skipDlp: true },
+      { label: 'trabalho', value: input.trabalho, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'escolaridade', value: input.escolaridade, maxLength: OPERATIONAL_TEXT_LIMITS.SHORT_REASON_MAX },
+      { label: 'formacao', value: input.formacao, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'atividadesFormativas', value: input.atividadesFormativas, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'temposLivres', value: input.temposLivres, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'necessidadesEspeciais', value: input.necessidadesEspeciais, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'medidasFlexibilidade', value: input.medidasFlexibilidade, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX },
+      { label: 'motivoAlteracao', value: input.motivoAlteracao, maxLength: OPERATIONAL_TEXT_LIMITS.NOTES_MAX }
+    ]);
+    if (!dlpCheck.ok) {
+      return { success: false, message: dlpCheck.message };
+    }
+
     const inmate = this.inmates.find((i) => i.inmateId === input.furId);
     if (!inmate) return { success: false, message: 'FUR não encontrada.' };
     const perm = canManageRehabPlan(user, inmate.provinceId, inmate.establishmentId);

@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
+  AdministrativeFieldStatus,
   ProvinceId,
   PnapUser,
   ExitModality,
@@ -8,12 +9,17 @@ import {
   InmatePrecheckResult,
   AdmissionCycleEntryReason,
   IdDocumentType,
+  LegitimatingTitleStatus,
   MaritalStatus,
   EducationLevelCode,
   JudicialIntakeFraming,
+  PenalClassificationStatus,
+  PhysicalIntegrityStatus,
   PreventiveDetentionBasis,
   ClinicalReferralPriority,
   AdmissionModality,
+  AgeVerificationStatus,
+  WarrantEndorsementStatus,
   WarrantIssuerType,
   CrimeFamilyCode,
   DetentionLegalCategory,
@@ -46,6 +52,7 @@ import {
   precheckInmateViaApi,
   recaptureInmateViaApi,
   registerInmateExitViaApi,
+  registerJuvenileJurisdictionalReferralViaApi,
   registerOriginReturnAdmissionViaApi,
   returnFromExtrapenalPassViaApi,
   revokeExitLicenseToEscapeViaApi
@@ -115,8 +122,11 @@ import {
   canIssueOriginReturnOrder,
   canRegisterAdmissionAndWarrant,
   computeSentenceMilestones,
+  evaluateAdmissionAge,
   isForeignNationality,
-  validateMinimumAdmissionAge16
+  isWarrantEndorsementApplicable,
+  normalizeAdmissionModality,
+  validateAdmissionTitleByModality
 } from '../utils/admissionWorkflow';
 import {
   inmateToNationalIndexItem,
@@ -317,6 +327,30 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [conflictRefreshNeeded, setConflictRefreshNeeded] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const admissionOpIdRef = useRef<string | null>(null);
+  const juvenileOpIdRef = useRef<string | null>(null);
+  const returnOriginOpIdRef = useRef<string | null>(null);
+
+  const getStableAdmissionOpId = () => {
+    if (!admissionOpIdRef.current) {
+      admissionOpIdRef.current = `op-adm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    return admissionOpIdRef.current;
+  };
+
+  const getStableJuvenileOpId = () => {
+    if (!juvenileOpIdRef.current) {
+      juvenileOpIdRef.current = `op-jur-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    return juvenileOpIdRef.current;
+  };
+
+  const getStableReturnOriginOpId = () => {
+    if (!returnOriginOpIdRef.current) {
+      returnOriginOpIdRef.current = `op-ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    return returnOriginOpIdRef.current;
+  };
 
   useEffect(() => {
     return pnapStore.subscribe(() => setStoreTick((t) => t + 1));
@@ -390,7 +424,12 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
   const [newIdDocType, setNewIdDocType] = useState<IdDocumentType>('BI');
   const [newBiNumber, setNewBiNumber] = useState('');
   const [newIdDocValidity, setNewIdDocValidity] = useState('');
+  const [newNoDocumentReason, setNewNoDocumentReason] = useState('');
+  const [newProvisionalVerificationMethod, setNewProvisionalVerificationMethod] = useState('');
   const [newDateOfBirth, setNewDateOfBirth] = useState('');
+  const [newDeclaredAgeYears, setNewDeclaredAgeYears] = useState('');
+  const [newAgeVerificationStatus, setNewAgeVerificationStatus] =
+    useState<AgeVerificationStatus>('CONFIRMADA');
   const [newGender, setNewGender] = useState<'M' | 'F'>('M');
   const [newNationality, setNewNationality] = useState('Angolana');
   const [newMaritalStatus, setNewMaritalStatus] = useState<MaritalStatus>('SOLTEIRO');
@@ -404,9 +443,15 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
   const [newBirthCommune, setNewBirthCommune] = useState('');
   const [newBirthCountryOrDetail, setNewBirthCountryOrDetail] = useState('');
 
+  const [newFiliationStatus, setNewFiliationStatus] = useState<
+    Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO'>
+  >('PREENCHIDO');
   const [newFatherName, setNewFatherName] = useState('');
   const [newMotherName, setNewMotherName] = useState('');
 
+  const [newResidenceStatus, setNewResidenceStatus] = useState<
+    Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_MORADA_FIXA'>
+  >('PREENCHIDO');
   const [newResidenceProvince, setNewResidenceProvince] = useState<string>(
     PROVINCES_DATA[operationalProvinceId]?.name || 'Huambo'
   );
@@ -415,6 +460,9 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
   const [newNeighborhood, setNewNeighborhood] = useState('');
   const [newResidenceAddress, setNewResidenceAddress] = useState('');
 
+  const [newContactStatus, setNewContactStatus] = useState<
+    Extract<AdministrativeFieldStatus, 'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_CONTACTO'>
+  >('PREENCHIDO');
   const [newEmergencyName, setNewEmergencyName] = useState('');
   const [newEmergencyRel, setNewEmergencyRel] = useState('Mãe');
   const [newEmergencyPhone, setNewEmergencyPhone] = useState('');
@@ -440,15 +488,19 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
   const [newPavilionId, setNewPavilionId] = useState('');
   const [newBlockId, setNewBlockId] = useState('');
   const [newCellId, setNewCellId] = useState('');
-  const [newAllocationType, setNewAllocationType] = useState<'DEFINITIVA' | 'PROVISORIA'>('DEFINITIVA');
-  const [newProvisionalLocation, setNewProvisionalLocation] = useState('');
+  const [newAllocationType, setNewAllocationType] = useState<'DEFINITIVA' | 'PROVISORIA'>('PROVISORIA');
+  const [newProvisionalLocation, setNewProvisionalLocation] = useState('Triagem / Receção');
   const [newProvisionalReason, setNewProvisionalReason] = useState(
-    'Aguardar classificação / disponibilidade de cela'
+    'Receção e Observação inicial (aguarda afetação definitiva)'
   );
 
   // Grupo A (Lei n.º 8/08 Art. 13.º): Modalidade, Emissor, Família Delitiva, Contagem & Prazos
   const [newAdmissionModality, setNewAdmissionModality] =
     useState<AdmissionModality>('MANDADO_JUDICIAL_MP');
+  const [newTitleValidationStatus, setNewTitleValidationStatus] =
+    useState<LegitimatingTitleStatus>('VALIDO');
+  const [newPenalClassificationStatus, setNewPenalClassificationStatus] =
+    useState<PenalClassificationStatus>('CLASSIFICADA_CPA');
   const [newWarrantIssuerType, setNewWarrantIssuerType] = useState<WarrantIssuerType>('TRIBUNAL');
   const [newMandateIssueDate, setNewMandateIssueDate] = useState('');
   const [newCrimeFamily, setNewCrimeFamily] = useState<CrimeFamilyCode>('CONTRA_PATRIMONIO');
@@ -485,16 +537,20 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
   );
 
   // Momento Zero (Portaria/Receção) & Bloco A NEP (Art. 4.º–16.º & 89.º)
-  const [hasVisibleInjuries, setHasVisibleInjuries] = useState(false);
+  const [physicalIntegrityStatus, setPhysicalIntegrityStatus] = useState<PhysicalIntegrityStatus | ''>('');
+  const [integrityNotes, setIntegrityNotes] = useState('');
   const [medicalOriginCertNumber, setMedicalOriginCertNumber] = useState('');
   const [escortingOfficerName, setEscortingOfficerName] = useState('');
   const [escortingOfficerRank, setEscortingOfficerRank] = useState('');
   const [escortingOfficerOrgan, setEscortingOfficerOrgan] = useState('');
-  const [warrantReverseEndorsed, setWarrantReverseEndorsed] = useState(true);
+  const [originEntity, setOriginEntity] = useState('');
+  const [portariaDocumentType, setPortariaDocumentType] = useState('');
+  const [portariaDocumentNumber, setPortariaDocumentNumber] = useState('');
+  const [warrantEndorsementStatus, setWarrantEndorsementStatus] =
+    useState<WarrantEndorsementStatus>('PENDENTE');
+  const [showOriginReturnDrawer, setShowOriginReturnDrawer] = useState(false);
   const [returnOriginOrderRef, setReturnOriginOrderRef] = useState('');
-  const [returnOriginReason, setReturnOriginReason] = useState(
-    'Ferimentos visíveis sem Certificado Médico de procedência (Art. 13.º al. h))'
-  );
+  const [returnOriginReason, setReturnOriginReason] = useState('');
   const [newDisposalAuthority, setNewDisposalAuthority] = useState('');
   const [newDetentionCategory, setNewDetentionCategory] =
     useState<DetentionLegalCategory>('DETIDO_PREVENTIVO');
@@ -578,13 +634,33 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       : 'PREVENTIVO';
   const previewAdmissionGender: 'M' | 'F' = reentryInmate?.profile.gender || newGender;
 
+  const previewAdmissionAgeEval = useMemo(
+    () =>
+      evaluateAdmissionAge({
+        dateOfBirth: reentryInmate?.profile.dateOfBirth || newDateOfBirth,
+        declaredAgeYears: newDeclaredAgeYears.trim() ? Number(newDeclaredAgeYears) : undefined,
+        ageVerificationStatus: newAgeVerificationStatus,
+        referenceDate: newAdmissionDate
+      }),
+    [
+      reentryInmate?.profile.dateOfBirth,
+      newDateOfBirth,
+      newDeclaredAgeYears,
+      newAgeVerificationStatus,
+      newAdmissionDate
+    ]
+  );
+
   const allocationPreview = useMemo(
     () =>
       previewCellAllocationCompatibility(selectedAdmissionEst, {
         inmateId: reentryInmate?.inmateId || admissionLookupItem?.inmateId,
         gender: previewAdmissionGender,
+        dateOfBirth: reentryInmate?.profile.dateOfBirth || newDateOfBirth || undefined,
+        ageYears: previewAdmissionAgeEval.ageYears,
         legalStatus: previewAdmissionLegalStatus,
         allocationType: newAllocationType,
+        isInitialTriage: true,
         provisionalLocationLabel: newProvisionalLocation,
         provisionalReason: newProvisionalReason,
         pavilionId: newPavilionId || undefined,
@@ -594,8 +670,11 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     [
       selectedAdmissionEst,
       reentryInmate?.inmateId,
+      reentryInmate?.profile.dateOfBirth,
       admissionLookupItem?.inmateId,
       previewAdmissionGender,
+      newDateOfBirth,
+      previewAdmissionAgeEval.ageYears,
       previewAdmissionLegalStatus,
       newAllocationType,
       newProvisionalLocation,
@@ -1164,6 +1243,9 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
   };
 
   const resetAdmissionForms = () => {
+    admissionOpIdRef.current = null;
+    juvenileOpIdRef.current = null;
+    returnOriginOpIdRef.current = null;
     setAdmissionLookupItem(null);
     setPrecheckResult(null);
     setReentryInmate(null);
@@ -1175,7 +1257,11 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     setNewIdDocType('BI');
     setNewBiNumber('');
     setNewIdDocValidity('');
+    setNewNoDocumentReason('');
+    setNewProvisionalVerificationMethod('');
     setNewDateOfBirth('');
+    setNewDeclaredAgeYears('');
+    setNewAgeVerificationStatus('CONFIRMADA');
     setNewNationality('Angolana');
     setNewMaritalStatus('SOLTEIRO');
     setNewProfession('');
@@ -1183,13 +1269,16 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     setNewBirthMunicipality('');
     setNewBirthCommune('');
     setNewBirthCountryOrDetail('');
+    setNewFiliationStatus('PREENCHIDO');
     setNewFatherName('');
     setNewMotherName('');
+    setNewResidenceStatus('PREENCHIDO');
     setNewResidenceProvince(PROVINCES_DATA[operationalProvinceId]?.name || 'Huambo');
     setNewResidenceMunicipality('');
     setNewResidenceCommune('');
     setNewNeighborhood('');
     setNewResidenceAddress('');
+    setNewContactStatus('PREENCHIDO');
     setNewEmergencyName('');
     setNewEmergencyRel('Mãe');
     setNewEmergencyPhone('');
@@ -1208,10 +1297,12 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     setNewPavilionId(admissionPavilions[0]?.pavilionId || '');
     setNewBlockId(admissionPavilions[0]?.blocks?.[0]?.blockId || '');
     setNewCellId(admissionPavilions[0]?.blocks?.[0]?.cells?.[0]?.cellId || '');
-    setNewAllocationType('DEFINITIVA');
-    setNewProvisionalLocation('');
-    setNewProvisionalReason('Aguardar classificação / disponibilidade de cela');
+    setNewAllocationType('PROVISORIA');
+    setNewProvisionalLocation('Triagem / Receção');
+    setNewProvisionalReason('Receção e Observação inicial (aguarda afetação definitiva)');
     setNewAdmissionModality('MANDADO_JUDICIAL_MP');
+    setNewTitleValidationStatus('VALIDO');
+    setNewPenalClassificationStatus('CLASSIFICADA_CPA');
     setNewWarrantIssuerType('TRIBUNAL');
     setNewMandateIssueDate('');
     setNewCrimeFamily('CONTRA_PATRIMONIO');
@@ -1242,16 +1333,19 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     setNewMobilePhones('');
     setNewCashAoa('0');
     setNewPropertySigned(true);
-    setHasVisibleInjuries(false);
+    setPhysicalIntegrityStatus('');
+    setIntegrityNotes('');
     setMedicalOriginCertNumber('');
     setEscortingOfficerName('');
     setEscortingOfficerRank('');
     setEscortingOfficerOrgan('');
-    setWarrantReverseEndorsed(true);
+    setOriginEntity('');
+    setPortariaDocumentType('');
+    setPortariaDocumentNumber('');
+    setWarrantEndorsementStatus('PENDENTE');
+    setShowOriginReturnDrawer(false);
     setReturnOriginOrderRef('');
-    setReturnOriginReason(
-      'Ferimentos visíveis sem Certificado Médico de procedência (Art. 13.º al. h))'
-    );
+    setReturnOriginReason('');
     setNewDisposalAuthority('');
     setNewDetentionCategory('DETIDO_PREVENTIVO');
     setNewHeightCm('');
@@ -1280,6 +1374,8 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     setIdentityValidated(false);
     setJudicialRecidivismDeclared(false);
     setJudicialRecidivismSentenceRef('');
+    admissionOpIdRef.current = null;
+    juvenileOpIdRef.current = null;
   };
 
   const handleInstitutionalPhotoUpload = (
@@ -1324,15 +1420,22 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     const estId = newEstablishmentId || provinceEstablishments[0]?.establishmentId || '';
     const candidateName =
       reentryInmate?.profile.fullName || admissionLookupItem?.fullName || newName.trim();
-    if (!candidateName || !returnOriginOrderRef.trim() || !escortingOfficerName.trim()) {
+    if (
+      !candidateName ||
+      !returnOriginOrderRef.trim() ||
+      !escortingOfficerName.trim() ||
+      !returnOriginReason.trim()
+    ) {
       setFeedback({
         type: 'err',
-        text: 'Para devolução à procedência informe Nome do conduzido, Agente Condutor e Ref. Despacho do Diretor.'
+        text: 'Para devolução à procedência informe Nome do conduzido, Agente Condutor, Ref. Despacho do Diretor e Motivo formal da devolução.'
       });
       return;
     }
 
+    const opId = getStableReturnOriginOpId();
     const payload = {
+      operationId: opId,
       provinceId: operationalProvinceId,
       establishmentId: estId,
       fullName: candidateName,
@@ -1346,8 +1449,11 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       escortingOfficerName: escortingOfficerName.trim(),
       escortingOfficerRank: escortingOfficerRank.trim() || undefined,
       escortingOfficerOrgan: escortingOfficerOrgan.trim() || undefined,
+      originEntity: originEntity.trim() || escortingOfficerOrgan.trim() || undefined,
       directorReturnOrderRef: returnOriginOrderRef.trim(),
-      returnReason: returnOriginReason.trim()
+      returnReason: returnOriginReason.trim(),
+      ...(physicalIntegrityStatus ? { integrityStatus: physicalIntegrityStatus } : {}),
+      ...(integrityNotes.trim() ? { integrityNotes: integrityNotes.trim() } : {})
     };
 
     if (!apiActive) {
@@ -1365,6 +1471,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     try {
       const res = await registerOriginReturnAdmissionViaApi(payload);
       pnapStore.upsertLiveAdmission(res.admission);
+      pnapStore.markOfflineOperationSynced(opId, { admissionId: res.admission.admissionId });
       setFeedback({
         type: 'ok',
         text: `Devolução à procedência registada (${res.admission.integrityCheck?.directorReturnOrderRef || returnOriginOrderRef}).`
@@ -1372,9 +1479,71 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       resetAdmissionForms();
       setActiveTab('admissions');
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Erro ao registar devolução à procedência.';
+      pnapStore.markOfflineOperationSyncFailed(opId, errMsg);
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Erro ao registar devolução à procedência.'
+        text: errMsg
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRegisterJuvenileReferral = async () => {
+    const estId = newEstablishmentId || provinceEstablishments[0]?.establishmentId || '';
+    const candidateName =
+      reentryInmate?.profile.fullName || admissionLookupItem?.fullName || newName.trim();
+    if (!candidateName) {
+      setFeedback({ type: 'err', text: 'Indique o nome completo para registar o encaminhamento jurisdicional (<16 anos).' });
+      return;
+    }
+    const opId = getStableJuvenileOpId();
+    const payload = {
+      operationId: opId,
+      provinceId: operationalProvinceId,
+      establishmentId: estId,
+      fullName: candidateName,
+      dateOfBirth: newDateOfBirth.trim() || undefined,
+      declaredAgeYears: newDeclaredAgeYears.trim() ? Number(newDeclaredAgeYears) : undefined,
+      ageVerificationStatus: newAgeVerificationStatus,
+      admissionModality: normalizeAdmissionModality(newAdmissionModality),
+      legalBasisSummary:
+        newMandateNumber.trim() ||
+        portariaDocumentNumber.trim() ||
+        'Apresentação inicial < 16 anos (Lei n.º 38/20, art. 17.º)',
+      originEntity: originEntity.trim() || escortingOfficerOrgan.trim() || undefined,
+      escortingOfficerName: escortingOfficerName.trim() || undefined
+    };
+
+    if (!apiActive) {
+      const res = pnapStore.registerJuvenileJurisdictionalReferralOffline(currentUser, payload);
+      setFeedback({ type: res.success ? 'ok' : 'err', text: res.message });
+      if (res.success) {
+        resetAdmissionForms();
+        setActiveTab('admissions');
+      }
+      return;
+    }
+
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await registerJuvenileJurisdictionalReferralViaApi(payload);
+      pnapStore.upsertLiveAdmission(res.admission);
+      pnapStore.markOfflineOperationSynced(opId, { admissionId: res.admission.admissionId });
+      setFeedback({
+        type: 'ok',
+        text: `Encaminhamento jurisdicional registado (${res.referral.protocolNumber}) para ${res.referral.recipientCourtOrOrgan}. Nenhuma cela alocada.`
+      });
+      resetAdmissionForms();
+      setActiveTab('admissions');
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Erro ao registar encaminhamento jurisdicional.';
+      pnapStore.markOfflineOperationSyncFailed(opId, errMsg);
+      setFeedback({
+        type: 'err',
+        text: errMsg
       });
     } finally {
       setBusy(false);
@@ -1388,27 +1557,31 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         (precheckResult?.custodyState || resolveIndexCustodyState(admissionLookupItem)) === 'LIBERTADO'
     );
 
+    if (!physicalIntegrityStatus) {
+      setFeedback({
+        type: 'err',
+        text: 'Momento Zero (Portaria): selecione obrigatoriamente o estado de integridade física à entrada (Sem ferimentos visíveis, Com ferimentos ou Não avaliado).'
+      });
+      return;
+    }
+
     const dobToCheck = isReentry ? reentryInmate?.profile.dateOfBirth : newDateOfBirth.trim();
-    const ageGuard = validateMinimumAdmissionAge16(dobToCheck, newAdmissionDate);
-    if (!ageGuard.valid) {
+    const ageEval = evaluateAdmissionAge({
+      dateOfBirth: dobToCheck,
+      declaredAgeYears: newDeclaredAgeYears.trim() ? Number(newDeclaredAgeYears) : undefined,
+      ageVerificationStatus: isReentry ? 'CONFIRMADA' : newAgeVerificationStatus,
+      referenceDate: newAdmissionDate
+    });
+    if (ageEval.isUnder16) {
       setFeedback({
         type: 'err',
-        text:
-          ageGuard.message ||
-          'Bloqueio Legal (Art. 5.º e 29.º NEP): idade mínima de 16 anos obrigatória.'
+        text: `Encaminhamento Jurisdicional Obrigatório (Lei n.º 38/20, art. 17.º): idade apurada (${ageEval.ageYears} anos) inferior a 16 anos. Utilize «Registar Encaminhamento Jurisdicional (<16)» sem alocar cela prisional.`
       });
       return;
     }
 
-    if (hasVisibleInjuries && !medicalOriginCertNumber.trim()) {
-      setFeedback({
-        type: 'err',
-        text: 'Bloqueio Legal (Art. 13.º al. h) e Art. 89.º al. e)): ferimentos visíveis sem Certificado Médico de procedência. Utilize «Registar Devolução à Procedência» no Momento Zero.'
-      });
-      return;
-    }
-
-    if (newAdmissionModality === 'TRANSFERENCIA') {
+    const normModality = normalizeAdmissionModality(newAdmissionModality);
+    if (normModality === 'TRANSFERENCIA') {
       setFeedback({
         type: 'err',
         text: 'Transferência vinda de outra unidade utiliza o fluxo de Receção em Transferências (sem duplicar FUR).'
@@ -1460,52 +1633,70 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     if (
       !isReentry &&
       (!newName.trim() ||
-        !newDateOfBirth.trim() ||
-        !newMotherName.trim() ||
         !newNationality.trim() ||
-        !newResidenceMunicipality.trim() ||
-        !newNeighborhood.trim() ||
-        !newResidenceAddress.trim() ||
-        !newVerifiedByName.trim())
+        !newVerifiedByName.trim() ||
+        (newAgeVerificationStatus === 'CONFIRMADA' && !newDateOfBirth.trim()) ||
+        (newFiliationStatus === 'PREENCHIDO' && !newMotherName.trim()) ||
+        (newResidenceStatus === 'PREENCHIDO' &&
+          (!newResidenceMunicipality.trim() || !newNeighborhood.trim() || !newResidenceAddress.trim())) ||
+        (newIdDocType === 'SEM_DOCUMENTO' &&
+          (!newNoDocumentReason.trim() || !newProvisionalVerificationMethod.trim())))
     ) {
       setFeedback({
         type: 'err',
-        text: 'Na 1ª Admissão preencha Nome, Data de Nascimento, Nacionalidade, Filiação (Mãe), Residência (Município, Bairro e Endereço) e Verificador da Identidade.'
+        text: 'Na 1ª Admissão preencha os campos obrigatórios (Nome, Nacionalidade, Verificador, Data Nasc. se confirmada, Filiação/Morada se declaradas e motivo/meio provisório caso Sem Documento).'
       });
       return;
     }
 
-    if (newIntakeFraming === 'DETIDO_PREVENTIVO' && !newMandateNumber.trim()) {
+    const titleCheck = validateAdmissionTitleByModality({
+      modality: normModality,
+      mandateNumber: newMandateNumber.trim(),
+      executionOrderNumber: newExecutionOrderNumber.trim(),
+      sentenceAcordaoNumber: newSentenceAcordaoNumber.trim(),
+      portariaDocumentNumber: portariaDocumentNumber.trim(),
+      courtName: newCourt.trim(),
+      disposalAuthority: newDisposalAuthority.trim(),
+      originEntity: originEntity.trim(),
+      mandateIssueDate: newMandateIssueDate.trim(),
+      escortingOfficerName: escortingOfficerName.trim(),
+      escortingOfficerOrgan: escortingOfficerOrgan.trim(),
+      requestedTitleStatus: newTitleValidationStatus
+    });
+    if (!titleCheck.ok) {
       setFeedback({
         type: 'err',
-        text: 'Detido Preventivo: indique o N.º do Mandado / Auto de Detenção Aplicável.'
+        text: titleCheck.message || 'Título legitimador incompatível com a modalidade selecionada.'
       });
       return;
     }
 
     if (
       newIntakeFraming === 'CONDENADO_EXECUCAO_PENA' &&
+      titleCheck.resolvedTitleStatus === 'VALIDO' &&
       (!newSentenceAcordaoNumber.trim() || !newExecutionOrderNumber.trim())
     ) {
       setFeedback({
         type: 'err',
-        text: 'Condenado em Execução da Pena: preencha o N.º da Sentença/Acórdão e o N.º da Guia / Ordem de Execução da Pena.'
+        text: 'Condenado em Execução da Pena com título VÁLIDO requer N.º da Sentença/Acórdão e Guia de Execução da Pena.'
       });
       return;
     }
 
-    if (!newCourt.trim() || !newCrime.trim()) {
+    if (newPenalClassificationStatus === 'CLASSIFICADA_CPA' && !newCrime.trim()) {
       setFeedback({
         type: 'err',
-        text: 'Preencha Tribunal / Juízo Emissor e Tipologia de Crime.'
+        text: 'Preencha a Tipologia de Crime (CPA) ou selecione Classificação Penal: PENDENTE_DE_DOCUMENTACAO.'
       });
       return;
     }
 
-    // Regra Inegociável #1: Consulta nacional obrigatória (inclui Filiação e Data Nasc.)
+    // Regra Inegociável #1: Consulta nacional obrigatória (inclui BI, Doc Alternativo, Filiação e Data Nasc.)
     if (!isReentry) {
       const checkPayload = {
         biNumber: newIdDocType === 'BI' ? newBiNumber.trim() || undefined : undefined,
+        idDocumentType: newIdDocType,
+        idDocumentNumber: newIdDocType !== 'SEM_DOCUMENTO' ? newBiNumber.trim() || undefined : undefined,
         matricula: newMatricula.trim() || undefined,
         fullName: newName.trim() || undefined,
         dateOfBirth: newDateOfBirth.trim() || undefined,
@@ -1558,7 +1749,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       return;
     }
 
-    const procNum = newProcessNumber.trim() || `PROC-${Date.now().toString().slice(-4)}/2026`;
+    const procNum = newProcessNumber.trim() || '';
     const genMatricula = isReentry
       ? reentryInmate?.profile.matricula || admissionLookupItem!.matricula
       : newMatricula.trim() ||
@@ -1584,16 +1775,18 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         ? 'GUIA_EXECUCAO_PENA'
         : newIntakeFraming === 'REVOGACAO_LIBERDADE_CONDICIONAL'
         ? 'DESPACHO_REVOGACAO_LC'
-        : newPreventiveBasis === 'FLAGRANTE_DELITO'
+        : normModality === 'EM_TRANSITO'
+        ? 'GUIA_TRANSITO_CONDUCAO'
+        : normModality === 'CAPTURA_FLAGRANTE_DELITO' || newPreventiveBasis === 'FLAGRANTE_DELITO'
         ? 'AUTO_DETENCAO_FLAGRANTE'
         : 'MANDADO_DETENCAO_PREVENTIVA';
 
     const resolvedDocNumber =
       newIntakeFraming === 'CONDENADO_EXECUCAO_PENA'
-        ? newExecutionOrderNumber.trim() || newSentenceAcordaoNumber.trim()
+        ? newExecutionOrderNumber.trim() || newSentenceAcordaoNumber.trim() || portariaDocumentNumber.trim()
         : newIntakeFraming === 'REVOGACAO_LIBERDADE_CONDICIONAL'
         ? revocationOrderNumber.trim()
-        : newMandateNumber.trim();
+        : newMandateNumber.trim() || portariaDocumentNumber.trim();
 
     const allergyList = [
       ...(triageAllergyFlag ? [triageAllergyFlag] : []),
@@ -1613,7 +1806,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         lastTriagedAt: newAdmissionDate
       },
       {
-        requireConfidentialityAck: true,
+        requireConfidentialityAck: false,
         callerRole: currentUser.assignments.role
       }
     );
@@ -1707,8 +1900,17 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       : undefined;
 
     const parsedHeightCm = Number(newHeightCm);
+    const effectiveEndorsementStatus: WarrantEndorsementStatus = isWarrantEndorsementApplicable(
+      normModality
+    )
+      ? warrantEndorsementStatus === 'NAO_APLICAVEL'
+        ? 'PENDENTE'
+        : warrantEndorsementStatus
+      : 'NAO_APLICAVEL';
     const integrityPayload = {
-      hasVisibleInjuries,
+      integrityStatus: physicalIntegrityStatus,
+      hasVisibleInjuries: physicalIntegrityStatus === 'COM_FERIMENTOS',
+      ...(integrityNotes.trim() ? { integrityNotes: integrityNotes.trim() } : {}),
       ...(medicalOriginCertNumber.trim()
         ? {
             medicalOriginCertificateNumber: medicalOriginCertNumber.trim(),
@@ -1720,12 +1922,30 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       ...(escortingOfficerOrgan.trim()
         ? { escortingOfficerOrgan: escortingOfficerOrgan.trim() }
         : {}),
-      warrantReverseEndorsed
+      ...(originEntity.trim() ? { originEntity: originEntity.trim() } : {}),
+      ...(portariaDocumentType.trim()
+        ? { portariaDocumentType: portariaDocumentType.trim() }
+        : {}),
+      ...(portariaDocumentNumber.trim()
+        ? { portariaDocumentNumber: portariaDocumentNumber.trim() }
+        : {}),
+      warrantEndorsementStatus: effectiveEndorsementStatus,
+      warrantReverseEndorsed: effectiveEndorsementStatus === 'AVERBADO'
     };
     const isForeign = isForeignNationality(newNationality);
 
+    const parsedDeclaredAge = newDeclaredAgeYears.trim() ? Number(newDeclaredAgeYears) : undefined;
+    const effectiveCrimeCategory =
+      newPenalClassificationStatus === 'PENDENTE_DE_DOCUMENTACAO'
+        ? newCrime.trim()
+        : newCrime.trim();
+
+    const stableAdmissionOpId = getStableAdmissionOpId();
+
     if (!apiActive) {
       const res = pnapStore.admitInmateOffline(currentUser, {
+        operationId: stableAdmissionOpId,
+        isInitialTriage: true,
         provinceId: operationalProvinceId,
         establishmentId: estId,
         pavilionId: newAllocationType === 'PROVISORIA' ? 'PROVISORIA' : newPavilionId,
@@ -1748,17 +1968,28 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         otherKnownNames: !isReentry && parsedKnownNames.length > 0 ? parsedKnownNames : undefined,
         matricula: genMatricula,
         idDocumentType: !isReentry ? newIdDocType : undefined,
-        idDocumentNumber: !isReentry ? newBiNumber.trim() : undefined,
+        idDocumentNumber:
+          !isReentry && newIdDocType !== 'SEM_DOCUMENTO' ? newBiNumber.trim() : undefined,
         idDocumentValidity:
           !isReentry && newIdDocType !== 'SEM_DOCUMENTO' && newIdDocValidity.trim()
             ? newIdDocValidity.trim()
             : undefined,
+        noDocumentReason:
+          !isReentry && newIdDocType === 'SEM_DOCUMENTO'
+            ? newNoDocumentReason.trim() || undefined
+            : undefined,
+        provisionalVerificationMethod:
+          !isReentry && newIdDocType === 'SEM_DOCUMENTO'
+            ? newProvisionalVerificationMethod.trim() || undefined
+            : undefined,
         biNumber: isReentry
           ? reentryUpdateBi.trim() || reentryInmate?.profile.biNumber || admissionLookupItem!.biNumber
-          : newIdDocType === 'SEM_DOCUMENTO'
-          ? ''
-          : newBiNumber.trim(),
-        dateOfBirth: !isReentry ? newDateOfBirth.trim() : undefined,
+          : newIdDocType === 'BI'
+          ? newBiNumber.trim()
+          : '',
+        dateOfBirth: !isReentry ? newDateOfBirth.trim() || undefined : undefined,
+        declaredAgeYears: !isReentry ? parsedDeclaredAge : undefined,
+        ageVerificationStatus: !isReentry ? newAgeVerificationStatus : undefined,
         gender: isReentry ? reentryInmate?.profile.gender || 'M' : newGender,
         nationality: !isReentry ? newNationality.trim() : undefined,
         maritalStatus: !isReentry ? newMaritalStatus : undefined,
@@ -1768,13 +1999,16 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         birthMunicipality: !isReentry ? newBirthMunicipality.trim() || undefined : undefined,
         birthCommune: !isReentry ? newBirthCommune.trim() || undefined : undefined,
         birthCountryOrDetail: !isReentry ? newBirthCountryOrDetail.trim() || undefined : undefined,
-        fatherName: !isReentry ? newFatherName.trim() || 'Não declarado' : undefined,
+        filiationStatus: !isReentry ? newFiliationStatus : undefined,
+        fatherName: !isReentry ? newFatherName.trim() : undefined,
         motherName: !isReentry ? newMotherName.trim() : undefined,
+        residenceStatus: !isReentry ? newResidenceStatus : undefined,
         neighborhood: !isReentry ? newNeighborhood.trim() : undefined,
         residenceProvince: !isReentry ? newResidenceProvince : undefined,
         residenceMunicipality: !isReentry ? newResidenceMunicipality.trim() : undefined,
         residenceCommune: !isReentry ? newResidenceCommune.trim() || undefined : undefined,
         residenceAddress: !isReentry ? newResidenceAddress.trim() : undefined,
+        contactStatus: !isReentry ? newContactStatus : undefined,
         photoUrl: !isReentry ? newPhotoDataUrl || undefined : undefined,
         leftProfilePhotoUrl: !isReentry ? newLeftProfilePhotoUrl || undefined : undefined,
         rightProfilePhotoUrl: !isReentry ? newRightProfilePhotoUrl || undefined : undefined,
@@ -1799,7 +2033,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         intakeProperty: intakePropertyPayload,
         emergencyContact: !isReentry
           ? {
-              name: newEmergencyName.trim() || newMotherName.trim(),
+              name: newEmergencyName.trim() || (newFiliationStatus === 'PREENCHIDO' ? newMotherName.trim() : ''),
               relationship: newEmergencyRel,
               phone: newEmergencyPhone.trim()
             }
@@ -1814,7 +2048,9 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
             : undefined,
         identityVerification: identityVerificationPayload,
         admissionDate: newAdmissionDate,
-        admissionModality: newAdmissionModality,
+        admissionModality: normModality,
+        titleValidationStatus: titleCheck.resolvedTitleStatus,
+        penalClassificationStatus: newPenalClassificationStatus,
         warrantIssuerType: newWarrantIssuerType,
         mandateIssueDate: newMandateIssueDate.trim() || undefined,
         crimeFamily: newCrimeFamily,
@@ -1850,7 +2086,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         penalRegime:
           newIntakeFraming === 'CONDENADO_EXECUCAO_PENA' ? newPenalRegime : undefined,
         courtName: newCourt,
-        crimeCategory: newCrime,
+        crimeCategory: effectiveCrimeCategory,
         penalCodeArticle: newPenalArticle.trim() || undefined,
         processNumber: procNum,
         legalStatus: resolvedLegalStatus,
@@ -1902,15 +2138,15 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
               fullName: admissionLookupItem!.fullName,
               matricula: admissionLookupItem!.matricula,
               biNumber: admissionLookupItem!.biNumber,
-              dateOfBirth: '1990-01-01',
+              dateOfBirth: '',
               gender: 'M' as const,
               provinceOfOrigin: PROVINCES_DATA[operationalProvinceId]?.name || operationalProvinceId,
-              fatherName: 'Não declarado',
-              motherName: 'Não declarada',
-              neighborhood: admissionLookupItem!.neighborhood || 'Em verificação',
+              fatherName: '',
+              motherName: '',
+              neighborhood: admissionLookupItem!.neighborhood || '',
               photoUrl: admissionLookupItem!.photoUrl || buildInlinePortrait(admissionLookupItem!.fullName),
               emergencyContact: {
-                name: admissionLookupItem!.emergencyContactName || 'Pendente',
+                name: admissionLookupItem!.emergencyContactName || '',
                 phone: admissionLookupItem!.emergencyPhone || '',
                 relationship: 'Familiar'
               }
@@ -1923,7 +2159,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
               ? {
                   emergencyContact: {
                     ...(existingPro?.emergencyContact || {
-                      name: admissionLookupItem!.emergencyContactName || 'Familiar',
+                      name: admissionLookupItem!.emergencyContactName || '',
                       relationship: 'Familiar',
                       phone: ''
                     }),
@@ -1943,8 +2179,17 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
             ...(newIdDocType !== 'SEM_DOCUMENTO' && newIdDocValidity.trim()
               ? { idDocumentValidity: newIdDocValidity.trim() }
               : {}),
-            biNumber: newIdDocType === 'SEM_DOCUMENTO' ? '' : newBiNumber.trim(),
+            ...(newIdDocType === 'SEM_DOCUMENTO' && newNoDocumentReason.trim()
+              ? { noDocumentReason: newNoDocumentReason.trim() }
+              : {}),
+            ...(newIdDocType === 'SEM_DOCUMENTO' && newProvisionalVerificationMethod.trim()
+              ? { provisionalVerificationMethod: newProvisionalVerificationMethod.trim() }
+              : {}),
+            biNumber: newIdDocType === 'BI' ? newBiNumber.trim() : '',
             dateOfBirth: newDateOfBirth.trim(),
+            ...(parsedDeclaredAge !== undefined ? { ageYearsAtEntry: parsedDeclaredAge } : {}),
+            ageVerificationStatus: ageEval.ageVerificationStatus,
+            menor18: ageEval.menor18,
             gender: newGender,
             nationality: newNationality.trim(),
             maritalStatus: newMaritalStatus,
@@ -1956,13 +2201,16 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
             ...(newBirthCountryOrDetail.trim()
               ? { birthCountryOrDetail: newBirthCountryOrDetail.trim() }
               : {}),
-            fatherName: newFatherName.trim() || 'Não declarado',
+            filiationStatus: newFiliationStatus,
+            fatherName: newFatherName.trim(),
             motherName: newMotherName.trim(),
+            residenceStatus: newResidenceStatus,
             neighborhood: newNeighborhood.trim(),
             residenceProvince: newResidenceProvince,
             residenceMunicipality: newResidenceMunicipality.trim(),
             ...(newResidenceCommune.trim() ? { residenceCommune: newResidenceCommune.trim() } : {}),
             residenceAddress: newResidenceAddress.trim(),
+            contactStatus: newContactStatus,
             photoUrl: newPhotoDataUrl || buildInlinePortrait(newName),
             ...(newLeftProfilePhotoUrl ? { leftProfilePhotoUrl: newLeftProfilePhotoUrl } : {}),
             ...(newRightProfilePhotoUrl ? { rightProfilePhotoUrl: newRightProfilePhotoUrl } : {}),
@@ -1984,7 +2232,9 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
               ? { consularMissionName: newConsularMissionName.trim() }
               : {}),
             emergencyContact: {
-              name: newEmergencyName.trim() || newMotherName.trim(),
+              name:
+                newEmergencyName.trim() ||
+                (newFiliationStatus === 'PREENCHIDO' ? newMotherName.trim() : ''),
               phone: newEmergencyPhone.trim(),
               relationship: newEmergencyRel
             },
@@ -2001,6 +2251,8 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
           };
 
       const res = await admitInmateViaApi({
+        operationId: stableAdmissionOpId,
+        isInitialTriage: true,
         inmateId: targetInmateId,
         provinceId: operationalProvinceId,
         establishmentId: estId,
@@ -2012,6 +2264,10 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
           ? { cellId: newCellId.trim() }
           : {}),
         reentry: isReentry,
+        ...(parsedDeclaredAge !== undefined ? { declaredAgeYears: parsedDeclaredAge } : {}),
+        ageVerificationStatus: ageEval.ageVerificationStatus,
+        titleValidationStatus: titleCheck.resolvedTitleStatus,
+        penalClassificationStatus: newPenalClassificationStatus,
         ...(isReentry
           ? {
               reentryReason: effectiveRevocationFraming
@@ -2058,7 +2314,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         admission: {
           admissionId: `adm-${Date.now()}`,
           admissionDate: newAdmissionDate,
-          admissionModality: newAdmissionModality,
+          admissionModality: normModality,
           warrantIssuerType: newWarrantIssuerType,
           ...(newDisposalAuthority.trim() ? { disposalAuthority: newDisposalAuthority.trim() } : {}),
           detentionCategory: newDetentionCategory,
@@ -2077,6 +2333,8 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
           courtName: newCourt.trim(),
           processNumber: procNum,
           mandateNumber: resolvedDocNumber,
+          titleValidationStatus: titleCheck.resolvedTitleStatus,
+          penalClassificationStatus: newPenalClassificationStatus,
           intakeFraming: newIntakeFraming,
           ...(newIntakeFraming === 'DETIDO_PREVENTIVO'
             ? { preventiveBasis: newPreventiveBasis }
@@ -2096,12 +2354,14 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
               }
             : {}),
           custodyReason:
-            newIntakeFraming === 'CONDENADO_EXECUCAO_PENA'
-              ? `Execução de Pena · Sentença ${newSentenceAcordaoNumber.trim()} (${newCrime.trim()})`
-              : newCrime.trim() || 'Prisão Preventiva',
+            newPenalClassificationStatus === 'PENDENTE_DE_DOCUMENTACAO'
+              ? effectiveCrimeCategory || 'Classificação penal pendente de documentação'
+              : newIntakeFraming === 'CONDENADO_EXECUCAO_PENA'
+              ? `Execução de Pena · Sentença ${newSentenceAcordaoNumber.trim()} (${effectiveCrimeCategory})`
+              : effectiveCrimeCategory,
           initialPavilionId: newAllocationType === 'PROVISORIA' ? 'PROVISORIA' : newPavilionId,
           allocationType: newAllocationType,
-          pendingDefinitiveCell: newAllocationType === 'PROVISORIA',
+          pendingDefinitiveCell: true,
           ...(newAllocationType === 'PROVISORIA'
             ? {
                 provisionalLocationLabel: newProvisionalLocation.trim(),
@@ -2112,8 +2372,10 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         },
         legal: {
           legalStatus: resolvedLegalStatus,
-          crimeCategory: newCrime.trim(),
-          penalCodeArticle: newPenalArticle.trim() || 'Código Penal Angolano',
+          crimeCategory: effectiveCrimeCategory,
+          penalCodeArticle: newPenalArticle.trim(),
+          titleValidationStatus: titleCheck.resolvedTitleStatus,
+          penalClassificationStatus: newPenalClassificationStatus,
           totalSentenceYears:
             newIntakeFraming === 'CONDENADO_EXECUCAO_PENA' ? newSentenceYears : 0,
           totalSentenceMonths:
@@ -2130,21 +2392,27 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       if (res.admission) {
         pnapStore.upsertLiveAdmission(res.admission);
       }
+      pnapStore.markOfflineOperationSynced(stableAdmissionOpId, {
+        admissionId: res.admission?.admissionId,
+        inmateId: res.inmate.inmateId
+      });
       setFeedback({
         type: 'ok',
         text: isReentry
-          ? `Ciclo restaurado na mesma FUR (${res.inmate.profile.matricula}) · Livro ${res.admission?.livroEntradaNumber || 'N/D'} · PI ${res.admission?.processoIndividualNumber || res.process.processNumber}.`
-          : `FUR criada (${res.inmate.profile.matricula}) · Livro ${res.admission?.livroEntradaNumber || 'N/D'} · PI ${res.admission?.processoIndividualNumber || res.process.processNumber}.`
+          ? `Ciclo restaurado na mesma FUR (${res.inmate.profile.matricula}) · Livro ${res.admission?.livroEntradaNumber || '—'} · PI ${res.admission?.processoIndividualNumber || res.process.processNumber}.`
+          : `FUR criada (${res.inmate.profile.matricula}) · Livro ${res.admission?.livroEntradaNumber || '—'} · PI ${res.admission?.processoIndividualNumber || res.process.processNumber}.`
       });
       resetAdmissionForms();
       setActiveTab('admissions');
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Erro ao admitir recluso.';
+      pnapStore.markOfflineOperationSyncFailed(stableAdmissionOpId, errMsg);
       if (err instanceof ApiClientError && err.code === 'IDENTITY_EVADED_USE_RECAPTURE') {
         setFeedback({ type: 'err', text: `${err.message} Utilize o separador Recaptura.` });
       } else {
         setFeedback({
           type: 'err',
-          text: err instanceof Error ? err.message : 'Erro ao admitir recluso.'
+          text: errMsg
         });
       }
     } finally {
@@ -4403,24 +4671,83 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                   onSubmit={handleRegisterAdmission}
                   className="space-y-3 bg-[#10233f] p-4 rounded-2xl border border-emerald-800/50"
                 >
-                  {/* MOMENTO ZERO (PORTARIA / RECEÇÃO): INTEGRIDADE FÍSICA & CONDUTOR */}
-                  <div className="bg-[#0b192c] p-3 rounded-xl border border-amber-800/50 space-y-2">
+                  {/* MOMENTO ZERO (PORTARIA / RECEÇÃO): INTEGRIDADE FÍSICA (TRI-ESTADO) & CONDUTOR */}
+                  <div className="bg-[#0b192c] p-3 rounded-xl border border-amber-800/50 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
-                        Momento Zero · Portaria &amp; Integridade Física
+                        Momento Zero · Portaria, Integridade Física &amp; Condutor *
                       </span>
-                      <label className="flex items-center gap-1.5 text-[11px] text-rose-200 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={hasVisibleInjuries}
-                          onChange={(e) => setHasVisibleInjuries(e.target.checked)}
-                          className="rounded accent-rose-500"
-                        />
-                        <span>Ferimentos visíveis à entrada</span>
-                      </label>
+                      <span className="text-[10px] text-slate-400">
+                        Tri-estado explícito (sem omissão)
+                      </span>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {(
+                        [
+                          {
+                            id: 'SEM_FERIMENTOS_VISIVEIS' as const,
+                            label: 'Sem ferimentos visíveis',
+                            activeClass: 'bg-emerald-900/50 border-emerald-400 text-emerald-200'
+                          },
+                          {
+                            id: 'COM_FERIMENTOS' as const,
+                            label: 'Com ferimentos (Urgente)',
+                            activeClass: 'bg-rose-900/60 border-rose-400 text-rose-100'
+                          },
+                          {
+                            id: 'NAO_AVALIADO' as const,
+                            label: 'Não avaliado (Pendência)',
+                            activeClass: 'bg-amber-900/50 border-amber-400 text-amber-100'
+                          }
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setPhysicalIntegrityStatus(opt.id)}
+                          className={`px-2.5 py-2 rounded-xl border text-[11px] font-semibold text-left cursor-pointer transition-colors ${
+                            physicalIntegrityStatus === opt.id
+                              ? opt.activeClass
+                              : 'bg-[#10233f] border-blue-900/60 text-slate-300 hover:border-blue-600'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {physicalIntegrityStatus === 'COM_FERIMENTOS' && (
+                      <div className="bg-rose-950/60 border border-rose-700/70 p-2.5 rounded-xl space-y-1.5 text-[11px] text-rose-100">
+                        <div className="font-semibold">
+                          Protocolo Obrigatório (Sem Devolução Automática): admite com assistência médica imediata (SLA imediato), comunicação urgente às autoridades competentes e auditoria crítica.
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={medicalOriginCertNumber}
+                            onChange={(e) => setMedicalOriginCertNumber(e.target.value)}
+                            placeholder="N.º Certificado Médico de Procedência (se houver)"
+                            className="bg-[#10233f] border border-rose-700/70 rounded-lg px-2.5 py-1.5 text-white font-mono text-[11px] placeholder:text-slate-400"
+                          />
+                          <input
+                            type="text"
+                            value={integrityNotes}
+                            onChange={(e) => setIntegrityNotes(e.target.value)}
+                            placeholder="Observações visuais da portaria (sem diagnóstico)"
+                            className="bg-[#10233f] border border-rose-700/70 rounded-lg px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-400"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {physicalIntegrityStatus === 'NAO_AVALIADO' && (
+                      <div className="bg-amber-950/40 border border-amber-700/60 p-2 rounded-xl text-[11px] text-amber-200">
+                        Registo admitido com pendência operacional de avaliação física posterior (INTEGRIDADE_AVALIACAO) · requer verificação pela Saúde/Controlo Penal.
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                       <input
                         type="text"
                         value={escortingOfficerName}
@@ -4442,64 +4769,96 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                         placeholder="Órgão (PN / SIC)"
                         className="bg-[#10233f] border border-blue-800/60 rounded-lg px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-500"
                       />
+                      <input
+                        type="text"
+                        value={originEntity}
+                        onChange={(e) => setOriginEntity(e.target.value)}
+                        placeholder="Entidade de procedência"
+                        className="bg-[#10233f] border border-blue-800/60 rounded-lg px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-500"
+                      />
                     </div>
 
-                    <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center">
                       <input
-                        type="checkbox"
-                        checked={warrantReverseEndorsed}
-                        onChange={(e) => setWarrantReverseEndorsed(e.target.checked)}
-                        className="rounded accent-emerald-500"
+                        type="text"
+                        value={portariaDocumentType}
+                        onChange={(e) => setPortariaDocumentType(e.target.value)}
+                        placeholder="Doc. Portaria (Guia / Auto)"
+                        className="bg-[#10233f] border border-blue-800/60 rounded-lg px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-500"
                       />
-                      <span>Endosso de receção assinado no verso do mandado</span>
-                    </label>
+                      <input
+                        type="text"
+                        value={portariaDocumentNumber}
+                        onChange={(e) => setPortariaDocumentNumber(e.target.value)}
+                        placeholder="N.º Documento na Portaria"
+                        className="bg-[#10233f] border border-blue-800/60 rounded-lg px-2.5 py-1.5 text-white font-mono text-[11px] placeholder:text-slate-500"
+                      />
+                      {isWarrantEndorsementApplicable(newAdmissionModality) ? (
+                        <select
+                          value={
+                            warrantEndorsementStatus === 'NAO_APLICAVEL'
+                              ? 'PENDENTE'
+                              : warrantEndorsementStatus
+                          }
+                          onChange={(e) =>
+                            setWarrantEndorsementStatus(e.target.value as WarrantEndorsementStatus)
+                          }
+                          aria-label="Estado do averbamento / endosso no mandado"
+                          className="bg-[#10233f] border border-blue-800/60 rounded-lg px-2.5 py-1.5 text-white text-[11px] cursor-pointer"
+                        >
+                          <option value="PENDENTE">Endosso no Mandado: Pendente</option>
+                          <option value="AVERBADO">Endosso no Mandado: Averbado / Assinado</option>
+                        </select>
+                      ) : (
+                        <div className="text-[10px] text-slate-400 px-2 py-1.5 bg-[#10233f] border border-blue-900/50 rounded-lg">
+                          Endosso em verso de mandado: Não aplicável à modalidade
+                        </div>
+                      )}
+                    </div>
 
-                    {hasVisibleInjuries && (
-                      <div className="space-y-2 pt-1 border-t border-rose-900/50">
-                        <input
-                          type="text"
-                          value={medicalOriginCertNumber}
-                          onChange={(e) => setMedicalOriginCertNumber(e.target.value)}
-                          placeholder="N.º Certificado Médico de Procedência (obrigatório p/ admitir)"
-                          className="w-full bg-[#10233f] border border-rose-700/70 rounded-lg px-2.5 py-1.5 text-white font-mono text-[11px] placeholder:text-slate-500"
-                        />
-                        {!medicalOriginCertNumber.trim() && (
-                          <div className="bg-rose-950/60 border border-rose-700/70 p-2.5 rounded-lg space-y-2 text-[11px]">
-                            <div className="text-rose-200 font-semibold">
-                              Art. 13.º al. h) / Art. 89.º al. e): sem certificado médico, entrada bloqueada · devolver à procedência.
-                            </div>
+                    {canIssueOriginReturnOrder(
+                      currentUser,
+                      operationalProvinceId,
+                      newEstablishmentId
+                    ).allowed && (
+                      <div className="pt-1 border-t border-blue-900/40">
+                        <button
+                          type="button"
+                          onClick={() => setShowOriginReturnDrawer((prev) => !prev)}
+                          className="text-[10px] text-slate-400 hover:text-amber-300 underline cursor-pointer"
+                        >
+                          {showOriginReturnDrawer
+                            ? 'Ocultar registo excecional de devolução à procedência'
+                            : 'Registo excecional de devolução à procedência (por despacho expresso da Direção)'}
+                        </button>
+                        {showOriginReturnDrawer && (
+                          <div className="mt-2 bg-[#10233f] border border-amber-700/60 p-2.5 rounded-lg space-y-2 text-[11px]">
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                               <input
                                 type="text"
                                 value={returnOriginOrderRef}
                                 onChange={(e) => setReturnOriginOrderRef(e.target.value)}
                                 placeholder="Ref. Despacho Diretor (Devolução) *"
-                                className="bg-[#0b192c] border border-rose-700/70 rounded-lg px-2.5 py-1.5 text-white font-mono text-[11px]"
+                                className="bg-[#0b192c] border border-amber-700/70 rounded-lg px-2.5 py-1.5 text-white font-mono text-[11px]"
                               />
                               <input
                                 type="text"
                                 value={returnOriginReason}
                                 onChange={(e) => setReturnOriginReason(e.target.value)}
-                                placeholder="Motivo da devolução"
-                                className="bg-[#0b192c] border border-rose-700/70 rounded-lg px-2.5 py-1.5 text-white text-[11px]"
+                                placeholder="Motivo jurídico expresso do despacho"
+                                className="bg-[#0b192c] border border-amber-700/70 rounded-lg px-2.5 py-1.5 text-white text-[11px]"
                               />
                             </div>
-                            {canIssueOriginReturnOrder(
-                              currentUser,
-                              operationalProvinceId,
-                              newEstablishmentId
-                            ).allowed && (
-                              <div className="flex justify-end">
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={handleRegisterOriginReturn}
-                                  className="bg-rose-600 hover:bg-rose-500 text-white font-bold px-3 py-1.5 rounded-lg text-[11px] cursor-pointer disabled:opacity-50"
-                                >
-                                  Registar Devolução à Procedência
-                                </button>
-                              </div>
-                            )}
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={handleRegisterOriginReturn}
+                                className="bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold px-3 py-1.5 rounded-lg text-[11px] cursor-pointer disabled:opacity-50"
+                              >
+                                Registar Devolução por Despacho
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -4700,17 +5059,65 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                         />
                       </div>
 
-                      {/* Data Nasc, Sexo, Nacionalidade, Estado Civil */}
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {newIdDocType === 'SEM_DOCUMENTO' && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 bg-amber-950/35 border border-amber-700/60 p-2 rounded-xl">
+                          <input
+                            type="text"
+                            value={newNoDocumentReason}
+                            onChange={(e) => setNewNoDocumentReason(e.target.value)}
+                            placeholder="Motivo da ausência de documento *"
+                            aria-label="Motivo da ausência de documento"
+                            className="bg-[#10233f] border border-amber-700/60 rounded-lg px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-400"
+                            required
+                          />
+                          <input
+                            type="text"
+                            value={newProvisionalVerificationMethod}
+                            onChange={(e) => setNewProvisionalVerificationMethod(e.target.value)}
+                            placeholder="Meio provisório de identificação (Dactiloscópica / Auto) *"
+                            aria-label="Meio provisório de identificação"
+                            className="bg-[#10233f] border border-amber-700/60 rounded-lg px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-400"
+                            required
+                          />
+                        </div>
+                      )}
+
+                      {/* Data Nasc, Estado Idade, Sexo, Nacionalidade, Estado Civil */}
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                         <input
                           type="date"
                           value={newDateOfBirth}
                           onChange={(e) => setNewDateOfBirth(e.target.value)}
                           aria-label="Data de nascimento"
-                          title="Data de nascimento *"
+                          title="Data de nascimento"
                           className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white font-mono text-[11px]"
-                          required
+                          required={newAgeVerificationStatus === 'CONFIRMADA'}
                         />
+                        <select
+                          value={newAgeVerificationStatus}
+                          onChange={(e) =>
+                            setNewAgeVerificationStatus(e.target.value as AgeVerificationStatus)
+                          }
+                          aria-label="Estado de verificação da idade"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] cursor-pointer"
+                        >
+                          <option value="CONFIRMADA">Idade: Confirmada Documentalmente</option>
+                          <option value="PRESUMIDA_DOCUMENTADA">Idade: Presumida Documentada</option>
+                          <option value="DESCONHECIDA">Idade: Desconhecida (Pendência)</option>
+                        </select>
+                        <input
+                          type="number"
+                          min={0}
+                          max={120}
+                          value={newDeclaredAgeYears}
+                          onChange={(e) => setNewDeclaredAgeYears(e.target.value)}
+                          placeholder="Idade apurada / presumida (anos)"
+                          aria-label="Idade apurada em anos"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white font-mono text-[11px] placeholder:text-slate-500"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <select
                           value={newGender}
                           onChange={(e) => setNewGender(e.target.value as 'M' | 'F')}
@@ -4743,44 +5150,50 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                         </select>
                       </div>
 
-                      {(() => {
-                        const ageCheck = validateMinimumAdmissionAge16(
-                          newDateOfBirth,
-                          newAdmissionDate
-                        );
-                        if (!ageCheck.valid) {
-                          return (
-                            <div className="text-[11px] text-rose-300 bg-rose-950/60 border border-rose-700/70 rounded-lg px-2.5 py-1.5 font-semibold">
-                              {ageCheck.message}
-                            </div>
-                          );
-                        }
-                        if (isForeignNationality(newNationality)) {
-                          return (
-                            <div className="grid grid-cols-1 sm:grid-cols-[auto_1fr] gap-2 items-center bg-sky-950/40 border border-sky-800/60 rounded-lg px-2.5 py-1.5">
-                              <label className="flex items-center gap-1.5 text-[11px] text-sky-200 cursor-pointer whitespace-nowrap">
-                                <input
-                                  type="checkbox"
-                                  checked={newConsularNotificationSent}
-                                  onChange={(e) =>
-                                    setNewConsularNotificationSent(e.target.checked)
-                                  }
-                                  className="rounded accent-sky-500"
-                                />
-                                <span>Notificação Consular</span>
-                              </label>
-                              <input
-                                type="text"
-                                value={newConsularMissionName}
-                                onChange={(e) => setNewConsularMissionName(e.target.value)}
-                                placeholder="Embaixada / Consulado contactado"
-                                className="bg-[#0b192c] border border-sky-800/60 rounded-lg px-2 py-1 text-white text-[11px]"
-                              />
-                            </div>
-                          );
-                        }
-                        return null;
-                      })()}
+                      {previewAdmissionAgeEval.isUnder16 && (
+                        <div className="bg-rose-950/70 border border-rose-600/80 rounded-xl p-2.5 space-y-2 text-[11px] text-rose-100">
+                          <div className="font-bold">
+                            Encaminhamento Jurisdicional Obrigatório (Lei n.º 38/20, art. 17.º): idade apurada ({previewAdmissionAgeEval.ageYears} anos) inferior a 16 anos. Proibido internamento em estabelecimento prisional comum e alocação de cela.
+                          </div>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={handleRegisterJuvenileReferral}
+                              className="bg-rose-600 hover:bg-rose-500 text-white font-bold px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-50"
+                            >
+                              Registar Encaminhamento Jurisdicional (&lt;16 Anos)
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {!previewAdmissionAgeEval.isUnder16 && previewAdmissionAgeEval.menor18 && (
+                        <div className="bg-amber-950/45 border border-amber-700/60 rounded-lg px-2.5 py-1.5 text-[11px] text-amber-200 font-semibold">
+                          Adolescente ({previewAdmissionAgeEval.ageYears} anos · 16–17 anos · menor18): separação física obrigatória de pavilhões de adultos (ADULTO bloqueado).
+                        </div>
+                      )}
+
+                      {isForeignNationality(newNationality) && (
+                        <div className="grid grid-cols-1 sm:grid-cols-[auto_1fr] gap-2 items-center bg-sky-950/40 border border-sky-800/60 rounded-lg px-2.5 py-1.5">
+                          <label className="flex items-center gap-1.5 text-[11px] text-sky-200 cursor-pointer whitespace-nowrap">
+                            <input
+                              type="checkbox"
+                              checked={newConsularNotificationSent}
+                              onChange={(e) => setNewConsularNotificationSent(e.target.checked)}
+                              className="rounded accent-sky-500"
+                            />
+                            <span>Notificação Consular</span>
+                          </label>
+                          <input
+                            type="text"
+                            value={newConsularMissionName}
+                            onChange={(e) => setNewConsularMissionName(e.target.value)}
+                            placeholder="Embaixada / Consulado contactado"
+                            className="bg-[#0b192c] border border-sky-800/60 rounded-lg px-2 py-1 text-white text-[11px]"
+                          />
+                        </div>
+                      )}
 
                       {/* Profissão / Ocupação + Habilitações Literárias */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -4807,24 +5220,47 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                         </select>
                       </div>
 
-                      {/* Filiação */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {/* Filiação com estado administrativo explícito */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <select
+                          value={newFiliationStatus}
+                          onChange={(e) =>
+                            setNewFiliationStatus(
+                              e.target.value as Extract<
+                                AdministrativeFieldStatus,
+                                'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO'
+                              >
+                            )
+                          }
+                          aria-label="Estado da filiação"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] cursor-pointer"
+                        >
+                          <option value="PREENCHIDO">Filiação: Preenchida</option>
+                          <option value="NAO_DECLARADO">Filiação: Não Declarada</option>
+                          <option value="DESCONHECIDO">Filiação: Desconhecida</option>
+                        </select>
                         <input
                           type="text"
                           value={newFatherName}
                           onChange={(e) => setNewFatherName(e.target.value)}
                           placeholder="Filiação: Nome do Pai"
                           aria-label="Nome do Pai"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
+                          disabled={newFiliationStatus !== 'PREENCHIDO'}
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500 disabled:opacity-50"
                         />
                         <input
                           type="text"
                           value={newMotherName}
                           onChange={(e) => setNewMotherName(e.target.value)}
-                          placeholder="Filiação: Nome da Mãe *"
+                          placeholder={
+                            newFiliationStatus === 'PREENCHIDO'
+                              ? 'Filiação: Nome da Mãe *'
+                              : 'Filiação não declarada / desconhecida'
+                          }
                           aria-label="Nome da Mãe"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
-                          required
+                          disabled={newFiliationStatus !== 'PREENCHIDO'}
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500 disabled:opacity-50"
+                          required={newFiliationStatus === 'PREENCHIDO'}
                         />
                       </div>
 
@@ -4853,7 +5289,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                             type="text"
                             value={newBirthCountryOrDetail}
                             onChange={(e) => setNewBirthCountryOrDetail(e.target.value)}
-                            placeholder="País / Cidade de Nascimento *"
+                            placeholder="País / Cidade de Nascimento"
                             aria-label="País ou cidade de nascimento"
                             className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] placeholder:text-slate-500"
                           />
@@ -4886,16 +5322,35 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                         />
                       </div>
 
-                      {/* Residência Atual: Província + Município + Comuna + Bairro + Endereço */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {/* Residência Atual com estado explícito */}
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                        <select
+                          value={newResidenceStatus}
+                          onChange={(e) =>
+                            setNewResidenceStatus(
+                              e.target.value as Extract<
+                                AdministrativeFieldStatus,
+                                'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_MORADA_FIXA'
+                              >
+                            )
+                          }
+                          aria-label="Estado da residência"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] cursor-pointer"
+                        >
+                          <option value="PREENCHIDO">Morada: Preenchida</option>
+                          <option value="NAO_DECLARADO">Morada: Não Declarada</option>
+                          <option value="DESCONHECIDO">Morada: Desconhecida</option>
+                          <option value="SEM_MORADA_FIXA">Morada: Sem Morada Fixa</option>
+                        </select>
                         <select
                           value={newResidenceProvince}
                           onChange={(e) => {
                             setNewResidenceProvince(e.target.value);
                             setNewResidenceMunicipality('');
                           }}
+                          disabled={newResidenceStatus !== 'PREENCHIDO'}
                           aria-label="Província de residência"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] cursor-pointer"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] cursor-pointer disabled:opacity-50"
                         >
                           {Object.values(PROVINCES_DATA).map((p) => (
                             <option key={p.id} value={p.name}>
@@ -4909,10 +5364,15 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                           list="res-municipalities-list"
                           value={newResidenceMunicipality}
                           onChange={(e) => setNewResidenceMunicipality(e.target.value)}
-                          placeholder="Município de Residência *"
+                          disabled={newResidenceStatus !== 'PREENCHIDO'}
+                          placeholder={
+                            newResidenceStatus === 'PREENCHIDO'
+                              ? 'Município de Residência *'
+                              : 'Município (se aplicável)'
+                          }
                           aria-label="Município de residência"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] placeholder:text-slate-500"
-                          required
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] placeholder:text-slate-500 disabled:opacity-50"
+                          required={newResidenceStatus === 'PREENCHIDO'}
                         />
                         <datalist id="res-municipalities-list">
                           {residenceMunicipalities.map((m) => (
@@ -4923,48 +5383,71 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                           type="text"
                           value={newResidenceCommune}
                           onChange={(e) => setNewResidenceCommune(e.target.value)}
+                          disabled={newResidenceStatus !== 'PREENCHIDO'}
                           placeholder="Comuna / Distrito Urbano"
                           aria-label="Comuna de residência"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] placeholder:text-slate-500"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] placeholder:text-slate-500 disabled:opacity-50"
                         />
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <input
-                          type="text"
-                          value={newNeighborhood}
-                          onChange={(e) => setNewNeighborhood(e.target.value)}
-                          placeholder="Bairro de Residência *"
-                          aria-label="Bairro"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
-                          required
-                        />
-                        <input
-                          type="text"
-                          value={newResidenceAddress}
-                          onChange={(e) => setNewResidenceAddress(e.target.value)}
-                          placeholder="Endereço (Rua, Casa, Ponto de Referência) *"
-                          aria-label="Endereço detalhado"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
-                          required
-                        />
-                      </div>
+                      {newResidenceStatus === 'PREENCHIDO' && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={newNeighborhood}
+                            onChange={(e) => setNewNeighborhood(e.target.value)}
+                            placeholder="Bairro de Residência *"
+                            aria-label="Bairro"
+                            className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
+                            required
+                          />
+                          <input
+                            type="text"
+                            value={newResidenceAddress}
+                            onChange={(e) => setNewResidenceAddress(e.target.value)}
+                            placeholder="Endereço (Rua, Casa, Ponto de Referência) *"
+                            aria-label="Endereço detalhado"
+                            className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
+                            required
+                          />
+                        </div>
+                      )}
 
-                      {/* 1.º Contacto Familiar / Emergência */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {/* 1.º Contacto Familiar / Emergência com estado explícito */}
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                        <select
+                          value={newContactStatus}
+                          onChange={(e) =>
+                            setNewContactStatus(
+                              e.target.value as Extract<
+                                AdministrativeFieldStatus,
+                                'PREENCHIDO' | 'NAO_DECLARADO' | 'DESCONHECIDO' | 'SEM_CONTACTO'
+                              >
+                            )
+                          }
+                          aria-label="Estado do contacto familiar"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] cursor-pointer"
+                        >
+                          <option value="PREENCHIDO">Contacto: Preenchido</option>
+                          <option value="NAO_DECLARADO">Contacto: Não Declarado</option>
+                          <option value="DESCONHECIDO">Contacto: Desconhecido</option>
+                          <option value="SEM_CONTACTO">Contacto: Sem Contacto</option>
+                        </select>
                         <input
                           type="text"
                           value={newEmergencyName}
                           onChange={(e) => setNewEmergencyName(e.target.value)}
+                          disabled={newContactStatus !== 'PREENCHIDO'}
                           placeholder="1º Contacto Familiar (Nome)"
                           aria-label="1º Contacto familiar nome"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-500"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-500 disabled:opacity-50"
                         />
                         <select
                           value={newEmergencyRel}
                           onChange={(e) => setNewEmergencyRel(e.target.value)}
+                          disabled={newContactStatus !== 'PREENCHIDO'}
                           aria-label="Parentesco 1º contacto"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] cursor-pointer"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] cursor-pointer disabled:opacity-50"
                         >
                           <option value="Mãe">1º Parentesco: Mãe</option>
                           <option value="Pai">1º Parentesco: Pai</option>
@@ -4977,45 +5460,48 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                           type="text"
                           value={newEmergencyPhone}
                           onChange={(e) => setNewEmergencyPhone(e.target.value)}
+                          disabled={newContactStatus !== 'PREENCHIDO'}
                           placeholder="1º Telefone (+244...)"
                           aria-label="1º Telefone familiar"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white font-mono text-[11px] placeholder:text-slate-500"
+                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white font-mono text-[11px] placeholder:text-slate-500 disabled:opacity-50"
                         />
                       </div>
 
                       {/* 2.º Contacto Familiar / Emergência */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <input
-                          type="text"
-                          value={newSecEmergencyName}
-                          onChange={(e) => setNewSecEmergencyName(e.target.value)}
-                          placeholder="2º Contacto Familiar / Emergência"
-                          aria-label="2º Contacto familiar nome"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-500"
-                        />
-                        <select
-                          value={newSecEmergencyRel}
-                          onChange={(e) => setNewSecEmergencyRel(e.target.value)}
-                          aria-label="Parentesco 2º contacto"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] cursor-pointer"
-                        >
-                          <option value="Irmão/Irmã">2º Parentesco: Irmão/Irmã</option>
-                          <option value="Cônjuge">2º Parentesco: Cônjuge</option>
-                          <option value="Pai">2º Parentesco: Pai</option>
-                          <option value="Mãe">2º Parentesco: Mãe</option>
-                          <option value="Tio/Tia">2º Parentesco: Tio/Tia</option>
-                          <option value="Advogado/Tutor">2º Parentesco: Advogado / Tutor</option>
-                          <option value="Outro">2º Parentesco: Outro</option>
-                        </select>
-                        <input
-                          type="text"
-                          value={newSecEmergencyPhone}
-                          onChange={(e) => setNewSecEmergencyPhone(e.target.value)}
-                          placeholder="2º Telefone (+244...)"
-                          aria-label="2º Telefone familiar"
-                          className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white font-mono text-[11px] placeholder:text-slate-500"
-                        />
-                      </div>
+                      {newContactStatus === 'PREENCHIDO' && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            value={newSecEmergencyName}
+                            onChange={(e) => setNewSecEmergencyName(e.target.value)}
+                            placeholder="2º Contacto Familiar / Emergência"
+                            aria-label="2º Contacto familiar nome"
+                            className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] placeholder:text-slate-500"
+                          />
+                          <select
+                            value={newSecEmergencyRel}
+                            onChange={(e) => setNewSecEmergencyRel(e.target.value)}
+                            aria-label="Parentesco 2º contacto"
+                            className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white text-[11px] cursor-pointer"
+                          >
+                            <option value="Irmão/Irmã">2º Parentesco: Irmão/Irmã</option>
+                            <option value="Cônjuge">2º Parentesco: Cônjuge</option>
+                            <option value="Pai">2º Parentesco: Pai</option>
+                            <option value="Mãe">2º Parentesco: Mãe</option>
+                            <option value="Tio/Tia">2º Parentesco: Tio/Tia</option>
+                            <option value="Advogado/Tutor">2º Parentesco: Advogado / Tutor</option>
+                            <option value="Outro">2º Parentesco: Outro</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={newSecEmergencyPhone}
+                            onChange={(e) => setNewSecEmergencyPhone(e.target.value)}
+                            placeholder="2º Telefone (+244...)"
+                            aria-label="2º Telefone familiar"
+                            className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-1.5 text-white font-mono text-[11px] placeholder:text-slate-500"
+                          />
+                        </div>
+                      )}
 
                       {/* Fotografia Institucional (Frontal + Perfis) & Biometria / Sinais */}
                       <div className="bg-[#10233f] p-2.5 rounded-xl border border-blue-800/60 space-y-2">
@@ -5173,7 +5659,17 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                         aria-label="Modalidade de Internamento"
                         className="w-full bg-[#10233f] border border-blue-700/80 rounded-xl px-2.5 py-2 text-white text-[11px] font-semibold cursor-pointer"
                       >
-                        {(Object.keys(ADMISSION_MODALITY_LABELS) as AdmissionModality[]).map((m) => (
+                        {(
+                          [
+                            'MANDADO_JUDICIAL_MP',
+                            'APRESENTACAO_VOLUNTARIA_COM_ORDEM',
+                            'APRESENTACAO_VOLUNTARIA_ESPONTANEA',
+                            'EM_TRANSITO',
+                            'CAPTURA_FLAGRANTE_DELITO',
+                            'CAPTURA_EVADIDO',
+                            'TRANSFERENCIA'
+                          ] as AdmissionModality[]
+                        ).map((m) => (
                           <option key={m} value={m}>
                             Modalidade: {ADMISSION_MODALITY_LABELS[m]}
                           </option>
@@ -5203,6 +5699,46 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                       </select>
                     </div>
 
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <select
+                        value={newTitleValidationStatus}
+                        onChange={(e) =>
+                          setNewTitleValidationStatus(e.target.value as LegitimatingTitleStatus)
+                        }
+                        aria-label="Estado do título legitimador"
+                        className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] cursor-pointer"
+                      >
+                        <option value="VALIDO">Título Legitimador: Válido e Completo</option>
+                        <option value="PENDENTE_ESCLARECIMENTO">
+                          Título Legitimador: Pendente de Esclarecimento
+                        </option>
+                        <option value="IRREGULAR_EM_REVISAO">
+                          Título Legitimador: Irregular / Em Revisão
+                        </option>
+                      </select>
+                      <select
+                        value={newPenalClassificationStatus}
+                        onChange={(e) =>
+                          setNewPenalClassificationStatus(
+                            e.target.value as PenalClassificationStatus
+                          )
+                        }
+                        aria-label="Estado da classificação penal CPA"
+                        className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white text-[11px] cursor-pointer"
+                      >
+                        <option value="CLASSIFICADA_CPA">Tipificação Penal: Classificada (CPA)</option>
+                        <option value="PENDENTE_DE_DOCUMENTACAO">
+                          Tipificação Penal: Pendente de Documentação (Dec. Exec. 272/16)
+                        </option>
+                      </select>
+                    </div>
+
+                    {newAdmissionModality === 'APRESENTACAO_VOLUNTARIA_ESPONTANEA' && (
+                      <div className="bg-rose-950/60 border border-rose-700/70 p-2.5 rounded-xl text-[11px] text-rose-200 font-semibold">
+                        Lei n.º 8/08, art. 13.º: apresentação espontânea sem ordem ou mandado competente não permite internamento direto. Encaminhe à autoridade judicial/MP ou altere para «Apresentação Voluntária c/ Ordem Competente».
+                      </div>
+                    )}
+
                     {newAdmissionModality === 'TRANSFERENCIA' && (
                       <div className="bg-purple-950/60 border border-purple-700/60 p-2.5 rounded-xl flex items-center justify-between gap-2 text-[11px]">
                         <span className="text-purple-200">
@@ -5218,7 +5754,8 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                       </div>
                     )}
 
-                    {newAdmissionModality === 'CAPTURA_FLAGRANTE_EVADIDO' && (
+                    {(newAdmissionModality === 'CAPTURA_EVADIDO' ||
+                      newAdmissionModality === 'CAPTURA_FLAGRANTE_DELITO') && (
                       <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2 items-center bg-rose-950/40 border border-rose-800/50 p-2 rounded-xl">
                         <input
                           type="datetime-local"
@@ -5228,13 +5765,15 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                           title="Prazo legal de apresentação à autoridade competente"
                           className="bg-[#10233f] border border-rose-700/60 rounded-lg px-2.5 py-1.5 text-white font-mono text-[11px]"
                         />
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab('recapture')}
-                          className="bg-rose-600 hover:bg-rose-500 text-white font-bold px-3 py-1.5 rounded-lg text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          Evadido? Abrir Recaptura
-                        </button>
+                        {newAdmissionModality === 'CAPTURA_EVADIDO' && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('recapture')}
+                            className="bg-rose-600 hover:bg-rose-500 text-white font-bold px-3 py-1.5 rounded-lg text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Evadido com FUR? Abrir Recaptura
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -5309,13 +5848,15 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                             value={newMandateNumber}
                             onChange={(e) => setNewMandateNumber(e.target.value)}
                             placeholder={
-                              newPreventiveBasis === 'FLAGRANTE_DELITO'
-                                ? 'N.º Auto de Notícia / Validação *'
-                                : 'N.º Mandado de Detenção / Preventiva *'
+                              newAdmissionModality === 'EM_TRANSITO'
+                                ? 'N.º Guia de Trânsito / Condução'
+                                : newAdmissionModality === 'CAPTURA_FLAGRANTE_DELITO' ||
+                                  newPreventiveBasis === 'FLAGRANTE_DELITO'
+                                ? 'N.º Auto de Captura / Notícia'
+                                : 'N.º Mandado de Detenção / Preventiva'
                             }
                             aria-label="Documento de detenção preventiva"
                             className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white font-mono text-[11px] placeholder:text-slate-500"
-                            required
                           />
                         </div>
                       </div>
@@ -5332,7 +5873,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                             placeholder="N.º da Sentença / Acórdão *"
                             aria-label="Número da sentença ou acórdão"
                             className="w-full bg-[#0b192c] border border-indigo-700/70 rounded-xl px-3 py-2 text-white font-mono text-[11px] placeholder:text-slate-500"
-                            required
+                            required={newTitleValidationStatus === 'VALIDO'}
                           />
                           <input
                             type="text"
@@ -5341,7 +5882,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                             placeholder="N.º Guia / Ordem de Execução da Pena *"
                             aria-label="Guia de execução da pena"
                             className="w-full bg-[#0b192c] border border-indigo-700/70 rounded-xl px-3 py-2 text-white font-mono text-[11px] placeholder:text-slate-500"
-                            required
+                            required={newTitleValidationStatus === 'VALIDO'}
                           />
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -5490,10 +6031,9 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                             type="text"
                             value={newCourt}
                             onChange={(e) => setNewCourt(e.target.value)}
-                            placeholder="Tribunal / PGR / Órgão Emissor *"
+                            placeholder="Tribunal / PGR / Órgão Emissor"
                             aria-label="Tribunal"
                             className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-3 py-2 text-white text-[11px] placeholder:text-slate-500"
-                            required
                           />
                           <input
                             type="date"
@@ -5536,6 +6076,11 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                           />
                         </div>
 
+                        {newPenalClassificationStatus === 'PENDENTE_DE_DOCUMENTACAO' ? (
+                          <div className="bg-amber-950/40 border border-amber-700/60 rounded-xl p-2.5 text-[11px] text-amber-200">
+                            Decreto Executivo n.º 272/16, art. 7.º: tipificação penal em PENDENTE_DE_DOCUMENTACAO. Nenhuma infração CPA será inventada à entrada; abre pendência DOCUMENTACAO_PENAL sem confundir com título irregular.
+                          </div>
+                        ) : (
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-start">
                           <div className="space-y-1">
                             <CpaCrimeCombobox
@@ -5545,7 +6090,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                               selectedOption={selectedCpaCrimeOption}
                               ariaLabel="Crime"
                               placeholder="Tipificação do Crime (Catálogo CPA ou texto) *"
-                              required
+                              required={newPenalClassificationStatus === 'CLASSIFICADA_CPA'}
                               onChangeText={(text) => {
                                 setNewCrime(text);
                                 if (selectedCpaCrimeOption && text !== selectedCpaCrimeOption.officialName) {
@@ -5618,19 +6163,23 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                             className="w-full bg-[#10233f] border border-blue-800/60 rounded-xl px-2.5 py-2 text-white font-mono text-[11px]"
                           />
                         </div>
+                        )}
                       </>
                     )}
                   </div>
 
-                  {/* SECÇÃO 3: ALOCAÇÃO PRISIONAL REAL (DINÂMICA DO ADMIN · CAPACIDADE · REGRAS · PROVISÓRIA) */}
+                  {/* SECÇÃO 3: ALOCAÇÃO PRISIONAL EM 3 DIMENSÕES ORTOGONAIS */}
                   <div className="space-y-2.5 bg-[#0b192c] p-3 rounded-xl border border-blue-900/60">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="text-[10px] font-bold uppercase tracking-wider text-blue-300">
-                        3. Alocação Prisional e Ocupação de Vaga
+                        3. Alocação Prisional em 3 Dimensões
                       </div>
-                      <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/50 text-emerald-300 font-semibold">
-                        Custódia: ATIVO_NA_UNIDADE · Física:{' '}
-                        {newAllocationType === 'PROVISORIA' ? 'PROVISÓRIA (Sem Cela)' : 'DEFINITIVA'}
+                      <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/50 text-emerald-300 font-semibold font-mono">
+                        Penal: {previewAdmissionLegalStatus} · Custódia: ATIVO_NA_UNIDADE · Física:{' '}
+                        {allocationPreview.physicalPlacementStatus ||
+                          (newAllocationType === 'PROVISORIA'
+                            ? 'PROVISORIA_SEM_CELA'
+                            : 'PROVISORIA_TRIAGEM')}
                       </span>
                     </div>
 
@@ -5670,12 +6219,13 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                       </div>
                     )}
 
-                    {/* Sugestões automáticas de Cela de Triagem (Sexo · Idade 16–21 · Estatuto · Família Delitiva) */}
+                    {/* Sugestões automáticas de Cela de Triagem (Sexo · Idade <16/menor18 · Estatuto · Família Delitiva) */}
                     {(() => {
                       const triageSug = suggestCompatibleTriageCells(selectedAdmissionEst, {
                         inmateId: reentryInmate?.inmateId || admissionLookupItem?.inmateId,
                         gender: previewAdmissionGender,
-                        dateOfBirth: reentryInmate?.profile.dateOfBirth || newDateOfBirth,
+                        dateOfBirth: reentryInmate?.profile.dateOfBirth || newDateOfBirth || undefined,
+                        ageYears: previewAdmissionAgeEval.ageYears,
                         legalStatus: previewAdmissionLegalStatus,
                         crimeFamily: newCrimeFamily,
                         isForeigner: isForeignNationality(reentryInmate?.profile.nationality || newNationality)
@@ -6212,7 +6762,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
                             className="rounded accent-emerald-500 mt-0.5"
                           />
                           <span>
-                            Declaração de Sigilo Clínico *: confirmo que nenhum diagnóstico médico, patologia ou medicação foi registado nos campos operacionais da FUR, ficando a avaliação clínica reservada exclusivamente ao perfil Saúde.
+                            Declaração de Sigilo Clínico: confirmo que nenhum diagnóstico médico, patologia ou medicação foi registado nos campos operacionais da FUR (se não confirmada agora, a receção prossegue com pendência SIGILO_CLINICO; o filtro DLP bloqueia termos clínicos).
                           </span>
                         </label>
                       </div>
