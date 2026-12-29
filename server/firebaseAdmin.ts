@@ -17,19 +17,29 @@ export function normalizePrivateKey(rawKey: string): string {
     .trim();
 }
 
+export function isFirebaseEmulatorConfigured(): boolean {
+  if (process.env.NODE_ENV === 'production') {
+    return false;
+  }
+  return Boolean(process.env.FIRESTORE_EMULATOR_HOST?.trim());
+}
+
 export function getFirebaseAdminEnvStatus() {
   const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() || '';
   const projectId = process.env.FIREBASE_PROJECT_ID?.trim() || '';
   const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim() || '';
   const privateKeyRaw = process.env.FIREBASE_PRIVATE_KEY?.trim() || '';
   const databaseId = process.env.FIREBASE_DATABASE_ID?.trim() || '';
+  const emulatorMode = isFirebaseEmulatorConfigured();
 
-  const configured = Boolean(
+  const hasServiceAccount = Boolean(
     serviceAccountJson || (projectId && clientEmail && privateKeyRaw)
   );
+  const configured = hasServiceAccount || emulatorMode;
   return {
     configured,
-    projectIdPresent: Boolean(projectId || serviceAccountJson),
+    emulatorMode,
+    projectIdPresent: Boolean(projectId || serviceAccountJson || emulatorMode),
     clientEmailPresent: Boolean(clientEmail || serviceAccountJson),
     privateKeyPresent: Boolean(privateKeyRaw || serviceAccountJson),
     databaseId: databaseId || '(default)'
@@ -37,6 +47,10 @@ export function getFirebaseAdminEnvStatus() {
 }
 
 let cachedServices: FirebaseAdminServices | null = null;
+
+export function resetCachedFirebaseAdminServicesForTests(): void {
+  cachedServices = null;
+}
 
 export function getFirebaseAdminServices(): FirebaseAdminServices {
   if (cachedServices) {
@@ -48,6 +62,7 @@ export function getFirebaseAdminServices(): FirebaseAdminServices {
   const privateKeyRaw = process.env.FIREBASE_PRIVATE_KEY?.trim();
   const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
   const databaseId = process.env.FIREBASE_DATABASE_ID?.trim();
+  const emulatorMode = isFirebaseEmulatorConfigured();
 
   let privateKey = privateKeyRaw ? normalizePrivateKey(privateKeyRaw) : '';
 
@@ -67,7 +82,20 @@ export function getFirebaseAdminServices(): FirebaseAdminServices {
   }
 
   if (!projectId || !clientEmail || !privateKey) {
-    throw new Error('FIREBASE_ADMIN_NOT_CONFIGURED');
+    if (!emulatorMode) {
+      throw new Error('FIREBASE_ADMIN_NOT_CONFIGURED');
+    }
+    const emulatorProjectId = projectId || 'gen-lang-client-0559607571';
+    const app =
+      getApps().length > 0
+        ? getApp()
+        : initializeApp({
+            projectId: emulatorProjectId
+          });
+    const auth = getAuth(app);
+    const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+    cachedServices = { app, auth, db };
+    return cachedServices;
   }
 
   const app =

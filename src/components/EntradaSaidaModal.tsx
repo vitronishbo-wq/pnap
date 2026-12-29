@@ -37,6 +37,7 @@ import {
 import { PROVINCES_DATA } from '../data/mockPnapData';
 import { PROVINCE_MUNICIPALITIES } from '../data/angolaGeography';
 import { pnapStore } from '../services/pnapStore';
+import { offlineSyncWorker } from '../services/offlineSyncWorker';
 import {
   ApiClientError,
   admitInmateViaApi,
@@ -57,6 +58,10 @@ import {
   returnFromExtrapenalPassViaApi,
   revokeExitLicenseToEscapeViaApi
 } from '../services/apiClient';
+import {
+  buildNonPiiOfflineSummaryLabel,
+  validateOfflineMutationResponseContract
+} from '../utils/offlineSyncPolicy';
 import {
   evaluateFurTransition,
   resolveCustodyFromInmate,
@@ -1470,8 +1475,22 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     setFeedback(null);
     try {
       const res = await registerOriginReturnAdmissionViaApi(payload);
+      const contract = validateOfflineMutationResponseContract(
+        'RETURN_ORIGIN',
+        opId,
+        res
+      );
+      if (!contract.valid) {
+        throw new ApiClientError(
+          422,
+          contract.code || 'INVALID_SERVER_CONFIRMATION',
+          contract.message || 'Confirmação inválida do servidor para devolução.'
+        );
+      }
       pnapStore.upsertLiveAdmission(res.admission);
-      pnapStore.markOfflineOperationSynced(opId, { admissionId: res.admission.admissionId });
+      pnapStore.markOfflineOperationSynced(opId, {
+        admissionId: contract.admissionId || res.admission.admissionId
+      });
       setFeedback({
         type: 'ok',
         text: `Devolução à procedência registada (${res.admission.integrityCheck?.directorReturnOrderRef || returnOriginOrderRef}).`
@@ -1479,12 +1498,40 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       resetAdmissionForms();
       setActiveTab('admissions');
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Erro ao registar devolução à procedência.';
-      pnapStore.markOfflineOperationSyncFailed(opId, errMsg);
-      setFeedback({
-        type: 'err',
-        text: errMsg
+      const outcome = pnapStore.recordApiMutationOutcomeFailure({
+        uid: currentUser.uid,
+        operationId: opId,
+        operationType: 'RETURN_ORIGIN',
+        targetId: `${operationalProvinceId}:${estId}`,
+        summaryLabel: buildNonPiiOfflineSummaryLabel('RETURN_ORIGIN', {
+          provinceId: operationalProvinceId,
+          orderRef: returnOriginOrderRef.trim()
+        }),
+        requestPayload: {
+          kind: 'RETURN_ORIGIN',
+          body: payload as unknown as Record<string, unknown>
+        },
+        error: err
       });
+      if (outcome.kind === 'TRANSIENT') {
+        offlineSyncWorker.scheduleNextBackoffCheck(currentUser.uid);
+        setFeedback({
+          type: 'ok',
+          text: `Sem ligação estável ao servidor: devolução guardada na fila offline (${opId}) para reenvio automático ao recuperar rede.`
+        });
+        resetAdmissionForms();
+        setActiveTab('admissions');
+      } else if (outcome.kind === 'AUTH_PAUSED') {
+        setFeedback({
+          type: 'err',
+          text: `Sessão expirada: devolução preservada na fila offline (${opId}). Reautentique-se para enviar.`
+        });
+      } else {
+        setFeedback({
+          type: 'err',
+          text: outcome.message
+        });
+      }
     } finally {
       setBusy(false);
     }
@@ -1530,8 +1577,22 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
     setFeedback(null);
     try {
       const res = await registerJuvenileJurisdictionalReferralViaApi(payload);
+      const contract = validateOfflineMutationResponseContract(
+        'JUVENILE_REFERRAL',
+        opId,
+        res
+      );
+      if (!contract.valid) {
+        throw new ApiClientError(
+          422,
+          contract.code || 'INVALID_SERVER_CONFIRMATION',
+          contract.message || 'Confirmação inválida do servidor para encaminhamento jurisdicional.'
+        );
+      }
       pnapStore.upsertLiveAdmission(res.admission);
-      pnapStore.markOfflineOperationSynced(opId, { admissionId: res.admission.admissionId });
+      pnapStore.markOfflineOperationSynced(opId, {
+        admissionId: contract.admissionId || res.admission.admissionId
+      });
       setFeedback({
         type: 'ok',
         text: `Encaminhamento jurisdicional registado (${res.referral.protocolNumber}) para ${res.referral.recipientCourtOrOrgan}. Nenhuma cela alocada.`
@@ -1539,12 +1600,39 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
       resetAdmissionForms();
       setActiveTab('admissions');
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Erro ao registar encaminhamento jurisdicional.';
-      pnapStore.markOfflineOperationSyncFailed(opId, errMsg);
-      setFeedback({
-        type: 'err',
-        text: errMsg
+      const outcome = pnapStore.recordApiMutationOutcomeFailure({
+        uid: currentUser.uid,
+        operationId: opId,
+        operationType: 'JUVENILE_REFERRAL',
+        targetId: `${operationalProvinceId}:${estId}`,
+        summaryLabel: buildNonPiiOfflineSummaryLabel('JUVENILE_REFERRAL', {
+          provinceId: operationalProvinceId
+        }),
+        requestPayload: {
+          kind: 'JUVENILE_REFERRAL',
+          body: payload as unknown as Record<string, unknown>
+        },
+        error: err
       });
+      if (outcome.kind === 'TRANSIENT') {
+        offlineSyncWorker.scheduleNextBackoffCheck(currentUser.uid);
+        setFeedback({
+          type: 'ok',
+          text: `Sem ligação estável ao servidor: encaminhamento guardado na fila offline (${opId}) para reenvio automático.`
+        });
+        resetAdmissionForms();
+        setActiveTab('admissions');
+      } else if (outcome.kind === 'AUTH_PAUSED') {
+        setFeedback({
+          type: 'err',
+          text: `Sessão expirada: encaminhamento preservado na fila offline (${opId}). Reautentique-se para retomar.`
+        });
+      } else {
+        setFeedback({
+          type: 'err',
+          text: outcome.message
+        });
+      }
     } finally {
       setBusy(false);
     }
@@ -2250,7 +2338,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
             identityVerification: identityVerificationPayload
           };
 
-      const res = await admitInmateViaApi({
+      const admissionApiBody = {
         operationId: stableAdmissionOpId,
         isInitialTriage: true,
         inmateId: targetInmateId,
@@ -2271,7 +2359,7 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
         ...(isReentry
           ? {
               reentryReason: effectiveRevocationFraming
-                ? 'REVOGACAO_LIBERDADE_CONDICIONAL'
+                ? ('REVOGACAO_LIBERDADE_CONDICIONAL' as const)
                 : reentryReason,
               identityValidated
             }
@@ -2387,34 +2475,89 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
           eligibleParoleDate: '',
           endOfSentenceDate: ''
         }
-      });
-      pnapStore.upsertLiveInmate(res.inmate);
-      if (res.admission) {
-        pnapStore.upsertLiveAdmission(res.admission);
+      };
+
+      let outcomeRequestPayload: Record<string, unknown> = admissionApiBody as unknown as Record<string, unknown>;
+      try {
+        const res = await admitInmateViaApi(admissionApiBody);
+        const contract = validateOfflineMutationResponseContract(
+          'ADMIT_INMATE',
+          stableAdmissionOpId,
+          res
+        );
+        if (!contract.valid) {
+          throw new ApiClientError(
+            422,
+            contract.code || 'INVALID_SERVER_CONFIRMATION',
+            contract.message || 'Confirmação inválida do servidor para admissão FUR.'
+          );
+        }
+        pnapStore.upsertLiveInmate(res.inmate);
+        if (res.admission) {
+          pnapStore.upsertLiveAdmission(res.admission);
+        }
+        pnapStore.markOfflineOperationSynced(stableAdmissionOpId, {
+          admissionId: contract.admissionId || res.admission?.admissionId,
+          inmateId: contract.inmateId || res.inmate.inmateId
+        });
+        setFeedback({
+          type: 'ok',
+          text: isReentry
+            ? `Ciclo restaurado na mesma FUR (${res.inmate.profile.matricula}) · Livro ${res.admission?.livroEntradaNumber || '—'} · PI ${res.admission?.processoIndividualNumber || res.process.processNumber}.`
+            : `FUR criada (${res.inmate.profile.matricula}) · Livro ${res.admission?.livroEntradaNumber || '—'} · PI ${res.admission?.processoIndividualNumber || res.process.processNumber}.`
+        });
+        resetAdmissionForms();
+        setActiveTab('admissions');
+      } catch (innerErr) {
+        const outcome = pnapStore.recordApiMutationOutcomeFailure({
+          uid: currentUser.uid,
+          operationId: stableAdmissionOpId,
+          operationType: 'ADMIT_INMATE',
+          targetId: targetInmateId,
+          inmateId: targetInmateId,
+          summaryLabel: buildNonPiiOfflineSummaryLabel('ADMIT_INMATE', {
+            isReentry,
+            provinceId: operationalProvinceId,
+            matricula: updatedProfile.matricula
+          }),
+          requestPayload: {
+            kind: 'ADMIT_INMATE',
+            body: outcomeRequestPayload
+          },
+          error: innerErr
+        });
+        if (outcome.kind === 'TRANSIENT') {
+          offlineSyncWorker.scheduleNextBackoffCheck(currentUser.uid);
+          setFeedback({
+            type: 'ok',
+            text: `Sem ligação estável ao servidor: admissão guardada na fila offline (${stableAdmissionOpId}) para reenvio automático ao recuperar rede.`
+          });
+          resetAdmissionForms();
+          setActiveTab('admissions');
+        } else if (outcome.kind === 'AUTH_PAUSED') {
+          setFeedback({
+            type: 'err',
+            text: `Sessão expirada: admissão preservada na fila offline (${stableAdmissionOpId}). Reautentique-se para enviar.`
+          });
+        } else if (
+          innerErr instanceof ApiClientError &&
+          innerErr.code === 'IDENTITY_EVADED_USE_RECAPTURE'
+        ) {
+          setFeedback({ type: 'err', text: `${innerErr.message} Utilize o separador Recaptura.` });
+        } else {
+          setFeedback({
+            type: 'err',
+            text: outcome.message
+          });
+        }
       }
-      pnapStore.markOfflineOperationSynced(stableAdmissionOpId, {
-        admissionId: res.admission?.admissionId,
-        inmateId: res.inmate.inmateId
-      });
-      setFeedback({
-        type: 'ok',
-        text: isReentry
-          ? `Ciclo restaurado na mesma FUR (${res.inmate.profile.matricula}) · Livro ${res.admission?.livroEntradaNumber || '—'} · PI ${res.admission?.processoIndividualNumber || res.process.processNumber}.`
-          : `FUR criada (${res.inmate.profile.matricula}) · Livro ${res.admission?.livroEntradaNumber || '—'} · PI ${res.admission?.processoIndividualNumber || res.process.processNumber}.`
-      });
-      resetAdmissionForms();
-      setActiveTab('admissions');
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Erro ao admitir recluso.';
       pnapStore.markOfflineOperationSyncFailed(stableAdmissionOpId, errMsg);
-      if (err instanceof ApiClientError && err.code === 'IDENTITY_EVADED_USE_RECAPTURE') {
-        setFeedback({ type: 'err', text: `${err.message} Utilize o separador Recaptura.` });
-      } else {
-        setFeedback({
-          type: 'err',
-          text: errMsg
-        });
-      }
+      setFeedback({
+        type: 'err',
+        text: errMsg
+      });
     } finally {
       setBusy(false);
     }

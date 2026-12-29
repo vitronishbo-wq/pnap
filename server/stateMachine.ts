@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
+import { sanitizeTextForLog } from './logger';
 import type {
   AdmissionCourtRequestTask,
   AdmissionCycle,
@@ -658,7 +659,7 @@ function buildAuditRecord(
         : actor.user.assignments.assignedProvinceId,
     action: params.action,
     targetResource: params.targetResource,
-    details: params.details,
+    details: sanitizeTextForLog(params.details, 500),
     ipAddress: actor.ipAddress,
     jurisdictionStatus: params.jurisdictionStatus || 'AUTHORIZED',
     ...(params.previousState ? { previousState: params.previousState } : {}),
@@ -1376,7 +1377,7 @@ export async function precheckInmateConsultation(
         buildAuditRecord(actor, {
           action: 'NATIONAL_PRECHECK_CONSULTATION',
           targetResource: `pnap/inmates/${inmate.inmateId}`,
-          details: `Consulta prévia nacional à FUR ${inmate.profile.matricula} (${inmate.profile.fullName}): estado=${custodyState} | fluxo=${recommendedFlow} | processosAtivos=${activeProcesses.length}.`,
+          details: `Consulta prévia nacional à FUR ${inmate.profile.matricula} (${inmate.inmateId}): estado=${custodyState} | fluxo=${recommendedFlow} | processosAtivos=${activeProcesses.length}.`,
           jurisdictionStatus:
             actor.user.assignments.role === 'CENTRAL_ADMIN' ||
             actor.user.assignments.assignedProvinceId === inmate.provinceId
@@ -1745,20 +1746,6 @@ export async function admitInmateTransactional(
           'Chave de idempotência associada a outro tipo de operação.'
         );
       }
-      if (lockData.payloadHash && lockData.payloadHash !== computedPayloadHash) {
-        throw new StateMachineError(
-          409,
-          'OPERATION_ID_CONFLICT',
-          'Conflito de idempotência: operationId reutilizado com payload ou alvo distinto do registo original.'
-        );
-      }
-      if (explicitReentryInmateId && lockData.inmateId !== explicitReentryInmateId) {
-        throw new StateMachineError(
-          409,
-          'OPERATION_ID_CONFLICT',
-          'Conflito de idempotência: operationId reutilizado para recluso alvo distinto.'
-        );
-      }
       if (!canManagePenalControl(actor.user, lockData.provinceId, lockData.establishmentId)) {
         throw new StateMachineError(
           403,
@@ -1786,6 +1773,27 @@ export async function admitInmateTransactional(
           403,
           'FORBIDDEN',
           'Sem permissão para aceder ao replay idempotente desta admissão.'
+        );
+      }
+      if (!lockData.payloadHash) {
+        throw new StateMachineError(
+          409,
+          'LEGACY_OPERATION_REQUIRES_REVIEW',
+          'Registo operacional legado sem assinatura de payload (payloadHash). Confira o registo original e utilize um novo operationId após confirmar que não houve duplicação.'
+        );
+      }
+      if (lockData.payloadHash !== computedPayloadHash) {
+        throw new StateMachineError(
+          409,
+          'OPERATION_ID_CONFLICT',
+          'Conflito de idempotência: operationId reutilizado com payload ou alvo distinto do registo original.'
+        );
+      }
+      if (explicitReentryInmateId && lockData.inmateId !== explicitReentryInmateId) {
+        throw new StateMachineError(
+          409,
+          'OPERATION_ID_CONFLICT',
+          'Conflito de idempotência: operationId reutilizado para recluso alvo distinto.'
         );
       }
       const replayInmate = replayInmateSnap.data() as Inmate;
@@ -2011,7 +2019,7 @@ export async function admitInmateTransactional(
         throw new StateMachineError(
           409,
           'IDENTITY_CONFLICT',
-          `Matrícula ${finalMatricula} já atribuída ao recluso ${existingByMat.fullName} (${existingByMat.inmateId}).`,
+          `Matrícula ${finalMatricula} já atribuída a outra Ficha Única (${existingByMat.inmateId}).`,
           { existingInmateId: existingByMat.inmateId, matricula: finalMatricula }
         );
       }
@@ -11001,7 +11009,7 @@ export async function assignAdmissionTriageCellOrIsolationTransactional(
         buildAuditRecord(actor, {
           action: 'ADMISSION_CLINICAL_ISOLATION_REQUESTED',
           targetResource: `pnap/admissions/${admissionId}`,
-          details: `Solicitação de isolamento clínico na triagem de ${adm.fullName}: ${reason}`,
+          details: `Solicitação de isolamento clínico na triagem da FUR ${adm.matricula} (${adm.inmateId}).`,
           resultingVersion: updatedInmate.version
         })
       );
@@ -11101,7 +11109,7 @@ export async function assignAdmissionTriageCellOrIsolationTransactional(
     const cellAuditEvt = buildAuditRecord(actor, {
       action: 'ADMISSION_TRIAGE_CELL_ASSIGNED',
       targetResource: `pnap/admissions/${admissionId}`,
-      details: `Cela de triagem atribuída a ${adm.fullName}: ${allocated.physicalLocationLabel}.`,
+      details: `Cela de triagem atribuída à FUR ${adm.matricula} (${adm.inmateId}): ${allocated.physicalLocationLabel}.`,
       resultingVersion: updatedInmate.version
     });
 
@@ -11447,7 +11455,7 @@ export async function recordAdmissionMedicalExam72hTransactional(
             ? 'ADMISSION_MEDICAL_EXAM_72H_COMPLETED'
             : 'ADMISSION_PSYCHOSOCIAL_EXAM_COMPLETED',
         targetResource: `pnap/admissions/${admissionId}`,
-        details: `${role === 'HEALTH_SPECIALIST' ? 'Exame Médico 72h' : 'Exame Psicossocial'} concluído para ${adm.fullName} (${updatedTriage.status}).`,
+        details: `${role === 'HEALTH_SPECIALIST' ? 'Exame Médico 72h' : 'Exame Psicossocial'} concluído para FUR ${adm.matricula} (${adm.inmateId}) (${updatedTriage.status}).`,
         resultingVersion: updatedInmate.version
       })
     );
@@ -11860,16 +11868,6 @@ export async function registerOriginReturnAdmissionTransactional(
           'Chave de idempotência associada a outro tipo de operação.'
         );
       }
-      if (
-        (lockData.payloadHash && lockData.payloadHash !== computedPayloadHash) ||
-        (lockData.targetId && lockData.targetId !== targetScopeId)
-      ) {
-        throw new StateMachineError(
-          409,
-          'OPERATION_ID_CONFLICT',
-          'Conflito de idempotência: operationId reutilizado com payload ou alvo distinto da devolução original.'
-        );
-      }
       if (!canIssueOriginReturnOrder(actor.user, lockData.provinceId, lockData.establishmentId).allowed) {
         throw new StateMachineError(
           403,
@@ -11891,6 +11889,23 @@ export async function registerOriginReturnAdmissionTransactional(
           403,
           'FORBIDDEN',
           'Sem permissão para aceder ao replay idempotente desta devolução.'
+        );
+      }
+      if (!lockData.payloadHash) {
+        throw new StateMachineError(
+          409,
+          'LEGACY_OPERATION_REQUIRES_REVIEW',
+          'Registo operacional legado sem assinatura de payload (payloadHash). Confira a devolução original e utilize um novo operationId após confirmar que não houve duplicação.'
+        );
+      }
+      if (
+        lockData.payloadHash !== computedPayloadHash ||
+        (lockData.targetId && lockData.targetId !== targetScopeId)
+      ) {
+        throw new StateMachineError(
+          409,
+          'OPERATION_ID_CONFLICT',
+          'Conflito de idempotência: operationId reutilizado com payload ou alvo distinto da devolução original.'
         );
       }
       return { admission: replayAdm, idempotentReplay: true };
@@ -11935,7 +11950,7 @@ export async function registerOriginReturnAdmissionTransactional(
       buildAuditRecord(actor, {
         action: 'ADMISSION_RETURNED_TO_ORIGIN',
         targetResource: `pnap/admissions/${admissionId}`,
-        details: `Entrada devolvida formalmente à procedência (${orderNum}): ${record.fullName}. Condutor: ${input.escortingOfficerName.trim()}. Integridade: ${resolvedIntegrityStatus}.`,
+        details: `Entrada devolvida formalmente à procedência (${orderNum}) · admissão=${admissionId} · integridade=${resolvedIntegrityStatus}.`,
         epId: estId,
         docRef: admissionId
       })
@@ -12138,16 +12153,6 @@ export async function registerJuvenileJurisdictionalReferralTransactional(
           'Chave de idempotência associada a outro tipo de operação.'
         );
       }
-      if (
-        (lockData.payloadHash && lockData.payloadHash !== computedPayloadHash) ||
-        (lockData.targetId && lockData.targetId !== targetScopeId)
-      ) {
-        throw new StateMachineError(
-          409,
-          'OPERATION_ID_CONFLICT',
-          'Conflito de idempotência: operationId reutilizado com payload ou alvo distinto do encaminhamento original.'
-        );
-      }
       if (!canManagePenalControl(actor.user, lockData.provinceId, lockData.establishmentId)) {
         throw new StateMachineError(403, 'FORBIDDEN', 'Sem permissão para aceder ao encaminhamento repetido.');
       }
@@ -12162,6 +12167,23 @@ export async function registerJuvenileJurisdictionalReferralTransactional(
       const replayAdm = replayAdmSnap.data() as AdmissionRecord;
       if (!canManagePenalControl(actor.user, replayAdm.provinceId, replayAdm.establishmentId)) {
         throw new StateMachineError(403, 'FORBIDDEN', 'Sem permissão para aceder ao encaminhamento repetido.');
+      }
+      if (!lockData.payloadHash) {
+        throw new StateMachineError(
+          409,
+          'LEGACY_OPERATION_REQUIRES_REVIEW',
+          'Registo operacional legado sem assinatura de payload (payloadHash). Confira o encaminhamento original e utilize um novo operationId após confirmar que não houve duplicação.'
+        );
+      }
+      if (
+        lockData.payloadHash !== computedPayloadHash ||
+        (lockData.targetId && lockData.targetId !== targetScopeId)
+      ) {
+        throw new StateMachineError(
+          409,
+          'OPERATION_ID_CONFLICT',
+          'Conflito de idempotência: operationId reutilizado com payload ou alvo distinto do encaminhamento original.'
+        );
       }
       const replayReferral: JuvenileJurisdictionalReferralRecord = replayAdm.juvenileReferral || {
         referralId: replayAdm.admissionId,
@@ -12226,7 +12248,7 @@ export async function registerJuvenileJurisdictionalReferralTransactional(
       buildAuditRecord(actor, {
         action: 'ADMISSION_MINOR_UNDER_16_JURISDICTIONAL_REFERRAL',
         targetResource: `pnap/admissions/${referralId}`,
-        details: `CRÍTICO: Encaminhamento jurisdicional (<16 anos · ${ageEval.ageYears}a) para ${referral.fullName} -> ${comm.recipientEntity} (Protocolo ${comm.protocolNumber}). Nenhuma cela prisional alocada.`,
+        details: `CRÍTICO: Encaminhamento jurisdicional (<16 anos · ${ageEval.ageYears}a) · registo=${referralId} -> ${comm.recipientEntity} (Protocolo ${comm.protocolNumber}). Nenhuma cela prisional alocada.`,
         epId: referral.establishmentId,
         docRef: referralId
       })
@@ -12390,22 +12412,6 @@ export async function resolveAdmissionPendencyTransactional(
           'Conflito de idempotência: operationId reutilizado para pendência distinta.'
         );
       }
-      const replayPayloadHash = buildResolvePendencyPayloadHash(
-        actor.user.uid,
-        admissionId,
-        replayedPendency.pendencyId,
-        input as Record<string, unknown>
-      );
-      if (
-        (lockData.payloadHash && lockData.payloadHash !== replayPayloadHash) ||
-        (replayedPendency.payloadHash && replayedPendency.payloadHash !== replayPayloadHash)
-      ) {
-        throw new StateMachineError(
-          409,
-          'OPERATION_ID_CONFLICT',
-          'Conflito de idempotência: operationId reutilizado com payload distinto da resolução original.'
-        );
-      }
       const permReplay = canResolveAdmissionPendency(actor.user, lockAdm, replayedPendency.category);
       if (!permReplay.allowed) {
         throw new StateMachineError(403, 'FORBIDDEN', permReplay.reason);
@@ -12416,6 +12422,29 @@ export async function resolveAdmissionPendencyTransactional(
           409,
           'OPERATION_LOCK_INCONSISTENT',
           'Chave de idempotência existente sem FUR consistente associada; operação abortada.'
+        );
+      }
+      const replayPayloadHash = buildResolvePendencyPayloadHash(
+        actor.user.uid,
+        admissionId,
+        replayedPendency.pendencyId,
+        input as Record<string, unknown>
+      );
+      if (!lockData.payloadHash || !replayedPendency.payloadHash) {
+        throw new StateMachineError(
+          409,
+          'LEGACY_OPERATION_REQUIRES_REVIEW',
+          'Registo operacional legado de pendência sem assinatura de payload (payloadHash). Confira o registo original e utilize um novo operationId após confirmar que não houve duplicação.'
+        );
+      }
+      if (
+        lockData.payloadHash !== replayPayloadHash ||
+        replayedPendency.payloadHash !== replayPayloadHash
+      ) {
+        throw new StateMachineError(
+          409,
+          'OPERATION_ID_CONFLICT',
+          'Conflito de idempotência: operationId reutilizado com payload distinto da resolução original.'
         );
       }
       return {
@@ -12459,7 +12488,14 @@ export async function resolveAdmissionPendencyTransactional(
           replayedPendency.pendencyId,
           input as Record<string, unknown>
         );
-        if (replayedPendency.payloadHash && replayedPendency.payloadHash !== replayPayloadHash) {
+        if (!replayedPendency.payloadHash) {
+          throw new StateMachineError(
+            409,
+            'LEGACY_OPERATION_REQUIRES_REVIEW',
+            'Registo legado de pendência sem assinatura de payload (payloadHash). Confira o registo original e utilize um novo operationId após confirmar que não houve duplicação.'
+          );
+        }
+        if (replayedPendency.payloadHash !== replayPayloadHash) {
           throw new StateMachineError(
             409,
             'OPERATION_ID_CONFLICT',

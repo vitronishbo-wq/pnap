@@ -1,5 +1,6 @@
 import { initializeApp } from 'firebase/app';
 import {
+  connectAuthEmulator,
   getAuth,
   GoogleAuthProvider,
   multiFactor,
@@ -10,6 +11,7 @@ import {
   type User
 } from 'firebase/auth';
 import {
+  connectFirestoreEmulator,
   doc,
   getDoc,
   getDocFromServer,
@@ -22,6 +24,25 @@ import { sanitizePnapUserForClient } from './utils/scopePolicy';
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+
+if (
+  import.meta.env?.PROD !== true &&
+  String(import.meta.env?.VITE_USE_FIREBASE_EMULATOR || '').trim().toLowerCase() === 'true'
+) {
+  const firestoreHostRaw =
+    String(import.meta.env?.VITE_FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').trim();
+  const [fsHost, fsPortStr] = firestoreHostRaw.split(':');
+  const fsPort = Number(fsPortStr) || 8080;
+  const authHostRaw =
+    String(import.meta.env?.VITE_FIREBASE_AUTH_EMULATOR_HOST || '127.0.0.1:9099').trim();
+  const authUrl = authHostRaw.startsWith('http') ? authHostRaw : `http://${authHostRaw}`;
+  try {
+    connectFirestoreEmulator(db, fsHost || '127.0.0.1', fsPort);
+    connectAuthEmulator(auth, authUrl, { disableWarnings: true });
+  } catch {
+    // Already connected during HMR/re-evaluation
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',

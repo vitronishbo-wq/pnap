@@ -1,0 +1,21 @@
+{
+  "firestore": {
+    "database": "ai-studio-pnapadministraop-4ed3b5c9-d5e9-4068-a657-b2cf6b136980",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "emulators": {
+    "auth": {
+      "host": "127.0.0.1",
+      "port": 9099
+    },
+    "firestore": {
+      "host": "127.0.0.1",
+      "port": 8080
+    },
+    "ui": {
+      "enabled": false
+    },
+    "singleProjectMode": true
+  }
+}

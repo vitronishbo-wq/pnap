@@ -12,6 +12,7 @@ import {
 } from '../utils/inmateSearch';
 import { getFurStatusMetadata } from '../utils/furStateMachine';
 import { getRoleWorkspacePolicy, isIndexItemInUserScope } from '../utils/scopePolicy';
+import { isDevLabEnvironment, isEvaluationModeEnabled } from '../utils/envGuard';
 import { ModalBackButton } from './shared/ModalBackButton';
 import {
   Search,
@@ -114,10 +115,10 @@ export const NationalInmateSearch: React.FC<NationalInmateSearchProps> = ({
   const effectiveRole = currentUser?.assignments.role || currentUserRole;
   const rolePolicy = getRoleWorkspacePolicy(effectiveRole);
 
-  // Motor de busca federado multi-critério (combina FURs em memória + Índice Nacional em modo demo)
+  // Motor de busca federado multi-critério (combina FURs em memória + Índice Nacional apenas em modo demo/dev)
   const localFiltered = useMemo(() => {
     const mergedById = new Map<string, NationalInmateIndexItem>();
-    if (!apiActive) {
+    if (!apiActive && (isDevLabEnvironment() || isEvaluationModeEnabled())) {
       NATIONAL_INMATE_INDEX.forEach((item) => {
         mergedById.set(item.inmateId, item);
       });

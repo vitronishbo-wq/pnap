@@ -3,6 +3,11 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import cors from 'cors';
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import { pathToFileURL } from 'node:url';
+import {
+  logStructured,
+  sanitizeErrorMessage,
+  sanitizeHttpErrorDetails
+} from './server/logger';
 import type {
   AdmissionIntakeProperty,
   AdmissionRecord,
@@ -379,10 +384,17 @@ function redactResultPayload<T extends Record<string, unknown>>(
 
 function handleServerError(err: unknown, res: Response, fallbackMessage: string) {
   if (err instanceof StateMachineError) {
+    const safeMessage = sanitizeErrorMessage(err.message, fallbackMessage);
+    const safeDetails = sanitizeHttpErrorDetails(err.details);
+    logStructured('warn', 'http_state_machine_error', {
+      statusCode: err.statusCode,
+      code: err.code,
+      message: safeMessage
+    });
     res.status(err.statusCode).json({
       error: err.code,
-      message: err.message,
-      ...(err.details ? { details: err.details } : {})
+      message: safeMessage,
+      ...(safeDetails !== undefined ? { details: safeDetails } : {})
     });
     return;
   }
@@ -401,6 +413,10 @@ function handleServerError(err: unknown, res: Response, fallbackMessage: string)
     });
     return;
   }
+  logStructured('error', 'http_unexpected_error', {
+    fallbackMessage,
+    error: err instanceof Error ? err : { message: String(err) }
+  });
   res.status(500).json({
     error: 'INTERNAL_SERVER_ERROR',
     message: fallbackMessage
@@ -595,7 +611,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
             user.assignments.role === 'CENTRAL_ADMIN' ? 'CENTRAL_GLOBAL' : user.assignments.assignedProvinceId,
           action: 'PIN_OPERATIONAL_CONFIGURED',
           targetResource: `pnap/users/${user.uid}/pin`,
-          details: `PIN operacional (${security.pinLength} dígitos) configurado/atualizado para ${user.profile.email}.`,
+          details: `PIN operacional (${security.pinLength} dígitos) configurado/atualizado para uid=${user.uid}.`,
           ipAddress: extractClientIp(req),
           jurisdictionStatus: 'AUTHORIZED'
         })
@@ -1085,7 +1101,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         userScopeProvince: 'CENTRAL_GLOBAL',
         action: 'ADMIN_PANEL_ACCESS_GRANTED',
         targetResource: 'pnap/admin',
-        details: `Acesso ao Painel Administrativo concedido a ${decoded.email} via ${verificationMethod}.`,
+        details: `Acesso ao Painel Administrativo concedido a uid=${decoded.uid} via ${verificationMethod}.`,
         ipAddress: extractClientIp(req),
         jurisdictionStatus: 'AUTHORIZED'
       });
@@ -1332,7 +1348,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         userScopeProvince: 'CENTRAL_GLOBAL',
         action: 'ADMIN_USER_PROVISIONED',
         targetResource: `pnap/users/${targetUid}`,
-        details: `Utilizador ${fullName} (${email}) atribuído com perfil ${role} · ${assignedProvinceId}${assignedEstablishmentId ? ` · ${assignedEstablishmentId}` : ''}${assignedPavilionIds.length ? ` · ${assignedPavilionIds.length} pav.` : ''}${assignedBlockIds.length ? ` · ${assignedBlockIds.length} bl.` : ''}${assignedCellIds.length ? ` · ${assignedCellIds.length} cela(s)` : ''}.`,
+        details: `Utilizador uid=${targetUid} atribuído com perfil ${role} · ${assignedProvinceId}${assignedEstablishmentId ? ` · ${assignedEstablishmentId}` : ''}${assignedPavilionIds.length ? ` · ${assignedPavilionIds.length} pav.` : ''}${assignedBlockIds.length ? ` · ${assignedBlockIds.length} bl.` : ''}${assignedCellIds.length ? ` · ${assignedCellIds.length} cela(s)` : ''}.`,
         ipAddress: extractClientIp(req),
         jurisdictionStatus: 'AUTHORIZED'
       });
@@ -1414,7 +1430,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         userScopeProvince: 'CENTRAL_GLOBAL',
         action: nextStatus === 'suspended' ? 'ADMIN_USER_SUSPENDED' : 'ADMIN_USER_REACTIVATED',
         targetResource: `pnap/users/${targetUid}`,
-        details: `Estado da conta ${existing.profile?.email || targetUid} alterado para ${nextStatus}.`,
+        details: `Estado da conta uid=${targetUid} alterado para ${nextStatus}.`,
         ipAddress: extractClientIp(req),
         jurisdictionStatus: 'AUTHORIZED'
       });
@@ -1997,7 +2013,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
           targetResource: queryProvince
             ? `pnap/nationalInmateIndex/${queryProvince}`
             : 'pnap/nationalInmateIndex',
-          details: `Consulta federada ao Índice Nacional${q ? ` (termo "${q}")` : ''} por utilizador de ${user.assignments.assignedProvinceId.toUpperCase()}.`,
+          details: `Consulta federada ao Índice Nacional (categoria=${category}, filtroTexto=${q ? 'SIM' : 'NAO'}) por utilizador de ${user.assignments.assignedProvinceId.toUpperCase()}.`,
           ipAddress: extractClientIp(req),
           jurisdictionStatus: 'CROSS_PROVINCE_QUERY'
         });
@@ -5935,7 +5951,7 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
         userScopeProvince: user.assignments.assignedProvinceId,
         action: 'AGENDA_ALERT_ACK',
         targetResource: `pnap/agenda/${safeDocId}`,
-        details: `Ciência confirmada [${sourceModule}/${sourceRecordId} · ${resolvedProvinceId.toUpperCase()}/${resolvedEstablishmentId}${furId ? `/FUR:${furId}` : ''}]: ${ackBy.actionNote}`,
+        details: `Ciência confirmada [${sourceModule}/${sourceRecordId} · ${resolvedProvinceId.toUpperCase()}/${resolvedEstablishmentId}${furId ? `/FUR:${furId}` : ''}] (notaRegistada=true, len=${ackBy.actionNote.length}).`,
         ipAddress: extractClientIp(req),
         jurisdictionStatus: 'AUTHORIZED'
       });
@@ -8079,8 +8095,9 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
   });
 
   // Tratamento global de erros (inclui CORS rejeitado e JSON inválido)
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof Error && err.message === 'CORS_ORIGIN_NOT_ALLOWED') {
+      logStructured('warn', 'http_cors_rejected', { method: req.method, path: req.path });
       res.status(403).json({
         error: 'CORS_ORIGIN_NOT_ALLOWED',
         message: 'Origem não autorizada pela política CORS do PNAP.'
@@ -8088,12 +8105,18 @@ export function createApp(customDeps?: Partial<ServerDependencies>) {
       return;
     }
     if (err instanceof SyntaxError && 'body' in err) {
+      logStructured('warn', 'http_invalid_json', { method: req.method, path: req.path });
       res.status(400).json({
         error: 'INVALID_JSON',
         message: 'Payload JSON inválido.'
       });
       return;
     }
+    logStructured('error', 'http_unhandled_error', {
+      method: req.method,
+      path: req.path,
+      error: err instanceof Error ? err : { message: String(err) }
+    });
     res.status(500).json({
       error: 'INTERNAL_SERVER_ERROR',
       message: 'Erro interno no servidor PNAP.'
@@ -8114,9 +8137,9 @@ export async function ensureInitialCentralAdminBootstrapped(dbOverride?: Firesto
 }> {
   try {
     if (!dbOverride && !getFirebaseAdminEnvStatus().configured) {
-      console.info(
-        '[PNAP Bootstrap] Credenciais Firebase Admin ausentes neste ambiente; bootstrap administrativo ignorado.'
-      );
+      logStructured('info', 'bootstrap_skipped', {
+        reason: 'FIREBASE_ADMIN_NOT_CONFIGURED'
+      });
       return { skipped: true, userCreated: false, adminCreated: false };
     }
 
@@ -8162,15 +8185,16 @@ export async function ensureInitialCentralAdminBootstrapped(dbOverride?: Firesto
     }
 
     if (userCreated || adminCreated) {
-      console.log(
-        `[PNAP Bootstrap] Administrador central inicial provisionado (pnap_users=${userCreated ? 'criado' : 'existente'}, pnap_admins=${adminCreated ? 'criado' : 'existente'}).`
-      );
+      logStructured('info', 'bootstrap_central_admin_ready', {
+        pnapUsers: userCreated ? 'created' : 'existing',
+        pnapAdmins: adminCreated ? 'created' : 'existing'
+      });
     }
 
     return { userCreated, adminCreated };
   } catch (err) {
-    const reason = err instanceof Error ? err.message : 'BOOTSTRAP_FAILED';
-    console.warn(`[PNAP Bootstrap] Não foi possível executar bootstrap administrativo: ${reason}`);
+    const reason = sanitizeErrorMessage(err instanceof Error ? err.message : 'BOOTSTRAP_FAILED');
+    logStructured('warn', 'bootstrap_failed', { reason });
     return { userCreated: false, adminCreated: false, error: reason };
   }
 }
@@ -8183,7 +8207,7 @@ if (isMainModule) {
   const port = Number(process.env.PORT) || 3001;
   const app = createApp();
   app.listen(port, '0.0.0.0', () => {
-    console.log(`[PNAP API] Servidor Express ativo na porta ${port} (RDPA 2024 · 21 Províncias)`);
+    logStructured('info', 'server_listening', { port, rdpa: 'RDPA 2024 · 21 Províncias' });
     void ensureInitialCentralAdminBootstrapped();
   });
 }

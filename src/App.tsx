@@ -13,6 +13,7 @@ import {
   buildProvincialCommandUser
 } from './data/mockPnapData';
 import { pnapStore } from './services/pnapStore';
+import { offlineSyncWorker } from './services/offlineSyncWorker';
 import {
   auth,
   signInWithGoogle,
@@ -82,7 +83,11 @@ import { OcorrenciasModal } from './components/OcorrenciasModal';
 import { TransicaoModal } from './components/TransicaoModal';
 import { VisitantesModal } from './components/VisitantesModal';
 import { ProvisionamentoModal } from './components/ProvisionamentoModal';
-import { isDevLabEnvironment, isEvaluationModeEnabled } from './utils/envGuard';
+import { OfflineSyncQueuePanel } from './components/shared/OfflineSyncQueuePanel';
+import {
+  isDevLabEnvironment,
+  isEvaluationModeEnabled
+} from './utils/envGuard';
 import {
   buildEvaluationPnapUser,
   EVALUATION_ROLE_DEFINITIONS,
@@ -95,8 +100,26 @@ const DevArchiveLabView = React.lazy(() =>
   import('./components/devlab/DevArchiveLabView').then((m) => ({ default: m.DevArchiveLabView }))
 );
 
+const UNAUTHENTICATED_PLACEHOLDER_USER: PnapUser = {
+  uid: '',
+  profile: {
+    uid: '',
+    email: '',
+    fullName: 'Terminal Bloqueado',
+    rank: 'Sem Sessão',
+    badgeNumber: '---',
+    phone: '',
+    status: 'suspended'
+  },
+  assignments: {
+    role: 'OPERATIONAL_OFFICER',
+    assignedProvinceId: 'huambo',
+    permissions: []
+  }
+};
+
 export default function App() {
-  const [currentUser, setCurrentUser] = useState(() => buildProvincialCommandUser('huambo'));
+  const [currentUser, setCurrentUser] = useState<PnapUser>(() => UNAUTHENTICATED_PLACEHOLDER_USER);
   const [isOfficialSession, setIsOfficialSession] = useState(false);
   const [isEvaluationSession, setIsEvaluationSession] = useState(false);
   const [selectedProvinceId, setSelectedProvinceId] = useState<ProvinceId>('huambo');
@@ -162,6 +185,18 @@ export default function App() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncingProvince, setSyncingProvince] = useState(false);
   const [syncRetryNonce, setSyncRetryNonce] = useState(0);
+  const [offlineWorkerSnap, setOfflineWorkerSnap] = useState(() =>
+    offlineSyncWorker.getSnapshot()
+  );
+  const [isNavigatorOnline, setIsNavigatorOnline] = useState(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
+  );
+  const [offlineQueueDrawerOpen, setOfflineQueueDrawerOpen] = useState(false);
+  const [pendingExitGuardAction, setPendingExitGuardAction] = useState<
+    | null
+    | { kind: 'LOCK' }
+    | { kind: 'SIGNOUT'; clearDeviceBinding: boolean }
+  >(null);
 
   // Fase 2: Sessão Administrativa Verificada & Visão Nacional Real
   const [verifiedAdminSession, setVerifiedAdminSession] = useState<VerifiedAdminSession | null>(null);
@@ -180,7 +215,47 @@ export default function App() {
   const [googleReauthSuggested, setGoogleReauthSuggested] = useState(false);
   const [isChangingExistingPin, setIsChangingExistingPin] = useState(false);
   const sessionUnlockedUidRef = useRef<string | null>(null);
+  const activeSessionUidRef = useRef<string | null>(null);
   const justSignedInViaGoogleRef = useRef<boolean>(false);
+
+  const resetClientUiAndStoreSession = (options?: {
+    preserveBannerNotice?: boolean;
+    preserveAuthMessages?: boolean;
+  }) => {
+    offlineSyncWorker.resetWorkerState();
+    pnapStore.resetSessionState({ clearOfflineQueues: false });
+    activeSessionUidRef.current = null;
+    sessionUnlockedUidRef.current = null;
+    setCurrentUser(UNAUTHENTICATED_PLACEHOLDER_USER);
+    setSelectedInmateForDossier(null);
+    setDossierInitialTab('profile');
+    setTransferTargetInmate(null);
+    setFullSearchInitialQuery('');
+    setModalReturnTo(null);
+    setInitialDisciplinaryCaseId(undefined);
+    setInitialRehabContext(undefined);
+    setInitialPenalContext(undefined);
+    setEntradaSaidaExitModality(undefined);
+    setMovimentacaoInitialPanel('ledger');
+    setVerifiedAdminSession(null);
+    setAdminOverview(null);
+    setAdminOverviewError(null);
+    setSyncError(null);
+    setSyncingProvince(false);
+    setOfflineQueueDrawerOpen(false);
+    setPendingExitGuardAction(null);
+    setActiveArea('operational');
+    setOperationalView('home');
+    setActiveModal(null);
+    setIsChangingExistingPin(false);
+    if (!options?.preserveBannerNotice) {
+      setBannerNotice(null);
+    }
+    if (!options?.preserveAuthMessages) {
+      setAuthError(null);
+      setAuthInfo(null);
+    }
+  };
 
   const applyRoleDirectLanding = (user: PnapUser) => {
     const policy = getRoleWorkspacePolicy(user.assignments.role);
@@ -223,7 +298,24 @@ export default function App() {
   };
 
   useEffect(() => {
-    return pnapStore.subscribe(() => setStoreTick((t) => t + 1));
+    const unsubStore = pnapStore.subscribe(() => setStoreTick((t) => t + 1));
+    const unsubWorker = offlineSyncWorker.subscribe(() =>
+      setOfflineWorkerSnap(offlineSyncWorker.getSnapshot())
+    );
+    const onOnline = () => setIsNavigatorOnline(true);
+    const onOffline = () => setIsNavigatorOnline(false);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline);
+      window.addEventListener('offline', onOffline);
+    }
+    return () => {
+      unsubStore();
+      unsubWorker();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
+        window.removeEventListener('offline', onOffline);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -295,7 +387,7 @@ export default function App() {
     const resetTimer = () => {
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
-        handleLockTerminal();
+        handleLockTerminal({ skipQueuePrompt: true });
         setBannerNotice('Terminal bloqueado automaticamente por inatividade (15 min).');
       }, IDLE_TIMEOUT_MS);
     };
@@ -326,7 +418,7 @@ export default function App() {
     return subscribeApiUnauthorized((msg) => {
       setIsOfficialSession(false);
       setIsEvaluationSession(false);
-      sessionUnlockedUidRef.current = null;
+      resetClientUiAndStoreSession({ preserveBannerNotice: true });
       setSessionAlert(msg);
       const saved = loadBoundOfficerProfile();
       setBoundProfile(saved);
@@ -335,6 +427,16 @@ export default function App() {
   }, []);
 
   const syncFirebaseUserSession = async (user: FirebaseAuthUser) => {
+    const previousUid = activeSessionUidRef.current;
+    if (previousUid && previousUid !== user.uid) {
+      resetClientUiAndStoreSession();
+      const prevBound = loadBoundOfficerProfile();
+      if (prevBound && prevBound.uid !== user.uid) {
+        clearBoundOfficerProfile();
+        setBoundProfile(null);
+      }
+    }
+
     try {
       const officialRaw = isApiConfigured()
         ? await fetchCurrentApiUser().catch((err) => {
@@ -347,6 +449,7 @@ export default function App() {
 
       if (!officialRaw) {
         setIsOfficialSession(false);
+        resetClientUiAndStoreSession({ preserveAuthMessages: true });
         setAuthError(
           'Esta conta Google ainda não possui perfil provisionado na matriz PNAP (pnap_users). Partilhe o UID com a Direcção Geral Central.'
         );
@@ -357,11 +460,16 @@ export default function App() {
       const officialUser = sanitizePnapUserForClient(officialRaw);
       if (officialUser.profile?.status !== 'active') {
         setIsOfficialSession(false);
+        resetClientUiAndStoreSession({ preserveAuthMessages: true });
         setAuthError('Esta conta institucional encontra-se suspensa ou inativa na PNAP.');
         setSessionStage('PROVISIONING_DENIED');
         return;
       }
 
+      if (activeSessionUidRef.current && activeSessionUidRef.current !== officialUser.uid) {
+        pnapStore.resetSessionState({ clearOfflineQueues: false });
+      }
+      activeSessionUidRef.current = officialUser.uid;
       setIsOfficialSession(true);
       setIsEvaluationSession(false);
       setSessionAlert(null);
@@ -373,6 +481,9 @@ export default function App() {
       }
 
       const stored = loadBoundOfficerProfile();
+      if (stored && stored.uid !== officialUser.uid) {
+        clearBoundOfficerProfile();
+      }
       const sameBound = stored && stored.uid === officialUser.uid ? stored : null;
       const updatedBound = buildBoundProfileFromPnapUser(officialUser, { isDemoBinding: false });
       saveBoundOfficerProfile(updatedBound);
@@ -385,6 +496,7 @@ export default function App() {
         : hasOfflineVaultPin;
 
       if (!hasPinConfigured) {
+        pnapStore.setActiveSessionUid(null);
         setIsChangingExistingPin(false);
         setSessionStage('PIN_SETUP');
         return;
@@ -396,13 +508,17 @@ export default function App() {
       ) {
         justSignedInViaGoogleRef.current = false;
         sessionUnlockedUidRef.current = officialUser.uid;
+        pnapStore.setActiveSessionUid(officialUser.uid);
         applyRoleDirectLanding(officialUser);
         setSessionStage('AUTHENTICATED');
       } else {
+        pnapStore.resetSessionState({ clearOfflineQueues: false });
+        pnapStore.setActiveSessionUid(null);
         setSessionStage('PIN_LOCKED');
       }
     } catch (err) {
       setIsOfficialSession(false);
+      resetClientUiAndStoreSession({ preserveAuthMessages: true });
       const msg =
         err instanceof ApiClientError && err.code === 'USER_NOT_PROVISIONED_IN_PNAP'
           ? 'Conta Google sem perfil ativo provisionado em pnap_users. Solicite ativação à Direcção Geral.'
@@ -422,12 +538,7 @@ export default function App() {
       if (!user) {
         setIsOfficialSession(false);
         setIsEvaluationSession(false);
-        setVerifiedAdminSession(null);
-        setAdminOverview(null);
-        setSyncError(null);
-        setActiveArea('operational');
-        sessionUnlockedUidRef.current = null;
-        pnapStore.restoreDemoStats();
+        resetClientUiAndStoreSession();
         const saved = loadBoundOfficerProfile();
         setBoundProfile(saved);
         if (saved && !saved.isDemoBinding) {
@@ -517,6 +628,22 @@ export default function App() {
     };
   }, [apiActive, selectedProvinceId, currentUser.uid, syncRetryNonce]);
 
+  useEffect(() => {
+    if (!apiActive || !currentUser.uid) {
+      offlineSyncWorker.detachNetworkListeners();
+      return;
+    }
+    const detach = offlineSyncWorker.attachNetworkListeners();
+    if (isNavigatorOnline) {
+      void offlineSyncWorker.resumeAfterAuth();
+    } else {
+      offlineSyncWorker.scheduleNextBackoffCheck(currentUser.uid);
+    }
+    return () => {
+      detach();
+    };
+  }, [apiActive, currentUser.uid, isNavigatorOnline]);
+
   const handleFirebaseSignIn = async () => {
     setAuthBusy(true);
     setAuthError(null);
@@ -537,21 +664,24 @@ export default function App() {
     }
   };
 
-  const handleFirebaseSignOut = async (clearDeviceBinding = true) => {
+  const handleFirebaseSignOut = async (
+    clearDeviceBinding = true,
+    options?: { skipQueuePrompt?: boolean }
+  ) => {
+    if (!options?.skipQueuePrompt && sessionStage === 'AUTHENTICATED' && currentUser.uid) {
+      const warning = pnapStore.getOfflineQueueWarningSummary(currentUser.uid);
+      if (warning.hasWarning) {
+        setPendingExitGuardAction({ kind: 'SIGNOUT', clearDeviceBinding });
+        return;
+      }
+    }
+    setPendingExitGuardAction(null);
     setAuthBusy(true);
-    setAuthError(null);
-    setAuthInfo(null);
-    setGoogleReauthSuggested(false);
-    sessionUnlockedUidRef.current = null;
     justSignedInViaGoogleRef.current = false;
     try {
       if (isEvaluationSession) {
         setIsEvaluationSession(false);
-        setVerifiedAdminSession(null);
-        setAdminOverview(null);
-        setActiveArea('operational');
-        setActiveModal(null);
-        pnapStore.restoreDemoStats();
+        resetClientUiAndStoreSession();
         setSessionStage('LOGIN_PORTAL');
         setBannerNotice('Sessão de avaliação terminada.');
         return;
@@ -563,14 +693,10 @@ export default function App() {
       if (auth.currentUser) {
         await signOutFirebase();
       }
+      setIsOfficialSession(false);
       setIsEvaluationSession(false);
-      setVerifiedAdminSession(null);
-      setAdminOverview(null);
       setSessionAlert(null);
-      setSyncError(null);
-      setActiveArea('operational');
-      setActiveModal(null);
-      pnapStore.restoreDemoStats();
+      resetClientUiAndStoreSession();
       setSessionStage(clearDeviceBinding ? 'LOGIN_PORTAL' : 'PIN_LOCKED');
       setBannerNotice('Sessão terminada com segurança.');
     } finally {
@@ -578,31 +704,36 @@ export default function App() {
     }
   };
 
-  const handleLockTerminal = () => {
-    setActiveModal(null);
-    setSelectedInmateForDossier(null);
-    setVerifiedAdminSession(null);
-    setAdminOverview(null);
-    setActiveArea('operational');
-    setAuthError(null);
-    setGoogleReauthSuggested(false);
-    sessionUnlockedUidRef.current = null;
+  const handleLockTerminal = (options?: { skipQueuePrompt?: boolean }) => {
+    if (!options?.skipQueuePrompt && sessionStage === 'AUTHENTICATED' && currentUser.uid) {
+      const warning = pnapStore.getOfflineQueueWarningSummary(currentUser.uid);
+      if (warning.hasWarning) {
+        setPendingExitGuardAction({ kind: 'LOCK' });
+        return;
+      }
+    }
+    setPendingExitGuardAction(null);
+    const lockedUser = currentUser;
+    const wasOfficial = isOfficialSession;
+    const wasEvaluation = isEvaluationSession;
 
-    if (isEvaluationSession) {
+    if (wasOfficial && lockedUser.uid) {
+      const updated = buildBoundProfileFromPnapUser(lockedUser, { isDemoBinding: false });
+      saveBoundOfficerProfile(updated);
+      setBoundProfile(updated);
+    }
+
+    resetClientUiAndStoreSession({ preserveBannerNotice: true });
+
+    if (wasEvaluation) {
       setIsEvaluationSession(false);
-      pnapStore.restoreDemoStats();
       setAuthInfo('Sessão de avaliação concluída. Selecione outra província ou cargo.');
       setSessionStage('LOGIN_PORTAL');
       return;
     }
 
     setAuthInfo('Terminal bloqueado. Introduza o seu PIN numérico para retomar.');
-    if (isOfficialSession) {
-      const updated = buildBoundProfileFromPnapUser(currentUser, { isDemoBinding: false });
-      saveBoundOfficerProfile(updated);
-      setBoundProfile(updated);
-    }
-    if (boundProfile || isOfficialSession) {
+    if (boundProfile || wasOfficial) {
       setSessionStage('PIN_LOCKED');
     } else {
       setSessionStage('LOGIN_PORTAL');
@@ -645,6 +776,8 @@ export default function App() {
       setBoundProfile(updatedBound);
 
       sessionUnlockedUidRef.current = updatedUser.uid;
+      activeSessionUidRef.current = updatedUser.uid;
+      pnapStore.setActiveSessionUid(updatedUser.uid);
       if (!isChangingExistingPin) {
         applyRoleDirectLanding(updatedUser);
       }
@@ -673,6 +806,9 @@ export default function App() {
       if (isApiConfigured() && auth.currentUser) {
         const res = await verifyOperationalPinViaApi(pin);
         const verifiedUser = sanitizePnapUserForClient(res.user);
+        pnapStore.resetSessionState({ clearOfflineQueues: false });
+        pnapStore.setActiveSessionUid(verifiedUser.uid);
+        activeSessionUidRef.current = verifiedUser.uid;
         setCurrentUser(verifiedUser);
         setIsOfficialSession(true);
         setIsEvaluationSession(false);
@@ -690,6 +826,9 @@ export default function App() {
           const res = await unlockSessionWithPinViaApi(boundProfile.uid, pin);
           if (res.customToken) {
             const verifiedUser = sanitizePnapUserForClient(res.user);
+            pnapStore.resetSessionState({ clearOfflineQueues: false });
+            pnapStore.setActiveSessionUid(verifiedUser.uid);
+            activeSessionUidRef.current = verifiedUser.uid;
             sessionUnlockedUidRef.current = verifiedUser.uid;
             await signInWithFirebaseCustomToken(res.customToken);
             setCurrentUser(verifiedUser);
@@ -724,21 +863,41 @@ export default function App() {
           setAuthError(offlineRes.error || 'PIN incorreto.');
           return;
         }
-        if (auth.currentUser && isOfficialSession) {
+        if (auth.currentUser && currentUser.uid) {
+          pnapStore.setActiveSessionUid(currentUser.uid);
+          activeSessionUidRef.current = currentUser.uid;
           sessionUnlockedUidRef.current = currentUser.uid;
           applyRoleDirectLanding(currentUser);
           setSessionStage('AUTHENTICATED');
           return;
         }
+        if (auth.currentUser && boundProfile.uid === auth.currentUser.uid) {
+          const fetchedRaw = await fetchAuthenticatedPnapUser(auth.currentUser.uid);
+          if (fetchedRaw) {
+            const fetchedUser = sanitizePnapUserForClient(fetchedRaw);
+            pnapStore.setActiveSessionUid(fetchedUser.uid);
+            activeSessionUidRef.current = fetchedUser.uid;
+            setCurrentUser(fetchedUser);
+            setIsOfficialSession(true);
+            sessionUnlockedUidRef.current = fetchedUser.uid;
+            applyRoleDirectLanding(fetchedUser);
+            setSessionStage('AUTHENTICATED');
+            return;
+          }
+        }
         if (isDevLabEnvironment()) {
           const demoMatch =
-            MOCK_USERS.find((u) => u.uid === boundProfile.uid) || currentUser;
-          setCurrentUser(demoMatch);
-          setIsOfficialSession(false);
-          sessionUnlockedUidRef.current = demoMatch.uid;
-          applyRoleDirectLanding(demoMatch);
-          setSessionStage('AUTHENTICATED');
-          return;
+            MOCK_USERS.find((u) => u.uid === boundProfile.uid);
+          if (demoMatch) {
+            pnapStore.enterSandboxDemoMode(demoMatch.uid);
+            activeSessionUidRef.current = demoMatch.uid;
+            setCurrentUser(demoMatch);
+            setIsOfficialSession(false);
+            sessionUnlockedUidRef.current = demoMatch.uid;
+            applyRoleDirectLanding(demoMatch);
+            setSessionStage('AUTHENTICATED');
+            return;
+          }
         }
         setGoogleReauthSuggested(true);
         setAuthInfo('PIN local válido. Confirme rapidamente a sua conta Google institucional.');
@@ -759,6 +918,8 @@ export default function App() {
   const handleEnterDevDemoUser = (demoUser: PnapUser) => {
     if (!isDevLabEnvironment()) return;
     if (demoUser.assignments.role === 'CENTRAL_ADMIN') return;
+    pnapStore.enterSandboxDemoMode(demoUser.uid);
+    activeSessionUidRef.current = demoUser.uid;
     setIsOfficialSession(false);
     setIsEvaluationSession(false);
     setAuthError(null);
@@ -776,7 +937,8 @@ export default function App() {
       setBannerNotice('Portal Administrativo (CENTRAL_ADMIN) excluído do modo Avaliação Técnica.');
       return;
     }
-    pnapStore.restoreDemoStats();
+    pnapStore.enterSandboxDemoMode(evalUser.uid);
+    activeSessionUidRef.current = evalUser.uid;
     setIsOfficialSession(false);
     setIsEvaluationSession(true);
     setVerifiedAdminSession(null);
@@ -1239,7 +1401,7 @@ export default function App() {
           onRequestAdminAccess={handleRequestAdminAccess}
           onExitAdmin={() => setActiveArea('operational')}
           onLockAdminSession={handleLockAdminSession}
-          onLockTerminal={handleLockTerminal}
+          onLockTerminal={() => handleLockTerminal()}
           onToggleRoleSwitcher={() =>
             setActiveModal(activeModal === 'role_switcher' ? null : 'role_switcher')
           }
@@ -1510,7 +1672,7 @@ export default function App() {
                   </span>
                   <button
                     type="button"
-                    onClick={handleLockTerminal}
+                    onClick={() => handleLockTerminal()}
                     className="px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-amber-200 font-semibold shrink-0 cursor-pointer"
                   >
                     Trocar Perfil / Província
@@ -1544,6 +1706,39 @@ export default function App() {
                   </button>
                 </div>
               )}
+
+              <OfflineSyncQueuePanel
+                records={pnapStore.getOfflineSyncRecords(currentUser.uid)}
+                workerSnapshot={offlineWorkerSnap}
+                migrationStatus={pnapStore.getOfflineQueueMigrationStatus(currentUser.uid)}
+                apiActive={apiActive}
+                isOnline={isNavigatorOnline}
+                drawerOpen={offlineQueueDrawerOpen}
+                onToggleDrawer={setOfflineQueueDrawerOpen}
+                onDrainNow={() => void offlineSyncWorker.drainQueue({ forceDue: true })}
+                onRetryOperation={(opId, regenerateOperationId, conflictReviewConfirmed) =>
+                  void offlineSyncWorker.retryOperationNow(opId, {
+                    regenerateOperationId,
+                    conflictReviewConfirmed
+                  })
+                }
+                onDiscardOperation={(opId) => {
+                  offlineSyncWorker.discardOperation(opId);
+                }}
+                onRequestReauth={() => {
+                  setGoogleReauthSuggested(true);
+                  handleLockTerminal({ skipQueuePrompt: true });
+                }}
+                onRetryMigration={() => {
+                  void pnapStore.retryLegacyQueueMigration(currentUser.uid);
+                }}
+                onExportBlockedLegacyQueue={() =>
+                  pnapStore.exportBlockedLegacyQueueJson(currentUser.uid)
+                }
+                onAcknowledgeBlockedLegacyQueue={(confirmed) => {
+                  pnapStore.acknowledgeBackupAndReleaseLegacyQueue(currentUser.uid, confirmed);
+                }}
+              />
 
               {operationalView === 'laboratorio_arquivos' && isDevLabEnvironment() ? (
                 <React.Suspense
@@ -1864,6 +2059,92 @@ export default function App() {
             onClose={() => setActiveModal(null)}
           />
         )}
+
+      {/* MODAL 8: AVISO DE FILA OFFLINE PENDENTE NO BLOQUEIO / SAÍDA */}
+      {pendingExitGuardAction && (() => {
+        const queueSummary = pnapStore.getOfflineQueueWarningSummary(currentUser.uid);
+        const isSignOut = pendingExitGuardAction.kind === 'SIGNOUT';
+        return (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3">
+            <div className="w-full max-w-md bg-[#0b192c] border border-amber-500/60 rounded-2xl shadow-2xl p-4 space-y-3 text-xs">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h3 className="text-sm font-bold text-white">
+                    {isSignOut
+                      ? 'Operações Offline Pendentes antes de Sair'
+                      : 'Operações Offline Pendentes antes de Bloquear'}
+                  </h3>
+                  <p className="text-slate-300 leading-relaxed">
+                    {queueSummary.summaryText} A fila permanecerá guardada e isolada apenas para o seu UID neste terminal, não sendo visível por outros utilizadores.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-blue-900/60">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingExitGuardAction(null);
+                    setOfflineQueueDrawerOpen(true);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
+                >
+                  Rever Fila ({queueSummary.totalActionable})
+                </button>
+                {apiActive && isNavigatorOnline && queueSummary.pendingCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={offlineWorkerSnap.isDraining}
+                    onClick={async () => {
+                      await offlineSyncWorker.drainQueue({ forceDue: true });
+                      const updated = pnapStore.getOfflineQueueWarningSummary(currentUser.uid);
+                      if (!updated.hasWarning) {
+                        const action = pendingExitGuardAction;
+                        setPendingExitGuardAction(null);
+                        if (action.kind === 'SIGNOUT') {
+                          void handleFirebaseSignOut(action.clearDeviceBinding, {
+                            skipQueuePrompt: true
+                          });
+                        } else {
+                          handleLockTerminal({ skipQueuePrompt: true });
+                        }
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Sincronizar Agora
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const action = pendingExitGuardAction;
+                    setPendingExitGuardAction(null);
+                    if (action.kind === 'SIGNOUT') {
+                      void handleFirebaseSignOut(action.clearDeviceBinding, {
+                        skipQueuePrompt: true
+                      });
+                    } else {
+                      handleLockTerminal({ skipQueuePrompt: true });
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold cursor-pointer"
+                >
+                  {isSignOut ? 'Confirmar Saída (Manter Fila)' : 'Confirmar Bloqueio (Manter Fila)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingExitGuardAction(null)}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

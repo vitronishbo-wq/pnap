@@ -552,7 +552,10 @@ test('Onda 2.1 (firestore.rules): pnap_province_stats, locks, índice nacional e
     locksBlock,
     /getUserRole\(\)\s+in\s+\['PROVINCIAL_COMMAND',\s*'ESTABLISHMENT_DIRECTOR',\s*'OPERATIONAL_OFFICER',\s*'PENAL_CONTROL'\]/
   );
-  assert.match(locksBlock, /allow list:\s*if\s*isAdmin\(\)\s*\|\|\s*isGlobalAuditor\(\);/);
+  assert.match(
+    locksBlock,
+    /allow list:\s*if\s*\(isAdmin\(\)\s*\|\|\s*isGlobalAuditor\(\)\)\s*&&\s*!lockKey\.matches\('\^op-\.\*'\)\s*&&\s*\(!\('recordKind' in resource\.data\)\s*\|\|\s*resource\.data\.recordKind != 'OPERATION_LOCK'\);/
+  );
   assert.match(locksBlock, /allow create,\s*update,\s*delete:\s*if\s*false;/);
 
   // 1c. pnap_national_inmate_index: leitura restrita a escopo da unidade + exclusão clínica de HEALTH_SPECIALIST

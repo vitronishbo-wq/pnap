@@ -1,5 +1,6 @@
 import type { Firestore } from 'firebase-admin/firestore';
 import type { AuditLogEvent, UserRole } from '../src/types/pnap';
+import { sanitizeTextForLog } from './logger';
 
 export interface AuditInput {
   userId: string;
@@ -26,7 +27,7 @@ export function createFirestoreAuditLogger(getDb: () => Firestore) {
       userScopeProvince: entry.userScopeProvince,
       action: entry.action,
       targetResource: entry.targetResource,
-      details: entry.details,
+      details: sanitizeTextForLog(entry.details, 500),
       ipAddress: entry.ipAddress,
       jurisdictionStatus: entry.jurisdictionStatus
     };

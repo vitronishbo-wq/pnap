@@ -11,10 +11,10 @@ concurrency:
 
 jobs:
   # ============================================================================
-  # ETAPA 1: Validação, Lint das Regras, Typecheck e Build (Frontend + Backend)
+  # ETAPA 1: Validação, Lint das Regras, Typecheck, Testes, Audit e Build
   # ============================================================================
   build-and-verify:
-    name: Validar Código e Regras
+    name: Validar Código, Testes e Regras
     runs-on: ubuntu-latest
 
     steps:
@@ -37,32 +37,86 @@ jobs:
       - name: 5. Auditar Regras de Segurança Firestore (ESLint)
         run: npx eslint firestore.rules
 
-      - name: 6. Verificar Tipagem (Typecheck)
-        run: bun run lint
+      - name: 6. Verificar Tipagem Estrita (tsc --noEmit)
+        run: npx tsc --noEmit
 
-      - name: 7. Build do Frontend PWA (dist/)
+      - name: 7. Executar Suíte Completa de Testes (bun test)
+        run: bun test
+
+      - name: 8. Auditar Vulnerabilidades de Dependências (bun audit)
+        run: bun audit
+
+      - name: 9. Garantir Modo de Avaliação Fail-Closed em Produção
+        env:
+          EVAL_MODE: ${{ vars.VITE_ENABLE_EVALUATION_MODE || 'false' }}
+          USE_EMU: ${{ vars.VITE_USE_FIREBASE_EMULATOR || 'false' }}
+        run: |
+          if [ "$EVAL_MODE" = "true" ]; then
+            echo "BLOQUEADO: VITE_ENABLE_EVALUATION_MODE não pode estar ativo em produção (main)."
+            exit 1
+          fi
+          if [ "$USE_EMU" = "true" ]; then
+            echo "BLOQUEADO: VITE_USE_FIREBASE_EMULATOR não pode estar ativo em produção (main)."
+            exit 1
+          fi
+
+      - name: 10. Build do Frontend PWA (dist/)
         run: bun run build
         env:
-          VITE_API_BASE_URL: https://pnap-api.onrender.com
-          VITE_ENABLE_EVALUATION_MODE: ${{ vars.VITE_ENABLE_EVALUATION_MODE || 'true' }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://pnap-api.onrender.com' }}
+          VITE_ENABLE_EVALUATION_MODE: ${{ vars.VITE_ENABLE_EVALUATION_MODE || 'false' }}
+          VITE_USE_FIREBASE_EMULATOR: 'false'
 
-      - name: 8. Build do Backend Express (server.js) para Render
+      - name: 11. Build do Backend Express (server.js) para Render
         run: |
           bun run build:render
           test -s server.js
 
-      - name: 9. Salvar artefatos compilados (dist) para o deploy
+      - name: 12. Salvar artefatos compilados (dist) para o deploy
         uses: actions/upload-artifact@v4
         with:
           name: build-dist
           path: dist/
 
   # ============================================================================
-  # ETAPA 2: Deploy do Frontend (Hosting Multi-Site) e Regras (Firestore)
+  # ETAPA 2: Bateria Real no Firebase Emulator (Rules, MVCC, Auth e 5 Índices)
+  # ============================================================================
+  emulator-verification:
+    name: Validar Firebase Emulator (MVCC, Rules e Índices)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: 2. Configurar Java 21 (JRE/JDK para Firebase Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: 3. Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 4. Configurar Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: 5. Instalar dependências (bun.lock)
+        run: bun install --frozen-lockfile
+
+      - name: 6. Executar Bateria Real no Firebase Emulator
+        run: bash scripts/run-firebase-emulator-tests.sh
+
+  # ============================================================================
+  # ETAPA 3: Deploy do Frontend (Hosting Multi-Site), Rules e Índices Firestore
   # ============================================================================
   deploy-firebase:
-    name: Deploy Firebase (Hosting + Rules)
-    needs: build-and-verify
+    name: Deploy Firebase (Hosting + Rules + Índices)
+    needs: [build-and-verify, emulator-verification]
     runs-on: ubuntu-latest
 
     steps:
@@ -80,21 +134,25 @@ jobs:
           name: build-dist
           path: dist/
 
-      - name: 4. Publicar Hosting (pnap-gov + pnap-angola + principal) e Regras Firestore
+      - name: 4. Publicar Hosting, Regras e Índices Firestore
         env:
           FIREBASE_SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
         run: |
+          if [ -z "$FIREBASE_SA" ]; then
+            echo "Erro: secret FIREBASE_SERVICE_ACCOUNT_JSON não configurado."
+            exit 1
+          fi
           trap 'rm -f service-account.json' EXIT
           printf '%s' "$FIREBASE_SA" > service-account.json
           export GOOGLE_APPLICATION_CREDENTIALS="$(pwd)/service-account.json"
-          npx -y firebase-tools deploy --only hosting:gov,hosting:angola,hosting:principal,firestore:rules --project gen-lang-client-0559607571 --non-interactive
+          npx -y firebase-tools deploy --only hosting:gov,hosting:angola,hosting:principal,firestore:rules,firestore:indexes --project gen-lang-client-0559607571 --non-interactive
 
   # ============================================================================
-  # ETAPA 3: Disparar Deploy do Backend Express no Render e Validar /health
+  # ETAPA 4: Disparar Deploy do Backend Express no Render e Validar /health
   # ============================================================================
   deploy-render:
     name: Deploy Backend no Render
-    needs: build-and-verify
+    needs: [build-and-verify, emulator-verification]
     runs-on: ubuntu-latest
 
     steps:
@@ -102,18 +160,23 @@ jobs:
         env:
           RENDER_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
         run: |
+          if [ -z "$RENDER_HOOK_URL" ]; then
+            echo "Erro: secret RENDER_DEPLOY_HOOK_URL não configurado."
+            exit 1
+          fi
           curl -fsS -X POST "$RENDER_HOOK_URL"
 
-      - name: 2. Verificar saúde do serviço (/health)
+      - name: 2. Verificar saúde do serviço (/health) e Admin SDK
         env:
           RENDER_HEALTH_URL: ${{ secrets.RENDER_HEALTHCHECK_URL || 'https://pnap-api.onrender.com/health' }}
         run: |
-          for attempt in $(seq 1 12); do
-            if curl -fsS "$RENDER_HEALTH_URL" | grep -q '"status":"ok"'; then
-              echo "Healthcheck /health OK na tentativa $attempt."
+          for attempt in $(seq 1 18); do
+            BODY="$(curl -fsS "$RENDER_HEALTH_URL" || true)"
+            if printf '%s' "$BODY" | grep -q '"status":"ok"' && printf '%s' "$BODY" | grep -q '"firebaseAdmin":true'; then
+              echo "Healthcheck /health OK (status=ok, firebaseAdmin=true) na tentativa $attempt."
               exit 0
             fi
-            echo "A aguardar arranque do backend ($attempt/12)..."
+            echo "A aguardar arranque saudável do backend ($attempt/18)..."
             sleep 10
           done
           echo "Falha no healthcheck /health após deploy no Render."

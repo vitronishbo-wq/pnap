@@ -143,6 +143,9 @@ import {
   MatriculaEnsinoFormacao,
   ModalidadeEnsinoFormacao,
   OfflineOperationSyncRecord,
+  OfflineQueueMigrationStatus,
+  OfflineSerializedMutationPayload,
+  OfflineSyncFailureKind,
   OfflineSyncStatus,
   OperationIdempotencyType,
   ParecerReabilitacao,
@@ -154,6 +157,26 @@ import {
   RehabilitationWorkspaceKpis,
   TipoEntidadeTrabalho
 } from '../types/pnap';
+import {
+  OFFLINE_QUEUE_STORAGE_PREFIX,
+  buildBlockedMigrationStatus,
+  buildNonPiiOfflineSummaryLabel,
+  buildOfflineQueueStorageKey,
+  classifyOfflineSyncError,
+  computeOfflineRetryDelayMs,
+  getBrowserLocalStorageAdapter,
+  minimizeOfflineMutationPayload,
+  sanitizeOfflineSyncSummaryLabel,
+  summarizeOfflineQueueForSessionGuard,
+  validateLegacyQueueMigrationPayload,
+  type ClassifiedOfflineSyncError,
+  type OfflineQueueStorageAdapter,
+  type OfflineQueueWarningSummary
+} from '../utils/offlineSyncPolicy';
+import {
+  createIndexedDbOfflineQueueAdapter,
+  type OfflineQueueAsyncStorageAdapter
+} from '../utils/offlineQueueIndexedDb';
 import {
   buildOperationalAgendaEvents,
   filterAndMaskEventsForRole,
@@ -200,6 +223,11 @@ import {
   validateWorkRegistrationPayload
 } from '../utils/rehabilitationWorkflow';
 import { isApiConfigured } from './apiClient';
+import {
+  isDevLabEnvironment,
+  isEvaluationModeEnabled,
+  isProductionRuntime
+} from '../utils/envGuard';
 
 function buildInlineInmateAvatar(fullName: string): string {
   const parts = fullName.trim().split(/\s+/);
@@ -581,12 +609,12 @@ export function computeStructureCapacities(establishment: EstablishmentProfile):
 class PnapStoreService {
   private establishments: Record<string, EstablishmentProfile[]> = {};
   private provinceStats: Record<string, ProvinceStatistics> = {};
-  private inmates: Inmate[] = [...INMATES_LOCAL_DB];
-  private admissions: AdmissionRecord[] = [...MOCK_ADMISSIONS];
-  private legalTransitions: LegalTransitionRecord[] = [...INITIAL_LEGAL_TRANSITIONS];
-  private physicalTransfers: TransferRecord[] = [...MOCK_TRANSFERS];
-  private releases: ReleaseRecord[] = [...MOCK_RELEASES];
-  private auditLogs: AuditLogEvent[] = [...MOCK_AUDIT_LOGS];
+  private inmates: Inmate[] = [];
+  private admissions: AdmissionRecord[] = [];
+  private legalTransitions: LegalTransitionRecord[] = [];
+  private physicalTransfers: TransferRecord[] = [];
+  private releases: ReleaseRecord[] = [];
+  private auditLogs: AuditLogEvent[] = [];
   private movements: MovementRecord[] = [];
   private externalConductions: ExternalConductionRecord[] = [];
   private agendaAcks: Record<string, OperationalEventAck> = {};
@@ -609,6 +637,9 @@ class PnapStoreService {
   private judicialCommunications: JudicialCommunicationRecord[] = [];
   private lcPrepWindowDays: number = DEFAULT_LC_OPERATIONAL_PREP_DAYS;
   private listeners: Array<() => void> = [];
+  private activeSessionUid: string | null = null;
+  private sandboxDemoModeActive = false;
+  private sessionClearedFailClosed = false;
   private offlineIdempotencyLocks = new Map<
     string,
     {
@@ -624,9 +655,542 @@ class PnapStoreService {
     }
   >();
   private offlineSyncLedger = new Map<string, OfflineOperationSyncRecord>();
+  private offlineQueueAsyncAdapter: OfflineQueueAsyncStorageAdapter | null =
+    createIndexedDbOfflineQueueAdapter();
+  private legacyQueueStorage: OfflineQueueStorageAdapter | null = getBrowserLocalStorageAdapter();
+  private persistedOfflineQueueUids = new Set<string>();
+  private hydratedOfflineUids = new Set<string>();
+  private hydratingPromisesByUid = new Map<string, Promise<OfflineQueueMigrationStatus | null>>();
+  private asyncWriteChainByUid = new Map<string, Promise<void>>();
+  private migrationStatusByUid = new Map<string, OfflineQueueMigrationStatus>();
 
   private buildOfflineLockKey(uid: string, operationId: string): string {
     return `${uid}::${operationId}`;
+  }
+
+  /**
+   * Configura o adaptador assíncrono primário (IndexedDB por omissão; adaptador em memória em testes).
+   */
+  setOfflineQueueAsyncAdapter(adapter: OfflineQueueAsyncStorageAdapter | null): void {
+    this.offlineQueueAsyncAdapter = adapter;
+    this.hydratedOfflineUids.clear();
+    this.hydratingPromisesByUid.clear();
+    this.migrationStatusByUid.clear();
+  }
+
+  getOfflineQueueAsyncAdapter(): OfflineQueueAsyncStorageAdapter | null {
+    return this.offlineQueueAsyncAdapter;
+  }
+
+  /**
+   * Configura exclusivamente o leitor/limpador da fila legada em localStorage para migração segura.
+   * Nunca escreve novas operações em localStorage.
+   */
+  setOfflineQueueStorageAdapter(adapter: OfflineQueueStorageAdapter | null): void {
+    this.legacyQueueStorage = adapter;
+    this.hydratedOfflineUids.clear();
+    this.hydratingPromisesByUid.clear();
+    this.migrationStatusByUid.clear();
+  }
+
+  private enqueuePersistenceWrite(uid: string, writer: () => Promise<void>): void {
+    const prev = this.asyncWriteChainByUid.get(uid) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(writer)
+      .catch(() => {
+        // Persistence errors do not crash foreground UI; hydration/migration tracks integrity
+      });
+    this.asyncWriteChainByUid.set(uid, next);
+  }
+
+  async flushOfflineQueuePersistence(uidOverride?: string): Promise<void> {
+    const uid = uidOverride?.trim();
+    if (uid) {
+      await (this.asyncWriteChainByUid.get(uid) ?? Promise.resolve());
+      return;
+    }
+    await Promise.all(Array.from(this.asyncWriteChainByUid.values()));
+  }
+
+  private buildMinimizedActionableRecordsForUid(uid: string): OfflineOperationSyncRecord[] {
+    const actionable: OfflineOperationSyncRecord[] = [];
+    for (const rec of this.offlineSyncLedger.values()) {
+      if (rec.uid !== uid) continue;
+      if (rec.syncStatus !== 'PENDING_SYNC' && rec.syncStatus !== 'SYNC_FAILED') continue;
+      actionable.push({
+        ...rec,
+        summaryLabel: sanitizeOfflineSyncSummaryLabel(rec.operationType, rec.summaryLabel),
+        ...(rec.requestPayload
+          ? { requestPayload: minimizeOfflineMutationPayload(rec.requestPayload) }
+          : {})
+      });
+    }
+    return actionable;
+  }
+
+  private persistOfflineQueueForUid(uid: string): void {
+    const normalized = uid?.trim();
+    if (!normalized) return;
+    this.persistedOfflineQueueUids.add(normalized);
+    const adapter = this.offlineQueueAsyncAdapter;
+    if (!adapter) return;
+
+    const toPersist = this.buildMinimizedActionableRecordsForUid(normalized);
+    this.enqueuePersistenceWrite(normalized, async () => {
+      if (toPersist.length === 0) {
+        await adapter.deleteUidQueue(normalized);
+      } else {
+        await adapter.setUidQueue(normalized, toPersist);
+      }
+    });
+  }
+
+  getOfflineQueueMigrationStatus(uidOverride?: string): OfflineQueueMigrationStatus | null {
+    const uid = uidOverride?.trim() || this.activeSessionUid;
+    if (!uid) return null;
+    return this.migrationStatusByUid.get(uid) || null;
+  }
+
+  isOfflineQueueMigrationBlocked(uidOverride?: string): boolean {
+    const status = this.getOfflineQueueMigrationStatus(uidOverride);
+    return status?.state === 'BLOCKED';
+  }
+
+  exportBlockedLegacyQueueJson(uidOverride?: string): string | null {
+    const uid = uidOverride?.trim() || this.activeSessionUid;
+    if (!uid || !this.legacyQueueStorage) return null;
+    const legacyKey = buildOfflineQueueStorageKey(uid);
+    const raw = this.legacyQueueStorage.getItem(legacyKey);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        return JSON.stringify({ legacyKey, rawCorrupt: true, exportedAt: new Date().toISOString() }, null, 2);
+      }
+      const minimized = parsed.map((entry) => {
+        if (typeof entry !== 'object' || entry === null) return entry;
+        const rec = entry as OfflineOperationSyncRecord;
+        return {
+          ...rec,
+          summaryLabel: sanitizeOfflineSyncSummaryLabel(rec.operationType, rec.summaryLabel),
+          ...(rec.requestPayload
+            ? { requestPayload: minimizeOfflineMutationPayload(rec.requestPayload) }
+            : {})
+        };
+      });
+      return JSON.stringify(minimized, null, 2);
+    } catch {
+      return JSON.stringify({ legacyKey, rawCorrupt: true, exportedAt: new Date().toISOString() }, null, 2);
+    }
+  }
+
+  acknowledgeBackupAndReleaseLegacyQueue(uidOverride?: string, confirmed = false): boolean {
+    if (!confirmed) return false;
+    const uid = uidOverride?.trim() || this.activeSessionUid;
+    if (!uid || !this.legacyQueueStorage) return false;
+    const legacyKey = buildOfflineQueueStorageKey(uid);
+    try {
+      this.legacyQueueStorage.removeItem(legacyKey);
+      this.migrationStatusByUid.set(uid, {
+        uid,
+        state: 'MIGRATED',
+        updatedAt: new Date().toISOString()
+      });
+      this.hydratedOfflineUids.add(uid);
+      this.notify();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async retryLegacyQueueMigration(uidOverride?: string): Promise<OfflineQueueMigrationStatus | null> {
+    const uid = uidOverride?.trim() || this.activeSessionUid;
+    if (!uid) return null;
+    this.hydratedOfflineUids.delete(uid);
+    this.hydratingPromisesByUid.delete(uid);
+    this.migrationStatusByUid.delete(uid);
+    return this.ensureOfflineQueueHydrated(uid);
+  }
+
+  async ensureOfflineQueueHydrated(uidOverride?: string): Promise<OfflineQueueMigrationStatus | null> {
+    const normalized = uidOverride?.trim() || this.activeSessionUid;
+    if (!normalized) return null;
+
+    if (this.hydratedOfflineUids.has(normalized)) {
+      return this.migrationStatusByUid.get(normalized) || null;
+    }
+
+    const inflight = this.hydratingPromisesByUid.get(normalized);
+    if (inflight) {
+      return inflight;
+    }
+
+    const promise = (async (): Promise<OfflineQueueMigrationStatus | null> => {
+      this.persistedOfflineQueueUids.add(normalized);
+      const adapter = this.offlineQueueAsyncAdapter;
+      const legacyKey = buildOfflineQueueStorageKey(normalized);
+      let legacyRaw: string | null = null;
+      try {
+        legacyRaw = this.legacyQueueStorage?.getItem(legacyKey) ?? null;
+      } catch {
+        legacyRaw = null;
+      }
+
+      if (!adapter) {
+        if (legacyRaw) {
+          const blocked = buildBlockedMigrationStatus({
+            uid: normalized,
+            code: 'INDEXEDDB_UNAVAILABLE',
+            message:
+              'O armazenamento IndexedDB está indisponível neste navegador, impedindo a migração segura da fila legada em localStorage.',
+            legacyKey
+          });
+          this.migrationStatusByUid.set(normalized, blocked);
+          this.notify();
+          return blocked;
+        }
+        this.hydratedOfflineUids.add(normalized);
+        return null;
+      }
+
+      let idbRecords: OfflineOperationSyncRecord[] = [];
+      try {
+        const stored = await adapter.getUidQueue(normalized);
+        if (Array.isArray(stored)) {
+          for (const item of stored) {
+            if (
+              typeof item === 'object' &&
+              item !== null &&
+              typeof item.operationId === 'string' &&
+              item.uid === normalized &&
+              (item.syncStatus === 'PENDING_SYNC' || item.syncStatus === 'SYNC_FAILED')
+            ) {
+              const sanitizedRec: OfflineOperationSyncRecord = {
+                ...item,
+                summaryLabel: sanitizeOfflineSyncSummaryLabel(
+                  item.operationType,
+                  item.summaryLabel
+                ),
+                ...(item.requestPayload
+                  ? { requestPayload: minimizeOfflineMutationPayload(item.requestPayload) }
+                  : {})
+              };
+              idbRecords.push(sanitizedRec);
+              const ledgerKey = this.buildOfflineLockKey(normalized, sanitizedRec.operationId);
+              if (!this.offlineSyncLedger.has(ledgerKey)) {
+                this.offlineSyncLedger.set(ledgerKey, sanitizedRec);
+              }
+            }
+          }
+        }
+      } catch (readErr) {
+        const blocked = buildBlockedMigrationStatus({
+          uid: normalized,
+          code: 'INDEXEDDB_READ_FAILED',
+          message:
+            readErr instanceof Error && readErr.message
+              ? `Falha ao ler a fila offline no IndexedDB (${readErr.message}).`
+              : 'Falha ao ler a fila offline no IndexedDB.',
+          legacyKey
+        });
+        this.migrationStatusByUid.set(normalized, blocked);
+        this.notify();
+        return blocked;
+      }
+
+      if (legacyRaw) {
+        const validation = validateLegacyQueueMigrationPayload(normalized, legacyRaw);
+        if (!validation.ok) {
+          const blocked = buildBlockedMigrationStatus({
+            uid: normalized,
+            code: validation.code,
+            message: validation.message,
+            legacyKey,
+            blockedOperationIds: validation.blockedOperationIds
+          });
+          this.migrationStatusByUid.set(normalized, blocked);
+          this.notify();
+          return blocked;
+        }
+
+        if (validation.actionableRecords.length > 0) {
+          for (const rec of validation.actionableRecords) {
+            const key = this.buildOfflineLockKey(normalized, rec.operationId);
+            if (!this.offlineSyncLedger.has(key)) {
+              this.offlineSyncLedger.set(key, rec);
+            }
+          }
+          const merged = this.buildMinimizedActionableRecordsForUid(normalized);
+          try {
+            await adapter.setUidQueue(normalized, merged);
+            const verifiedReadback = await adapter.getUidQueue(normalized);
+            const verifiedIds = new Set(
+              Array.isArray(verifiedReadback)
+                ? verifiedReadback.map((r) => r.operationId)
+                : []
+            );
+            const missingOpIds = validation.actionableRecords
+              .map((r) => r.operationId)
+              .filter((opId) => !verifiedIds.has(opId));
+            if (missingOpIds.length > 0) {
+              throw new Error(
+                `MIGRATION_VERIFICATION_MISSING_OPS:${missingOpIds.join(',')}`
+              );
+            }
+          } catch (migErr) {
+            const blocked = buildBlockedMigrationStatus({
+              uid: normalized,
+              code: 'INDEXEDDB_MIGRATION_FAILED',
+              message:
+                migErr instanceof Error && migErr.message
+                  ? `A migração para IndexedDB não pôde ser verificada (${migErr.message}). Os registos legados foram preservados sem apagamento.`
+                  : 'A migração para IndexedDB não pôde ser verificada. Os registos legados foram preservados sem apagamento.',
+              legacyKey,
+              legacyItemCount: validation.actionableRecords.length,
+              blockedOperationIds: validation.actionableRecords.map((r) => r.operationId)
+            });
+            this.migrationStatusByUid.set(normalized, blocked);
+            this.notify();
+            return blocked;
+          }
+        }
+
+        // Remoção da chave legada em localStorage ocorre apenas após escrita + verificação bem-sucedida em IndexedDB
+        try {
+          this.legacyQueueStorage?.removeItem(legacyKey);
+        } catch {
+          // Ignore remove failure after verified IndexedDB persistence
+        }
+        const migratedStatus: OfflineQueueMigrationStatus = {
+          uid: normalized,
+          state: 'MIGRATED',
+          legacyKey,
+          legacyItemCount: validation.actionableRecords.length,
+          updatedAt: new Date().toISOString()
+        };
+        this.migrationStatusByUid.set(normalized, migratedStatus);
+        this.hydratedOfflineUids.add(normalized);
+        this.notify();
+        return migratedStatus;
+      }
+
+      if (idbRecords.length > 0) {
+        this.notify();
+      }
+      this.hydratedOfflineUids.add(normalized);
+      return this.migrationStatusByUid.get(normalized) || null;
+    })().finally(() => {
+      this.hydratingPromisesByUid.delete(normalized);
+    });
+
+    this.hydratingPromisesByUid.set(normalized, promise);
+    return promise;
+  }
+
+  private clearAllPersistedOfflineQueues(): void {
+    const uidsToClear = new Set<string>(this.persistedOfflineQueueUids);
+    if (this.activeSessionUid) uidsToClear.add(this.activeSessionUid);
+
+    if (this.offlineQueueAsyncAdapter) {
+      for (const uid of uidsToClear) {
+        const adapter = this.offlineQueueAsyncAdapter;
+        this.enqueuePersistenceWrite(uid, async () => {
+          await adapter.deleteUidQueue(uid);
+        });
+      }
+    }
+
+    if (this.legacyQueueStorage) {
+      for (const uid of uidsToClear) {
+        try {
+          this.legacyQueueStorage.removeItem(buildOfflineQueueStorageKey(uid));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.persistedOfflineQueueUids.clear();
+    this.hydratedOfflineUids.clear();
+    this.migrationStatusByUid.clear();
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const keysToRemove: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i += 1) {
+          const k = window.localStorage.key(i);
+          if (k && k.startsWith(OFFLINE_QUEUE_STORAGE_PREFIX)) {
+            keysToRemove.push(k);
+          }
+        }
+        keysToRemove.forEach((k) => window.localStorage.removeItem(k));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private shouldAllowMockSeed(): boolean {
+    if (this.sandboxDemoModeActive) {
+      return isDevLabEnvironment() || isEvaluationModeEnabled();
+    }
+    return !isProductionRuntime() && !isApiConfigured() && !this.sessionClearedFailClosed;
+  }
+
+  setActiveSessionUid(uid: string | null): void {
+    const normalized = typeof uid === 'string' && uid.trim() ? uid.trim() : null;
+    this.activeSessionUid = normalized;
+    this.sessionClearedFailClosed = normalized === null;
+    if (normalized) {
+      void this.ensureOfflineQueueHydrated(normalized);
+      this.notify();
+    }
+  }
+
+  getActiveSessionUid(): string | null {
+    return this.activeSessionUid;
+  }
+
+  clearOfflineQueueForUid(uid: string): void {
+    const normalized = uid?.trim();
+    if (!normalized) return;
+    for (const [key, rec] of this.offlineSyncLedger.entries()) {
+      if (rec.uid === normalized || key.startsWith(`${normalized}::`)) {
+        this.offlineSyncLedger.delete(key);
+      }
+    }
+    for (const [key, lock] of this.offlineIdempotencyLocks.entries()) {
+      if (lock.uid === normalized || key.startsWith(`${normalized}::`)) {
+        this.offlineIdempotencyLocks.delete(key);
+      }
+    }
+    this.hydratedOfflineUids.delete(normalized);
+    this.migrationStatusByUid.delete(normalized);
+    if (this.offlineQueueAsyncAdapter) {
+      const adapter = this.offlineQueueAsyncAdapter;
+      this.enqueuePersistenceWrite(normalized, async () => {
+        await adapter.deleteUidQueue(normalized);
+      });
+    }
+    if (this.legacyQueueStorage) {
+      try {
+        this.legacyQueueStorage.removeItem(buildOfflineQueueStorageKey(normalized));
+      } catch {
+        // ignore
+      }
+    }
+    this.notify();
+  }
+
+  resetSessionState(options?: {
+    clearOfflineQueues?: boolean;
+    clearOfflineQueueForUid?: string;
+  }): void {
+    this.establishments = {};
+    this.provinceStats = {};
+    this.inmates = [];
+    this.admissions = [];
+    this.legalTransitions = [];
+    this.physicalTransfers = [];
+    this.releases = [];
+    this.auditLogs = [];
+    this.movements = [];
+    this.externalConductions = [];
+    this.agendaAcks = {};
+    this.disciplinaryCases = [];
+    this.isolationHealthTasks = [];
+    this.judicialProcessesByInmate = {};
+    this.healthRecordsByInmate = {};
+    this.healthTriages = [];
+    this.healthConsultations = [];
+    this.healthPrescriptions = [];
+    this.healthExitRequests = [];
+    this.workFitnessEvaluations = [];
+    this.priorityFollowUps = [];
+    this.sanitaryInspectionsCache = [];
+    this.healthClinicalSummaries = [];
+    this.rehabPlans = [];
+    this.rehabEducations = [];
+    this.rehabWorks = [];
+    this.rehabOpinions = [];
+    this.judicialCommunications = [];
+    this.sandboxDemoModeActive = false;
+    this.activeSessionUid = null;
+    this.sessionClearedFailClosed = true;
+
+    if (options?.clearOfflineQueues) {
+      this.offlineSyncLedger.clear();
+      this.offlineIdempotencyLocks.clear();
+      this.clearAllPersistedOfflineQueues();
+    } else if (options?.clearOfflineQueueForUid) {
+      this.clearOfflineQueueForUid(options.clearOfflineQueueForUid);
+      return;
+    } else {
+      // Ao terminar sessão, bloquear ou trocar de utilizador: se existir armazenamento IndexedDB ativo,
+      // limpa o ledger em memória (rehidratará do IndexedDB por UID). Sem adaptador assíncrono (testes síncronos),
+      // mantém o ledger isolado por UID sem expor a outros utilizadores.
+      if (this.offlineQueueAsyncAdapter) {
+        this.offlineSyncLedger.clear();
+      }
+      this.offlineIdempotencyLocks.clear();
+      this.hydratedOfflineUids.clear();
+      this.hydratingPromisesByUid.clear();
+      this.migrationStatusByUid.clear();
+    }
+    this.notify();
+  }
+
+  restoreLocalTestDemoSeed(): void {
+    if (isProductionRuntime() || isApiConfigured()) {
+      return;
+    }
+    this.sandboxDemoModeActive = false;
+    this.sessionClearedFailClosed = false;
+    this.seedDemoData();
+    this.notify();
+  }
+
+  enterSandboxDemoMode(uid?: string): void {
+    if (!isDevLabEnvironment() && !isEvaluationModeEnabled()) {
+      return;
+    }
+    this.resetSessionState({ clearOfflineQueues: false });
+    this.sandboxDemoModeActive = true;
+    this.sessionClearedFailClosed = false;
+    if (uid?.trim()) {
+      this.activeSessionUid = uid.trim();
+      void this.ensureOfflineQueueHydrated(uid.trim());
+    }
+    this.seedDemoData();
+    this.notify();
+  }
+
+  private resolveOfflineSyncTargetKey(
+    operationId: string,
+    uidOverride?: string
+  ): { uid: string | null; key: string | null } {
+    const explicitUid =
+      typeof uidOverride === 'string' && uidOverride.trim() ? uidOverride.trim() : null;
+    const effectiveUid = explicitUid ?? this.activeSessionUid;
+    if (effectiveUid) {
+      return {
+        uid: effectiveUid,
+        key: this.buildOfflineLockKey(effectiveUid, operationId)
+      };
+    }
+    if (isProductionRuntime() || isApiConfigured() || this.sessionClearedFailClosed) {
+      return { uid: null, key: null };
+    }
+    const matchingKeys: Array<{ key: string; uid: string }> = [];
+    for (const [key, rec] of this.offlineSyncLedger.entries()) {
+      if (rec.operationId === operationId) {
+        matchingKeys.push({ key, uid: rec.uid });
+      }
+    }
+    if (matchingKeys.length === 1) {
+      return { uid: matchingKeys[0].uid, key: matchingKeys[0].key };
+    }
+    return { uid: null, key: null };
   }
 
   private recordOfflinePendingSync(params: {
@@ -636,51 +1200,309 @@ class PnapStoreService {
     targetId?: string;
     admissionId?: string;
     inmateId?: string;
+    pendencyId?: string;
     payloadHash?: string;
+    summaryLabel?: string;
+    requestPayload?: OfflineSerializedMutationPayload;
+    failureKind?: OfflineSyncFailureKind;
+    httpStatus?: number;
+    errorCode?: string;
+    lastError?: string;
+    nextRetryAt?: string;
+    lastAttemptAt?: string;
+    attempts?: number;
   }): void {
-    if (!params.operationId) return;
+    if (!params.operationId || !params.uid) return;
     const nowIso = new Date().toISOString();
-    const prev = this.offlineSyncLedger.get(params.operationId);
-    this.offlineSyncLedger.set(params.operationId, {
+    const ledgerKey = this.buildOfflineLockKey(params.uid, params.operationId);
+    const prev = this.offlineSyncLedger.get(ledgerKey);
+    const rawPayload = params.requestPayload || prev?.requestPayload;
+    const minimizedPayload = rawPayload ? minimizeOfflineMutationPayload(rawPayload) : undefined;
+    const nextRecord: OfflineOperationSyncRecord = {
       operationId: params.operationId,
       operationType: params.operationType,
       uid: params.uid,
-      targetId: params.targetId || '',
-      ...(params.admissionId ? { admissionId: params.admissionId } : {}),
-      ...(params.inmateId ? { inmateId: params.inmateId } : {}),
-      ...(params.payloadHash ? { payloadHash: params.payloadHash } : {}),
+      targetId: params.targetId || prev?.targetId || '',
+      ...(params.admissionId || prev?.admissionId
+        ? { admissionId: params.admissionId || prev?.admissionId }
+        : {}),
+      ...(params.inmateId || prev?.inmateId
+        ? { inmateId: params.inmateId || prev?.inmateId }
+        : {}),
+      ...(params.pendencyId || prev?.pendencyId
+        ? { pendencyId: params.pendencyId || prev?.pendencyId }
+        : {}),
+      ...(params.payloadHash || prev?.payloadHash
+        ? { payloadHash: params.payloadHash || prev?.payloadHash }
+        : {}),
+      summaryLabel: sanitizeOfflineSyncSummaryLabel(
+        params.operationType,
+        params.summaryLabel || prev?.summaryLabel
+      ),
+      ...(minimizedPayload ? { requestPayload: minimizedPayload } : {}),
+      ...(params.failureKind ? { failureKind: params.failureKind } : {}),
+      ...(params.httpStatus !== undefined ? { httpStatus: params.httpStatus } : {}),
+      ...(params.errorCode ? { errorCode: params.errorCode } : {}),
+      ...(params.lastError ? { lastError: params.lastError } : {}),
+      ...(params.nextRetryAt ? { nextRetryAt: params.nextRetryAt } : {}),
+      ...(params.lastAttemptAt ? { lastAttemptAt: params.lastAttemptAt } : {}),
       syncStatus: 'PENDING_SYNC',
-      attempts: (prev?.attempts || 0) + 1,
+      attempts: params.attempts ?? (prev?.attempts || 0) + 1,
+      createdAt: prev?.createdAt || nowIso,
+      updatedAt: nowIso
+    };
+    this.offlineSyncLedger.set(ledgerKey, nextRecord);
+    this.persistOfflineQueueForUid(params.uid);
+  }
+
+  enqueueOfflineMutation(params: {
+    uid?: string;
+    operationId: string;
+    operationType: OperationIdempotencyType;
+    targetId?: string;
+    admissionId?: string;
+    inmateId?: string;
+    pendencyId?: string;
+    payloadHash?: string;
+    summaryLabel?: string;
+    requestPayload: OfflineSerializedMutationPayload;
+  }): OfflineOperationSyncRecord | null {
+    const uid = params.uid?.trim() || this.activeSessionUid;
+    if (!uid || !params.operationId) return null;
+    this.recordOfflinePendingSync({
+      operationId: params.operationId,
+      operationType: params.operationType,
+      uid,
+      targetId: params.targetId,
+      admissionId: params.admissionId,
+      inmateId: params.inmateId,
+      pendencyId: params.pendencyId,
+      payloadHash: params.payloadHash,
+      summaryLabel: params.summaryLabel,
+      requestPayload: params.requestPayload,
+      attempts: 0
+    });
+    const rec = this.offlineSyncLedger.get(this.buildOfflineLockKey(uid, params.operationId)) || null;
+    this.notify();
+    return rec;
+  }
+
+  recordApiMutationOutcomeFailure(params: {
+    uid?: string;
+    operationId: string;
+    operationType: OperationIdempotencyType;
+    targetId?: string;
+    admissionId?: string;
+    inmateId?: string;
+    pendencyId?: string;
+    payloadHash?: string;
+    summaryLabel?: string;
+    requestPayload?: OfflineSerializedMutationPayload;
+    error: unknown;
+    nowMs?: number;
+  }): ClassifiedOfflineSyncError {
+    const classified = classifyOfflineSyncError(params.error);
+    const uid = params.uid?.trim() || this.activeSessionUid;
+    if (!uid || !params.operationId) return classified;
+
+    const nowMs = params.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const key = this.buildOfflineLockKey(uid, params.operationId);
+    const prev = this.offlineSyncLedger.get(key);
+    const nextAttempts = (prev?.attempts || 0) + (classified.kind === 'AUTH_PAUSED' ? 0 : 1);
+    const rawPayload = params.requestPayload || prev?.requestPayload;
+    const minimizedPayload = rawPayload ? minimizeOfflineMutationPayload(rawPayload) : undefined;
+
+    if (classified.kind === 'AUTH_PAUSED') {
+      this.offlineSyncLedger.set(key, {
+        operationId: params.operationId,
+        operationType: params.operationType,
+        uid,
+        targetId: params.targetId || prev?.targetId || '',
+        ...(params.admissionId || prev?.admissionId
+          ? { admissionId: params.admissionId || prev?.admissionId }
+          : {}),
+        ...(params.inmateId || prev?.inmateId
+          ? { inmateId: params.inmateId || prev?.inmateId }
+          : {}),
+        ...(params.pendencyId || prev?.pendencyId
+          ? { pendencyId: params.pendencyId || prev?.pendencyId }
+          : {}),
+        ...(params.payloadHash || prev?.payloadHash
+          ? { payloadHash: params.payloadHash || prev?.payloadHash }
+          : {}),
+        summaryLabel: sanitizeOfflineSyncSummaryLabel(
+          params.operationType,
+          params.summaryLabel || prev?.summaryLabel
+        ),
+        ...(minimizedPayload ? { requestPayload: minimizedPayload } : {}),
+        syncStatus: 'PENDING_SYNC',
+        failureKind: 'AUTH_PAUSED',
+        httpStatus: classified.httpStatus,
+        errorCode: classified.errorCode,
+        lastError: classified.message,
+        lastAttemptAt: nowIso,
+        nextRetryAt: undefined,
+        attempts: prev?.attempts || 0,
+        createdAt: prev?.createdAt || nowIso,
+        updatedAt: nowIso
+      });
+      this.persistOfflineQueueForUid(uid);
+      this.notify();
+      return classified;
+    }
+
+    if (classified.kind === 'TRANSIENT') {
+      const delayMs = computeOfflineRetryDelayMs(nextAttempts);
+      const nextRetryAt = new Date(nowMs + delayMs).toISOString();
+      this.offlineSyncLedger.set(key, {
+        operationId: params.operationId,
+        operationType: params.operationType,
+        uid,
+        targetId: params.targetId || prev?.targetId || '',
+        ...(params.admissionId || prev?.admissionId
+          ? { admissionId: params.admissionId || prev?.admissionId }
+          : {}),
+        ...(params.inmateId || prev?.inmateId
+          ? { inmateId: params.inmateId || prev?.inmateId }
+          : {}),
+        ...(params.pendencyId || prev?.pendencyId
+          ? { pendencyId: params.pendencyId || prev?.pendencyId }
+          : {}),
+        ...(params.payloadHash || prev?.payloadHash
+          ? { payloadHash: params.payloadHash || prev?.payloadHash }
+          : {}),
+        summaryLabel: sanitizeOfflineSyncSummaryLabel(
+          params.operationType,
+          params.summaryLabel || prev?.summaryLabel
+        ),
+        ...(minimizedPayload ? { requestPayload: minimizedPayload } : {}),
+        syncStatus: 'PENDING_SYNC',
+        failureKind: 'TRANSIENT',
+        ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {}),
+        errorCode: classified.errorCode,
+        lastError: classified.message,
+        lastAttemptAt: nowIso,
+        nextRetryAt,
+        attempts: nextAttempts,
+        createdAt: prev?.createdAt || nowIso,
+        updatedAt: nowIso
+      });
+      this.persistOfflineQueueForUid(uid);
+      this.notify();
+      return classified;
+    }
+
+    // DEFINITIVE rejection (400, 403, 404, 409, 422, invalid confirmation, etc.)
+    this.offlineSyncLedger.set(key, {
+      operationId: params.operationId,
+      operationType: params.operationType,
+      uid,
+      targetId: params.targetId || prev?.targetId || '',
+      ...(params.admissionId || prev?.admissionId
+        ? { admissionId: params.admissionId || prev?.admissionId }
+        : {}),
+      ...(params.inmateId || prev?.inmateId
+        ? { inmateId: params.inmateId || prev?.inmateId }
+        : {}),
+      ...(params.pendencyId || prev?.pendencyId
+        ? { pendencyId: params.pendencyId || prev?.pendencyId }
+        : {}),
+      ...(params.payloadHash || prev?.payloadHash
+        ? { payloadHash: params.payloadHash || prev?.payloadHash }
+        : {}),
+      summaryLabel: sanitizeOfflineSyncSummaryLabel(
+        params.operationType,
+        params.summaryLabel || prev?.summaryLabel
+      ),
+      ...(minimizedPayload ? { requestPayload: minimizedPayload } : {}),
+      syncStatus: 'SYNC_FAILED',
+      failureKind: 'DEFINITIVE',
+      ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {}),
+      errorCode: classified.errorCode,
+      lastError: classified.message,
+      lastAttemptAt: nowIso,
+      nextRetryAt: undefined,
+      attempts: nextAttempts,
       createdAt: prev?.createdAt || nowIso,
       updatedAt: nowIso
     });
+    const admIdx = this.admissions.findIndex(
+      (a) => a.operationId === params.operationId || a.lastOperationId === params.operationId
+    );
+    if (admIdx >= 0) {
+      this.admissions[admIdx] = {
+        ...this.admissions[admIdx],
+        syncStatus: 'SYNC_FAILED',
+        syncError: classified.message
+      };
+    }
+    this.persistOfflineQueueForUid(uid);
+    this.notify();
+    return classified;
   }
 
-  getOfflineSyncStatus(operationId: string): OfflineSyncStatus | undefined {
-    return this.offlineSyncLedger.get(operationId)?.syncStatus;
+  getOfflineSyncStatus(operationId: string, uidOverride?: string): OfflineSyncStatus | undefined {
+    const target = this.resolveOfflineSyncTargetKey(operationId, uidOverride);
+    if (target.key) {
+      const queuedStatus = this.offlineSyncLedger.get(target.key)?.syncStatus;
+      if (queuedStatus) return queuedStatus;
+    }
+    if (
+      target.uid ||
+      (!isProductionRuntime() &&
+        !isApiConfigured() &&
+        !this.sessionClearedFailClosed &&
+        !this.activeSessionUid)
+    ) {
+      const syncedAdm = this.admissions.find(
+        (a) =>
+          a.syncStatus === 'SYNCED' &&
+          (a.operationId === operationId || a.lastOperationId === operationId)
+      );
+      if (syncedAdm) return 'SYNCED';
+    }
+    return undefined;
   }
 
-  getOfflineSyncRecords(): OfflineOperationSyncRecord[] {
-    return Array.from(this.offlineSyncLedger.values());
+  getOfflineSyncRecords(uidOverride?: string): OfflineOperationSyncRecord[] {
+    const effectiveUid =
+      typeof uidOverride === 'string' && uidOverride.trim()
+        ? uidOverride.trim()
+        : this.activeSessionUid;
+    if (!effectiveUid) {
+      return [];
+    }
+    return Array.from(this.offlineSyncLedger.values())
+      .filter((rec) => rec.uid === effectiveUid)
+      .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+  }
+
+  getActionableOfflineSyncRecords(uidOverride?: string): OfflineOperationSyncRecord[] {
+    return this.getOfflineSyncRecords(uidOverride).filter(
+      (rec) => rec.syncStatus === 'PENDING_SYNC' || rec.syncStatus === 'SYNC_FAILED'
+    );
+  }
+
+  getOfflineQueueWarningSummary(uidOverride?: string): OfflineQueueWarningSummary {
+    return summarizeOfflineQueueForSessionGuard(this.getOfflineSyncRecords(uidOverride));
   }
 
   markOfflineOperationSynced(
     operationId: string,
-    target?: { admissionId?: string; inmateId?: string }
+    target?: { admissionId?: string; inmateId?: string },
+    uidOverride?: string
   ): void {
     if (!operationId) return;
-    const nowIso = new Date().toISOString();
-    const prev = this.offlineSyncLedger.get(operationId);
-    if (prev) {
-      this.offlineSyncLedger.set(operationId, {
-        ...prev,
-        syncStatus: 'SYNCED',
-        ...(target?.admissionId ? { admissionId: target.admissionId } : {}),
-        ...(target?.inmateId ? { inmateId: target.inmateId } : {}),
-        lastError: undefined,
-        updatedAt: nowIso
-      });
-    }
+    const resolved = this.resolveOfflineSyncTargetKey(operationId, uidOverride);
+    if (!resolved.key || !resolved.uid) return;
+    const prev = this.offlineSyncLedger.get(resolved.key);
+
+    // Elimina completamente o payload local e o registo da fila após confirmação inequívoca (sem histórico local desnecessário)
+    this.offlineSyncLedger.delete(resolved.key);
+    this.offlineIdempotencyLocks.delete(resolved.key);
+    this.persistOfflineQueueForUid(resolved.uid);
+
     const targetAdmId = target?.admissionId || prev?.admissionId;
     if (targetAdmId) {
       const admIdx = this.admissions.findIndex((a) => a.admissionId === targetAdmId);
@@ -696,31 +1518,51 @@ class PnapStoreService {
     this.notify();
   }
 
-  markOfflineOperationSyncFailed(operationId: string, errorMessage: string): void {
+  markOfflineOperationSyncFailed(
+    operationId: string,
+    errorMessage: string,
+    uidOverride?: string
+  ): void {
     if (!operationId) return;
+    const effectiveUid =
+      (typeof uidOverride === 'string' && uidOverride.trim() ? uidOverride.trim() : null) ??
+      this.activeSessionUid;
+    const resolved = this.resolveOfflineSyncTargetKey(operationId, uidOverride);
+    const targetKey =
+      resolved.key || (effectiveUid ? this.buildOfflineLockKey(effectiveUid, operationId) : null);
+    const targetUid = resolved.uid || effectiveUid;
+    if (!targetKey || !targetUid) return;
+
     const nowIso = new Date().toISOString();
-    const prev = this.offlineSyncLedger.get(operationId);
+    const prev = this.offlineSyncLedger.get(targetKey);
     if (prev) {
-      this.offlineSyncLedger.set(operationId, {
+      this.offlineSyncLedger.set(targetKey, {
         ...prev,
         syncStatus: 'SYNC_FAILED',
+        failureKind: 'DEFINITIVE',
         attempts: prev.attempts + 1,
         lastError: errorMessage,
+        lastAttemptAt: nowIso,
+        nextRetryAt: undefined,
         updatedAt: nowIso
       });
     } else {
-      this.offlineSyncLedger.set(operationId, {
+      this.offlineSyncLedger.set(targetKey, {
         operationId,
         operationType: 'ADMIT_INMATE',
-        uid: '',
+        uid: targetUid,
         targetId: '',
+        summaryLabel: buildNonPiiOfflineSummaryLabel('ADMIT_INMATE'),
         syncStatus: 'SYNC_FAILED',
+        failureKind: 'DEFINITIVE',
         attempts: 1,
         lastError: errorMessage,
+        lastAttemptAt: nowIso,
         createdAt: nowIso,
         updatedAt: nowIso
       });
     }
+    this.persistOfflineQueueForUid(targetUid);
     const admIdx = this.admissions.findIndex(
       (a) => a.operationId === operationId || a.lastOperationId === operationId
     );
@@ -732,6 +1574,70 @@ class PnapStoreService {
       };
     }
     this.notify();
+  }
+
+  prepareOfflineOperationForManualRetry(
+    operationId: string,
+    options?: { regenerateOperationId?: boolean; conflictReviewConfirmed?: boolean },
+    uidOverride?: string
+  ): OfflineOperationSyncRecord | null {
+    if (!operationId) return null;
+    const resolved = this.resolveOfflineSyncTargetKey(operationId, uidOverride);
+    if (!resolved.key || !resolved.uid) return null;
+    const prev = this.offlineSyncLedger.get(resolved.key);
+    if (!prev || !prev.requestPayload) return null;
+
+    if (options?.regenerateOperationId && options?.conflictReviewConfirmed !== true) {
+      // Fail-closed: exige revisão explícita do conflito e segunda confirmação antes de gerar novo operationId
+      return null;
+    }
+
+    const nowIso = new Date().toISOString();
+    const nextOpId = options?.regenerateOperationId
+      ? `${prev.operationId.slice(0, 24)}-r${Date.now().toString(36)}`
+      : prev.operationId;
+    const updatedBody: Record<string, unknown> = {
+      ...prev.requestPayload.body,
+      operationId: nextOpId
+    };
+    const nextPayload = minimizeOfflineMutationPayload({
+      ...prev.requestPayload,
+      body: updatedBody
+    });
+
+    if (nextOpId !== prev.operationId) {
+      this.offlineSyncLedger.delete(resolved.key);
+      this.offlineIdempotencyLocks.delete(resolved.key);
+    }
+
+    const nextKey = this.buildOfflineLockKey(resolved.uid, nextOpId);
+    const nextRecord: OfflineOperationSyncRecord = {
+      ...prev,
+      operationId: nextOpId,
+      requestPayload: nextPayload,
+      syncStatus: 'PENDING_SYNC',
+      failureKind: undefined,
+      httpStatus: undefined,
+      errorCode: undefined,
+      lastError: undefined,
+      nextRetryAt: undefined,
+      updatedAt: nowIso
+    };
+    this.offlineSyncLedger.set(nextKey, nextRecord);
+    this.persistOfflineQueueForUid(resolved.uid);
+    this.notify();
+    return nextRecord;
+  }
+
+  discardOfflineOperation(operationId: string, uidOverride?: string): boolean {
+    if (!operationId) return false;
+    const resolved = this.resolveOfflineSyncTargetKey(operationId, uidOverride);
+    if (!resolved.key || !resolved.uid) return false;
+    const existed = this.offlineSyncLedger.delete(resolved.key);
+    this.offlineIdempotencyLocks.delete(resolved.key);
+    this.persistOfflineQueueForUid(resolved.uid);
+    this.notify();
+    return existed;
   }
 
   private resolveCustody(inmate: Inmate): CustodyState {
@@ -1113,6 +2019,27 @@ class PnapStoreService {
   }
 
   constructor() {
+    if (!isProductionRuntime() && !isApiConfigured()) {
+      this.seedDemoData();
+    }
+  }
+
+  private seedDemoData() {
+    this.inmates = [...INMATES_LOCAL_DB];
+    this.admissions = [...MOCK_ADMISSIONS];
+    this.legalTransitions = [...INITIAL_LEGAL_TRANSITIONS];
+    this.physicalTransfers = [...MOCK_TRANSFERS];
+    this.releases = [...MOCK_RELEASES];
+    this.auditLogs = [...MOCK_AUDIT_LOGS];
+    this.externalConductions = [];
+    this.healthTriages = [];
+    this.healthConsultations = [];
+    this.healthPrescriptions = [];
+    this.rehabPlans = [];
+    this.rehabEducations = [];
+    this.rehabWorks = [];
+    this.rehabOpinions = [];
+
     // Initialize with existing data from mockPnapData
     Object.keys(ESTABLISHMENTS_DATA).forEach((provKey) => {
       this.establishments[provKey] = ESTABLISHMENTS_DATA[provKey].map((est) => ({
@@ -1271,7 +2198,7 @@ class PnapStoreService {
       .slice(0, 3);
     pendingSeedInmates.forEach((inm, idx) => {
       const admMatch = this.admissions.find((a) => a.inmateId === inm.inmateId);
-      const admId = admMatch?.admissionId || inm.admission.admissionId;
+      const admId = admMatch?.admissionId || inm.admission?.admissionId || `adm-seed-${inm.inmateId}`;
       this.healthTriages.push({
         id: `tri-${admId}`,
         furId: inm.inmateId,
@@ -1587,6 +2514,9 @@ class PnapStoreService {
   }
 
   private syncNationalIndexFromInmate(inmate: Inmate) {
+    if (!this.shouldAllowMockSeed()) {
+      return;
+    }
     const estList = this.establishments[inmate.provinceId] || [];
     const estName =
       estList.find((e) => e.establishmentId === inmate.establishmentId)?.name ||
@@ -1603,12 +2533,9 @@ class PnapStoreService {
     }
   }
 
-  upsertLiveInmate(inmate: Inmate) {
-    const idx = this.inmates.findIndex((i) => i.inmateId === inmate.inmateId);
-    if (idx >= 0) {
-      this.inmates[idx] = inmate;
-    } else {
-      this.inmates.unshift(inmate);
+  private syncMockDbInmateMirror(inmate: Inmate) {
+    if (!this.shouldAllowMockSeed()) {
+      return;
     }
     const localDbIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmate.inmateId);
     if (localDbIdx >= 0) {
@@ -1616,7 +2543,21 @@ class PnapStoreService {
     } else {
       INMATES_LOCAL_DB.unshift(inmate);
     }
-    this.syncNationalIndexFromInmate(inmate);
+    if (inmate?.profile && inmate?.legal) {
+      this.syncNationalIndexFromInmate(inmate);
+    }
+  }
+
+  upsertLiveInmate(inmate: Inmate) {
+    const idx = this.inmates.findIndex((i) => i.inmateId === inmate.inmateId);
+    if (idx >= 0) {
+      this.inmates[idx] = inmate;
+    } else {
+      this.inmates.unshift(inmate);
+    }
+    if (!isProductionRuntime() && !isApiConfigured()) {
+      this.syncMockDbInmateMirror(inmate);
+    }
     this.notify();
   }
 
@@ -1649,10 +2590,11 @@ class PnapStoreService {
     } else {
       this.admissions.unshift(syncedAdmission);
     }
-    if (opId && syncedAdmission.syncStatus === 'SYNCED') {
-      const prev = this.offlineSyncLedger.get(opId);
+    if (opId && syncedAdmission.syncStatus === 'SYNCED' && this.activeSessionUid) {
+      const ledgerKey = this.buildOfflineLockKey(this.activeSessionUid, opId);
+      const prev = this.offlineSyncLedger.get(ledgerKey);
       if (prev) {
-        this.offlineSyncLedger.set(opId, {
+        this.offlineSyncLedger.set(ledgerKey, {
           ...prev,
           syncStatus: 'SYNCED',
           admissionId: syncedAdmission.admissionId,
@@ -1700,7 +2642,11 @@ class PnapStoreService {
   }
 
   restoreDemoStats() {
-    if (isApiConfigured()) {
+    if (
+      isApiConfigured() ||
+      (isProductionRuntime() && !this.sandboxDemoModeActive) ||
+      (!isDevLabEnvironment() && !isEvaluationModeEnabled())
+    ) {
       return;
     }
     const restored: Record<string, ProvinceStatistics> = {};
@@ -1844,7 +2790,7 @@ class PnapStoreService {
     provinceId: ProvinceId,
     establishmentId?: string
   ): Array<{ uid: string; fullName: string; rank: string; badgeNumber: string; role: UserRole }> {
-    if (isApiConfigured()) {
+    if (isApiConfigured() || (isProductionRuntime() && !this.sandboxDemoModeActive)) {
       return [];
     }
     const fromUsers = MOCK_USERS.filter((u) => {
@@ -2157,11 +3103,11 @@ class PnapStoreService {
       return { success: false, message: 'Localize e selecione o recluso pela sua Ficha Única.' };
     }
 
-    const targetIdx = INMATES_LOCAL_DB.findIndex((inm) => inm.inmateId === transitionData.inmateId);
+    const targetIdx = this.inmates.findIndex((inm) => inm.inmateId === transitionData.inmateId);
     if (targetIdx < 0) {
       return { success: false, message: 'Ficha Única do recluso não encontrada.' };
     }
-    const targetInmate = INMATES_LOCAL_DB[targetIdx];
+    const targetInmate = this.inmates[targetIdx];
 
     if (!this.canOperateProvince(user, targetInmate.provinceId)) {
       this.auditLogs.unshift({
@@ -2328,8 +3274,8 @@ class PnapStoreService {
     synced.version = (targetInmate.version || 1) + 1;
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
-    INMATES_LOCAL_DB[targetIdx] = synced;
-    this.syncNationalIndexFromInmate(synced);
+    this.inmates[targetIdx] = synced;
+    this.syncMockDbInmateMirror(synced);
     this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
 
     const newTransition: LegalTransitionRecord = {
@@ -4516,7 +5462,42 @@ class PnapStoreService {
           targetId: duplicate.inmateId,
           admissionId: admission.admissionId,
           inmateId: duplicate.inmateId,
-          payloadHash: computedPayloadHash
+          payloadHash: computedPayloadHash,
+          summaryLabel: buildNonPiiOfflineSummaryLabel('ADMIT_INMATE', {
+            isReentry: true,
+            provinceId: duplicate.provinceId,
+            matricula: duplicate.profile.matricula
+          }),
+          requestPayload: {
+            kind: 'ADMIT_INMATE',
+            body: {
+              operationId: opId,
+              isInitialTriage: true,
+              inmateId: duplicate.inmateId,
+              provinceId: duplicate.provinceId,
+              establishmentId: duplicate.establishmentId,
+              pavilionId: duplicate.pavilionId,
+              blockId: duplicate.blockId,
+              cellId: duplicate.cellId,
+              reentry: true,
+              reentryReason: entryReason,
+              identityValidated: input.identityValidated ?? true,
+              ...(input.linkedParoleProcessId ? { linkedParoleProcessId: input.linkedParoleProcessId } : {}),
+              ...(input.revocationOrderNumber ? { revocationOrderNumber: input.revocationOrderNumber } : {}),
+              judicialRecidivismDeclared: Boolean(input.judicialRecidivismDeclared),
+              ...(input.judicialRecidivismSentenceRef
+                ? { judicialRecidivismSentenceRef: input.judicialRecidivismSentenceRef }
+                : {}),
+              ...(duplicate.version ? { version: duplicate.version } : {}),
+              ...(validatedAlerts ? { healthAlerts: validatedAlerts } : {}),
+              integrityCheck: reentryIntegrityCheck,
+              ...(builtPropRe ? { intakeProperty: builtPropRe } : {}),
+              profile: duplicate.profile,
+              admission: duplicate.admission,
+              legal: duplicate.legal,
+              ...(input.notes?.trim() ? { notes: input.notes.trim() } : {})
+            }
+          }
         });
       }
       this.healthTriages.unshift(
@@ -5411,7 +6392,9 @@ class PnapStoreService {
     );
 
     this.inmates.unshift(inmate);
-    INMATES_LOCAL_DB.unshift(inmate);
+    if (this.shouldAllowMockSeed()) {
+      INMATES_LOCAL_DB.unshift(inmate);
+    }
     this.admissions.unshift(admission);
     if (opId) {
       this.offlineIdempotencyLocks.set(this.buildOfflineLockKey(user.uid, opId), {
@@ -5431,7 +6414,37 @@ class PnapStoreService {
         targetId: inmateId,
         admissionId: admission.admissionId,
         inmateId,
-        payloadHash: computedPayloadHash
+        payloadHash: computedPayloadHash,
+        summaryLabel: buildNonPiiOfflineSummaryLabel('ADMIT_INMATE', {
+          isReentry: false,
+          provinceId: inmate.provinceId,
+          matricula: inmate.profile.matricula
+        }),
+        requestPayload: {
+          kind: 'ADMIT_INMATE',
+          body: {
+            operationId: opId,
+            isInitialTriage: true,
+            inmateId,
+            provinceId: inmate.provinceId,
+            establishmentId: inmate.establishmentId,
+            pavilionId: inmate.pavilionId,
+            blockId: inmate.blockId,
+            cellId: inmate.cellId,
+            reentry: false,
+            ...(ageEval.ageYears !== null ? { declaredAgeYears: ageEval.ageYears } : {}),
+            ageVerificationStatus: ageEval.ageVerificationStatus,
+            titleValidationStatus: titleVal.resolvedTitleStatus,
+            penalClassificationStatus: penalClassStatus,
+            ...(validatedAlerts ? { healthAlerts: validatedAlerts } : {}),
+            integrityCheck: firstIntegrityCheck,
+            ...(builtPropFirst ? { intakeProperty: builtPropFirst } : {}),
+            profile: inmate.profile,
+            admission: inmate.admission,
+            legal: inmate.legal,
+            ...(input.notes?.trim() ? { notes: input.notes.trim() } : {})
+          }
+        }
       });
     }
     this.healthTriages.unshift(buildAutoTriagemEntrada72h({ inmate, admission, nowIso }));
@@ -9624,7 +10637,17 @@ class PnapStoreService {
         uid: user.uid,
         targetId: targetScopeId,
         admissionId: referralId,
-        payloadHash: computedPayloadHash
+        payloadHash: computedPayloadHash,
+        summaryLabel: buildNonPiiOfflineSummaryLabel('JUVENILE_REFERRAL', {
+          provinceId: input.provinceId
+        }),
+        requestPayload: {
+          kind: 'JUVENILE_REFERRAL',
+          body: {
+            ...(input as Record<string, unknown>),
+            operationId: opId
+          }
+        }
       });
     }
     this.auditLogs.unshift({
@@ -10102,7 +11125,24 @@ class PnapStoreService {
         targetId: target.pendencyId,
         admissionId,
         inmateId: inmate.inmateId,
-        payloadHash: computedPayloadHash
+        pendencyId: target.pendencyId,
+        payloadHash: computedPayloadHash,
+        summaryLabel: buildNonPiiOfflineSummaryLabel('RESOLVE_PENDENCY', {
+          pendencyCategory: target.category,
+          admissionId,
+          matricula: inmate.profile.matricula
+        }),
+        requestPayload: {
+          kind: 'RESOLVE_PENDENCY',
+          endpointContext: {
+            admissionId,
+            pendencyId: target.pendencyId
+          },
+          body: {
+            ...(input as Record<string, unknown>),
+            operationId: opId
+          }
+        }
       });
     }
     this.syncNationalIndexFromInmate(inmate);
@@ -10325,7 +11365,18 @@ class PnapStoreService {
       uid: user.uid,
       targetId: targetScopeId,
       admissionId,
-      payloadHash: computedPayloadHash
+      payloadHash: computedPayloadHash,
+      summaryLabel: buildNonPiiOfflineSummaryLabel('RETURN_ORIGIN', {
+        provinceId: input.provinceId,
+        orderRef: orderNum
+      }),
+      requestPayload: {
+        kind: 'RETURN_ORIGIN',
+        body: {
+          ...(input as Record<string, unknown>),
+          operationId: opId
+        }
+      }
     });
     this.auditLogs.unshift({
       eventId: `evt-dev-${Date.now()}`,
@@ -10917,11 +11968,13 @@ class PnapStoreService {
           });
         });
       });
-    MOCK_VISITORS.forEach((mv) => {
-      if (this.canOperateProvince(user, mv.provinceId) && !byId.has(mv.visitorId)) {
-        byId.set(mv.visitorId, mv);
-      }
-    });
+    if (this.shouldAllowMockSeed()) {
+      MOCK_VISITORS.forEach((mv) => {
+        if (this.canOperateProvince(user, mv.provinceId) && !byId.has(mv.visitorId)) {
+          byId.set(mv.visitorId, mv);
+        }
+      });
+    }
     return Array.from(byId.values());
   }
 
@@ -10975,15 +12028,17 @@ class PnapStoreService {
           });
         });
       });
-    MOCK_VISITS.forEach((mv) => {
-      if (
-        (!mv.provinceId || this.canOperateProvince(user, mv.provinceId)) &&
-        (!estScoped || mv.establishmentId === estScoped) &&
-        !byId.has(mv.visitId)
-      ) {
-        byId.set(mv.visitId, mv);
-      }
-    });
+    if (this.shouldAllowMockSeed()) {
+      MOCK_VISITS.forEach((mv) => {
+        if (
+          (!mv.provinceId || this.canOperateProvince(user, mv.provinceId)) &&
+          (!estScoped || mv.establishmentId === estScoped) &&
+          !byId.has(mv.visitId)
+        ) {
+          byId.set(mv.visitId, mv);
+        }
+      });
+    }
     return Array.from(byId.values()).sort((a, b) =>
       (b.enteredAt || b.date).localeCompare(a.enteredAt || a.date)
     );
@@ -12471,9 +13526,7 @@ class PnapStoreService {
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
     this.inmates[idx] = synced;
-    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
-    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
-    this.syncNationalIndexFromInmate(synced);
+    this.syncMockDbInmateMirror(synced);
     this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
     this.notify();
     return {
@@ -12520,9 +13573,7 @@ class PnapStoreService {
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
     this.inmates[idx] = synced;
-    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
-    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
-    this.syncNationalIndexFromInmate(synced);
+    this.syncMockDbInmateMirror(synced);
     this.notify();
     return {
       success: true,
@@ -12809,9 +13860,7 @@ class PnapStoreService {
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
     this.inmates[idx] = synced;
-    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
-    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
-    this.syncNationalIndexFromInmate(synced);
+    this.syncMockDbInmateMirror(synced);
     this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
     this.auditLogs.unshift({
       eventId: `evt-phase-${Date.now()}`,
@@ -12994,9 +14043,7 @@ class PnapStoreService {
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
     this.inmates[idx] = synced;
-    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
-    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
-    this.syncNationalIndexFromInmate(synced);
+    this.syncMockDbInmateMirror(synced);
     this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
     this.notify();
     return {
@@ -13029,9 +14076,9 @@ class PnapStoreService {
     if (!input.newProcessNumber?.trim() || !input.courtName?.trim() || !input.acordaoNumber?.trim()) {
       return { success: false, message: 'N.º do processo de cúmulo, tribunal e acórdão são obrigatórios.' };
     }
-    const idx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
+    const idx = this.inmates.findIndex((i) => i.inmateId === inmateId);
     if (idx < 0) return { success: false, message: 'FUR não encontrada.' };
-    const inmate = INMATES_LOCAL_DB[idx];
+    const inmate = this.inmates[idx];
     const procs = this.getProcessesForInmateOffline(inmateId);
     const selected = procs.filter((p) => input.selectedProcessIds.includes(p.processId));
     const years = Math.max(0, Math.floor(Number(input.penaUnicaAnos) || 0));
@@ -13136,8 +14183,8 @@ class PnapStoreService {
     synced.version = (inmate.version || 1) + 1;
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
-    INMATES_LOCAL_DB[idx] = synced;
-    this.syncNationalIndexFromInmate(synced);
+    this.inmates[idx] = synced;
+    this.syncMockDbInmateMirror(synced);
     this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
     this.auditLogs.unshift({
       eventId: `evt-cumulo-${Date.now()}`,
@@ -13166,9 +14213,7 @@ class PnapStoreService {
   private persistOfflineInmateUpdate(inmate: Inmate) {
     const idx1 = this.inmates.findIndex((i) => i.inmateId === inmate.inmateId);
     if (idx1 >= 0) this.inmates[idx1] = inmate;
-    const idx2 = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmate.inmateId);
-    if (idx2 >= 0) INMATES_LOCAL_DB[idx2] = inmate;
-    this.syncNationalIndexFromInmate(inmate);
+    this.syncMockDbInmateMirror(inmate);
   }
 
   createExternalConductionOffline(
@@ -17861,9 +18906,7 @@ class PnapStoreService {
     synced.updatedAt = nowIso;
     synced.updatedBy = user.profile.fullName;
     this.inmates[idx] = synced;
-    const localIdx = INMATES_LOCAL_DB.findIndex((i) => i.inmateId === inmateId);
-    if (localIdx >= 0) INMATES_LOCAL_DB[localIdx] = synced;
-    this.syncNationalIndexFromInmate(synced);
+    this.syncMockDbInmateMirror(synced);
     this.syncEligibleLcOpinionOffline(user, synced, nextProcs);
     this.notify();
     return {

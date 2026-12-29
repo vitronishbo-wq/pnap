@@ -20,6 +20,10 @@ export function assertDevSandboxOnly(operationName: string): void {
   }
 }
 
+export function isProductionRuntime(): boolean {
+  return import.meta.env?.PROD === true;
+}
+
 /**
  * Flag única centralizada de controlo do Modo de Avaliação Técnica (Sem Senha).
  * Assume `false` por omissão (fail-closed em produção) e só ativa quando
@@ -31,8 +35,8 @@ export function isEvaluationModeEnabled(rawOverride?: unknown): boolean {
       ? rawOverride
       : import.meta.env?.VITE_ENABLE_EVALUATION_MODE;
   if (raw === undefined || raw === null) {
-    return true;
+    return false;
   }
-  return String(raw).trim().toLowerCase() !== 'false';
+  return String(raw).trim().toLowerCase() === 'true';
 }
 

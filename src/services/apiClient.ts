@@ -222,7 +222,46 @@ export async function apiRequest<T>(
     clearTimeout(timeoutHandle);
   }
 
-  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  const rawText = await response.text().catch(() => '');
+  let parsedPayload: unknown = {};
+  if (rawText.trim()) {
+    try {
+      parsedPayload = JSON.parse(rawText);
+    } catch {
+      if (response.ok) {
+        throw new ApiClientError(
+          502,
+          'INVALID_SERVER_RESPONSE',
+          'O servidor devolveu uma resposta não-JSON inesperada (possível HTML/proxy).'
+        );
+      }
+      parsedPayload = {};
+    }
+  } else if (response.ok) {
+    throw new ApiClientError(
+      502,
+      'INVALID_SERVER_RESPONSE',
+      'O servidor devolveu HTTP 2xx com corpo vazio (confirmação ausente).'
+    );
+  }
+
+  if (
+    response.ok &&
+    (typeof parsedPayload !== 'object' ||
+      parsedPayload === null ||
+      Array.isArray(parsedPayload))
+  ) {
+    throw new ApiClientError(
+      502,
+      'INVALID_SERVER_RESPONSE',
+      'O servidor devolveu um formato JSON incompatível na resposta 2xx.'
+    );
+  }
+
+  const payload =
+    typeof parsedPayload === 'object' && parsedPayload !== null && !Array.isArray(parsedPayload)
+      ? (parsedPayload as Record<string, unknown>)
+      : {};
   if (!response.ok) {
     const code = typeof payload.error === 'string' ? payload.error : `HTTP_${response.status}`;
     const message = typeof payload.message === 'string' ? payload.message : code;

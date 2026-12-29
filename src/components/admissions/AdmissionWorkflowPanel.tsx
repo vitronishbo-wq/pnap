@@ -17,7 +17,9 @@ import {
   WarrantEndorsementStatus
 } from '../../types/pnap';
 import { pnapStore } from '../../services/pnapStore';
+import { offlineSyncWorker } from '../../services/offlineSyncWorker';
 import {
+  ApiClientError,
   assignAdmissionTriageCellViaApi,
   collectAdmissionBiometricsPropertyViaApi,
   createAdmissionIndividualPlanViaApi,
@@ -29,6 +31,10 @@ import {
   resolveAdmissionPendencyViaApi,
   signObservationConclusionActViaApi
 } from '../../services/apiClient';
+import {
+  buildNonPiiOfflineSummaryLabel,
+  validateOfflineMutationResponseContract
+} from '../../utils/offlineSyncPolicy';
 import {
   ADMISSION_MODALITY_LABELS,
   ADMISSION_STAGE_LABELS,
@@ -976,6 +982,21 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
     setFeedback(null);
     try {
       const res = await resolveAdmissionPendencyViaApi(adm.admissionId, pend.pendencyId, basePayload);
+      if (basePayload.operationId) {
+        const contract = validateOfflineMutationResponseContract(
+          'RESOLVE_PENDENCY',
+          basePayload.operationId,
+          res,
+          { admissionId: adm.admissionId, pendencyId: pend.pendencyId }
+        );
+        if (!contract.valid) {
+          throw new ApiClientError(
+            422,
+            contract.code || 'INVALID_SERVER_CONFIRMATION',
+            contract.message || 'Confirmação inválida do servidor para regularização de pendência.'
+          );
+        }
+      }
       await syncAfterAdmissionAction(res.admission, res.inmate);
       if (basePayload.operationId) {
         pnapStore.markOfflineOperationSynced(basePayload.operationId, {
@@ -990,14 +1011,57 @@ export const AdmissionWorkflowPanel: React.FC<AdmissionWorkflowPanelProps> = ({
       });
       setActiveAction(null);
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Erro ao regularizar pendência.';
       if (basePayload.operationId) {
-        pnapStore.markOfflineOperationSyncFailed(basePayload.operationId, errMsg);
+        const outcome = pnapStore.recordApiMutationOutcomeFailure({
+          uid: currentUser.uid,
+          operationId: basePayload.operationId,
+          operationType: 'RESOLVE_PENDENCY',
+          targetId: pend.pendencyId,
+          admissionId: adm.admissionId,
+          inmateId: adm.inmateId,
+          pendencyId: pend.pendencyId,
+          summaryLabel: buildNonPiiOfflineSummaryLabel('RESOLVE_PENDENCY', {
+            pendencyCategory: pend.category,
+            admissionId: adm.admissionId,
+            matricula: adm.matricula
+          }),
+          requestPayload: {
+            kind: 'RESOLVE_PENDENCY',
+            endpointContext: {
+              admissionId: adm.admissionId,
+              pendencyId: pend.pendencyId
+            },
+            body: basePayload as unknown as Record<string, unknown>
+          },
+          error: err
+        });
+        if (outcome.kind === 'TRANSIENT') {
+          offlineSyncWorker.scheduleNextBackoffCheck(currentUser.uid);
+          pendencyOpIdRef.current = null;
+          setFeedback({
+            type: 'ok',
+            text: `Sem ligação estável ao servidor: regularização guardada na fila offline (${basePayload.operationId}) para envio automático.`
+          });
+          setActiveAction(null);
+          return;
+        }
+        if (outcome.kind === 'AUTH_PAUSED') {
+          setFeedback({
+            type: 'err',
+            text: `Sessão expirada: regularização preservada na fila offline (${basePayload.operationId}). Reautentique-se para enviar.`
+          });
+          return;
+        }
+        setFeedback({
+          type: 'err',
+          text: outcome.message
+        });
+      } else {
+        setFeedback({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'Erro ao regularizar pendência.'
+        });
       }
-      setFeedback({
-        type: 'err',
-        text: errMsg
-      });
     } finally {
       setBusy(false);
     }

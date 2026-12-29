@@ -329,7 +329,9 @@ service cloud.firestore {
           )
         )
       );
-      allow list: if isAdmin() || isGlobalAuditor();
+      allow list: if (isAdmin() || isGlobalAuditor()) &&
+        !lockKey.matches('^op-.*') &&
+        (!('recordKind' in resource.data) || resource.data.recordKind != 'OPERATION_LOCK');
       allow create, update, delete: if false;
     }
 

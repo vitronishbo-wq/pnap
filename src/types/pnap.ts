@@ -283,20 +283,53 @@ export interface OperationIdempotencyLock {
 
 export type OfflineSyncStatus = 'PENDING_SYNC' | 'SYNCED' | 'SYNC_FAILED';
 
+export type OfflineSyncFailureKind = 'TRANSIENT' | 'DEFINITIVE' | 'AUTH_PAUSED';
+
+export interface OfflineSerializedMutationPayload {
+  kind: 'ADMIT_INMATE' | 'RETURN_ORIGIN' | 'JUVENILE_REFERRAL' | 'RESOLVE_PENDENCY';
+  endpointContext?: {
+    admissionId?: string;
+    pendencyId?: string;
+  };
+  body: Record<string, unknown>;
+}
+
 export interface OfflineOperationSyncRecord {
   operationId: string;
   operationType: OperationIdempotencyType | 'STAGE_ACTION';
   uid: string;
   syncStatus: OfflineSyncStatus;
+  failureKind?: OfflineSyncFailureKind;
   targetId?: string;
   admissionId?: string;
   inmateId?: string;
+  pendencyId?: string;
   payloadHash?: string;
+  summaryLabel?: string;
+  requestPayload?: OfflineSerializedMutationPayload;
+  httpStatus?: number;
+  errorCode?: string;
+  lastError?: string;
+  nextRetryAt?: string;
+  lastAttemptAt?: string;
   createdAt: string;
   updatedAt: string;
   syncedAt?: string;
-  lastError?: string;
   attempts: number;
+}
+
+export type OfflineQueueMigrationState = 'IDLE' | 'MIGRATED' | 'BLOCKED';
+
+export interface OfflineQueueMigrationStatus {
+  uid: string;
+  state: OfflineQueueMigrationState;
+  code?: string;
+  message?: string;
+  legacyKey?: string;
+  legacyItemCount?: number;
+  recoverySteps?: string[];
+  blockedOperationIds?: string[];
+  updatedAt: string;
 }
 
 export type ProcessPhaseStatus =

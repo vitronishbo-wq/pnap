@@ -13,6 +13,7 @@ import {
 } from '../../utils/inmateSearch';
 import { getFurStatusMetadata } from '../../utils/furStateMachine';
 import { getRoleWorkspacePolicy, isIndexItemInUserScope } from '../../utils/scopePolicy';
+import { isDevLabEnvironment, isEvaluationModeEnabled } from '../../utils/envGuard';
 import {
   Search,
   UserCheck,
@@ -184,7 +185,7 @@ export const InmateSmartFinder: React.FC<InmateSmartFinderProps> = ({
   const localResults = useMemo(() => {
     const mergedById = new Map<string, NationalInmateIndexItem>();
 
-    if (!apiActive) {
+    if (!apiActive && (isDevLabEnvironment() || isEvaluationModeEnabled())) {
       NATIONAL_INMATE_INDEX.forEach((item) => {
         mergedById.set(item.inmateId, item);
       });

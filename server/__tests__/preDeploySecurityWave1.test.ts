@@ -111,12 +111,12 @@ async function startTestServer(app: ReturnType<typeof createApp>): Promise<{ ser
   });
 }
 
-test('Onda 1.1: isEvaluationModeEnabled() permanece ativa por omissão e só desativa com "false" explícito', () => {
-  assert.equal(isEvaluationModeEnabled(), true);
-  assert.equal(isEvaluationModeEnabled(undefined), true);
-  assert.equal(isEvaluationModeEnabled(null), true);
-  assert.equal(isEvaluationModeEnabled(''), true);
-  assert.equal(isEvaluationModeEnabled('   '), true);
+test('Onda 1.1: isEvaluationModeEnabled() é fail-closed por omissão e só ativa com "true" explícito', () => {
+  assert.equal(isEvaluationModeEnabled(), false);
+  assert.equal(isEvaluationModeEnabled(undefined), false);
+  assert.equal(isEvaluationModeEnabled(null), false);
+  assert.equal(isEvaluationModeEnabled(''), false);
+  assert.equal(isEvaluationModeEnabled('   '), false);
   assert.equal(isEvaluationModeEnabled('true'), true);
   assert.equal(isEvaluationModeEnabled(' TRUE '), true);
   assert.equal(isEvaluationModeEnabled('false'), false);
