@@ -177,6 +177,7 @@ export class OfflineSyncWorker {
     lastCycleAt: null
   };
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private isAcquirePending = false;
   private drainRequestedWhileBusy = false;
   private onlineHandler: (() => void) | null = null;
 
@@ -229,6 +230,7 @@ export class OfflineSyncWorker {
 
   resetWorkerState(): void {
     this.clearRetryTimer();
+    this.isAcquirePending = false;
     this.drainRequestedWhileBusy = false;
     this.snapshot = {
       isDraining: false,
@@ -352,48 +354,53 @@ export class OfflineSyncWorker {
       return { processed: 0, synced: 0, pausedForAuth: false };
     }
 
-    await this.deps.store.ensureOfflineQueueHydrated?.(uid);
-    if (this.deps.store.isOfflineQueueMigrationBlocked?.(uid)) {
-      const migStatus = this.deps.store.getOfflineQueueMigrationStatus?.(uid);
-      this.snapshot = {
-        ...this.snapshot,
-        migrationBlocked: true,
-        migrationBlockMessage:
-          migStatus?.message ||
-          'Migração da fila legada bloqueada; conclua a recuperação antes de sincronizar.'
-      };
-      this.notify();
-      return { processed: 0, synced: 0, pausedForAuth: false };
-    }
-
-    if (this.snapshot.migrationBlocked) {
-      this.snapshot = {
-        ...this.snapshot,
-        migrationBlocked: false,
-        migrationBlockMessage: null
-      };
-    }
-
-    if (!this.deps.isOnline()) {
-      this.scheduleNextBackoffCheck(uid);
-      return { processed: 0, synced: 0, pausedForAuth: this.snapshot.authPaused };
-    }
-
-    if (this.snapshot.isDraining) {
+    if (this.snapshot.isDraining || this.isAcquirePending) {
       this.drainRequestedWhileBusy = true;
       return { processed: 0, synced: 0, pausedForAuth: this.snapshot.authPaused };
     }
 
-    const leaseAdapter = this.deps.store.getOfflineQueueAsyncAdapter?.() ?? null;
-    const lockOutcome = await runWithCrossTabUidSyncLock(
-      {
-        uid,
-        ownerId: this.workerInstanceId,
-        navigatorLocks: this.deps.navigatorLocks,
-        leaseAdapter,
-        nowMs: this.deps.nowMs
-      },
-      async () => {
+    this.isAcquirePending = true;
+    try {
+      await this.deps.store.ensureOfflineQueueHydrated?.(uid);
+      if (this.deps.store.getActiveSessionUid() !== uid) {
+        return { processed: 0, synced: 0, pausedForAuth: false };
+      }
+      if (this.deps.store.isOfflineQueueMigrationBlocked?.(uid)) {
+        const migStatus = this.deps.store.getOfflineQueueMigrationStatus?.(uid);
+        this.snapshot = {
+          ...this.snapshot,
+          migrationBlocked: true,
+          migrationBlockMessage:
+            migStatus?.message ||
+            'Migração da fila legada bloqueada; conclua a recuperação antes de sincronizar.'
+        };
+        this.notify();
+        return { processed: 0, synced: 0, pausedForAuth: false };
+      }
+
+      if (this.snapshot.migrationBlocked) {
+        this.snapshot = {
+          ...this.snapshot,
+          migrationBlocked: false,
+          migrationBlockMessage: null
+        };
+      }
+
+      if (!this.deps.isOnline()) {
+        this.scheduleNextBackoffCheck(uid);
+        return { processed: 0, synced: 0, pausedForAuth: this.snapshot.authPaused };
+      }
+
+      const leaseAdapter = this.deps.store.getOfflineQueueAsyncAdapter?.() ?? null;
+      const lockOutcome = await runWithCrossTabUidSyncLock(
+        {
+          uid,
+          ownerId: this.workerInstanceId,
+          navigatorLocks: this.deps.navigatorLocks,
+          leaseAdapter,
+          nowMs: this.deps.nowMs
+        },
+        async () => {
         const nowMs = this.deps.nowMs();
         const candidates = this.deps.store.getOfflineSyncRecords(uid).filter((rec) => {
           if (rec.syncStatus !== 'PENDING_SYNC' || !rec.requestPayload) return false;
@@ -589,26 +596,36 @@ export class OfflineSyncWorker {
           };
           this.notify();
           this.scheduleNextBackoffCheck(uid);
-
-          if (this.drainRequestedWhileBusy && !pausedForAuth) {
-            this.drainRequestedWhileBusy = false;
-            void this.drainQueue({ forceDue: false, uidOverride: uid });
-          } else {
-            this.drainRequestedWhileBusy = false;
-          }
         }
 
         return { processed, synced, pausedForAuth };
       }
-    );
+      );
 
-    if (!lockOutcome.acquired) {
-      // Outra aba/instância detém o lock exclusivo para este UID; não duplicar envio.
-      this.scheduleNextBackoffCheck(uid);
-      return { processed: 0, synced: 0, pausedForAuth: this.snapshot.authPaused };
+      if (!lockOutcome.acquired) {
+        // Outra aba/instância detém o lock exclusivo para este UID; não duplicar envio.
+        this.scheduleNextBackoffCheck(uid);
+        return { processed: 0, synced: 0, pausedForAuth: this.snapshot.authPaused };
+      }
+
+      return lockOutcome.result;
+    } finally {
+      this.isAcquirePending = false;
+      const shouldRedrain =
+        this.drainRequestedWhileBusy &&
+        !this.snapshot.authPaused &&
+        this.deps.store.getActiveSessionUid() === uid;
+      if (shouldRedrain) {
+        this.drainRequestedWhileBusy = false;
+        queueMicrotask(() => {
+          if (this.deps.store.getActiveSessionUid() === uid) {
+            void this.drainQueue({ forceDue: false, uidOverride: uid });
+          }
+        });
+      } else {
+        this.drainRequestedWhileBusy = false;
+      }
     }
-
-    return lockOutcome.result;
   }
 }
 

@@ -94,10 +94,6 @@ export function getProvinceBounds(provinceId: ProvinceId): ProvinceBounds {
   );
 }
 
-export function getProvinceZoomViewBox(provinceId: ProvinceId): string {
-  return getProvinceBounds(provinceId).viewBox;
-}
-
 /**
  * Calcula posições determinísticas e equilibradas para os marcadores das cadeias
  * dentro da área visível da província selecionada.

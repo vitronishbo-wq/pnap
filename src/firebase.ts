@@ -204,31 +204,3 @@ export async function fetchAuthenticatedPnapUser(uid: string): Promise<PnapUser 
   }
 }
 
-export async function checkAdminGateFirestore(uid: string): Promise<{
-  hasAdminDoc: boolean;
-  adminRole?: string;
-  pnapUser: PnapUser | null;
-}> {
-  const adminPath = `pnap_admins/${uid}`;
-  let hasAdminDoc = false;
-  let adminRole: string | undefined;
-
-  try {
-    const adminSnap = await getDoc(doc(db, 'pnap_admins', uid));
-    if (adminSnap.exists()) {
-      hasAdminDoc = true;
-      const data = adminSnap.data() as { role?: string };
-      adminRole = data.role;
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, adminPath);
-  }
-
-  const pnapUser = await fetchAuthenticatedPnapUser(uid);
-  return {
-    hasAdminDoc,
-    adminRole,
-    pnapUser
-  };
-}
-

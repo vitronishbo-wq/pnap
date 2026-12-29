@@ -1392,27 +1392,6 @@ export async function registerTransferIncidentViaApi(
   });
 }
 
-export async function dispatchTransferViaApi(payload: {
-  inmateId: string;
-  destinationProvinceId: ProvinceId;
-  destinationEstablishmentId: string;
-  transferModality?: TransferModality;
-  documentNumber: string;
-  securityEscort: string;
-  justification: string;
-  expectedVersion?: number;
-}) {
-  return apiRequest<{
-    success: boolean;
-    inmate: Inmate;
-    transfer: TransferRecord;
-    movement: MovementRecord;
-  }>(`/api/pnap/inmates/${encodeURIComponent(payload.inmateId)}/transfer/dispatch`, {
-    method: 'POST',
-    body: payload
-  });
-}
-
 export async function receiveTransferViaApi(
   transferId: string,
   payload: {
@@ -2088,52 +2067,9 @@ export async function fetchVisitorsViaApi(inmateId?: string) {
   return apiRequest<{ visitors: VisitorRecord[] }>(`/api/pnap/visitors${qs}`);
 }
 
-export async function registerVisitorViaApi(payload: {
-  inmateId: string;
-  fullName: string;
-  biNumber: string;
-  phone?: string;
-  relationship: string;
-  expectedVersion?: number;
-}) {
-  return apiRequest<{
-    success: boolean;
-    visitor: VisitorRecord;
-    inmate?: Inmate;
-    deduplicated?: boolean;
-  }>('/api/pnap/visitors', { method: 'POST', body: payload });
-}
-
-export async function updateVisitorStatusViaApi(
-  visitorId: string,
-  status: 'AUTORIZADO' | 'SUSPENSO',
-  reason?: string,
-  inmateId?: string
-) {
-  return apiRequest<{ success: boolean; visitor: VisitorRecord; inmate?: Inmate }>(
-    `/api/pnap/visitors/${encodeURIComponent(visitorId)}/status`,
-    { method: 'PATCH', body: { status, reason, ...(inmateId ? { inmateId } : {}) } }
-  );
-}
-
 export async function fetchVisitsViaApi(inmateId?: string) {
   const qs = inmateId ? `?inmateId=${encodeURIComponent(inmateId)}` : '';
   return apiRequest<{ visits: VisitRecord[] }>(`/api/pnap/visits${qs}`);
-}
-
-export async function registerVisitCheckInViaApi(payload: {
-  visitorId: string;
-  inmateId?: string;
-  date?: string;
-  timeSlot?: string;
-  inspectionPassed: boolean;
-  notes?: string;
-  expectedVersion?: number;
-}) {
-  return apiRequest<{ success: boolean; visit: VisitRecord; inmate?: Inmate }>(
-    '/api/pnap/visits',
-    { method: 'POST', body: payload }
-  );
 }
 
 export async function fetchCatalogsViaApi() {

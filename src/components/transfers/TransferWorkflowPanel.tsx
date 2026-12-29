@@ -181,11 +181,16 @@ export const TransferWorkflowPanel: React.FC<TransferWorkflowPanelProps> = ({
     if (!presetInmate) return;
     setTrfInmateItem(presetInmate);
     setShowNewForm(true);
-    if (apiActive) {
-      fetchInmateByIdViaApi(presetInmate.inmateId)
-        .then((res) => setTrfHydratedInmate(res.inmate))
-        .catch(() => {});
-    }
+    if (!apiActive) return;
+    let cancelled = false;
+    fetchInmateByIdViaApi(presetInmate.inmateId)
+      .then((res) => {
+        if (!cancelled) setTrfHydratedInmate(res.inmate);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [presetInmate, apiActive]);
 
   const resolvedInmate: Inmate | undefined = useMemo(() => {

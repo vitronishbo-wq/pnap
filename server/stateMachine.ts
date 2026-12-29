@@ -21,12 +21,9 @@ import type {
   AdmissionWorkflowStage,
   AdministrativeFieldStatus,
   AgeVerificationStatus,
-  AllocationHistoryEntry,
   AuditLogEvent,
   Block,
   Cell,
-  ConfidentialityAckStatus,
-  CrimeFamilyCode,
   CustodyState,
   DeathApparentCause,
   DeathRecordData,
@@ -57,7 +54,6 @@ import type {
   JudicialProcess,
   JudicialRecidivismStatus,
   JuvenileJurisdictionalReferralRecord,
-  LcInstructionState,
   LegalStatus,
   LegalTransitionRecord,
   LegitimatingTitleStatus,
@@ -87,7 +83,6 @@ import type {
   RegimeChangeHistoryEntry,
   RehabilitationCrimeFamilyBucket,
   ReleaseRecord,
-  ReleaseStageHistoryEntry,
   ReleaseWorkflowStage,
   SentenceLiquidationRecalculation,
   SolicitacaoSaidaMedica,
@@ -103,8 +98,7 @@ import type {
   TriagemEntradaSaude,
   UrgentCommunicationRecord,
   UserRole,
-  WarrantEndorsementStatus,
-  WarrantIssuerType
+  WarrantEndorsementStatus
 } from '../src/types/pnap';
 import {
   canManagePenalControl,
@@ -167,7 +161,6 @@ import {
   isValidIdDocumentType,
   isWarrantEndorsementApplicable,
   normalizeAdmissionModality,
-  resolveDefinitiveBlockByCrimeFamily,
   validateAdmissionTitleByModality,
   validateMinimumAdmissionAge16
 } from '../src/utils/admissionWorkflow';
@@ -196,8 +189,7 @@ import {
   hasValidDetentionTitle,
   isAutopsyMandatoryForDeath,
   validateChainReleaseLock,
-  validateConditionalParoleEligibilityForExit,
-  validateWarrantRequirementForRelease
+  validateConditionalParoleEligibilityForExit
 } from '../src/utils/exitWorkflow';
 import {
   canApproveExitLicenseAsDirector,
@@ -225,7 +217,6 @@ import {
 import {
   DEFAULT_LC_OPERATIONAL_PREP_DAYS,
   NEXT_PHASE_BY_MILESTONE,
-  computePreventiveDetentionEvaluation,
   computeRevokedParoleLiquidation,
   computeSentenceLiquidation,
   computeUniqueDetractionForProcesses,
@@ -583,7 +574,7 @@ export function assertExpectedVersion(
   return currentVersion;
 }
 
-function emptyStats(provinceId: ProvinceId): ProvinceStatistics {
+function emptyStats(_provinceId?: ProvinceId): ProvinceStatistics {
   return {
     periodId: '2024-Q4',
     activeInmates: 0,
@@ -596,13 +587,6 @@ function emptyStats(provinceId: ProvinceId): ProvinceStatistics {
     maleCount: 0,
     femaleCount: 0
   };
-}
-
-function addMonthsIso(baseDateStr: string, monthsToAdd: number, fallbackDate: string): string {
-  const parsed = new Date(baseDateStr || fallbackDate);
-  if (Number.isNaN(parsed.getTime())) return fallbackDate;
-  parsed.setMonth(parsed.getMonth() + monthsToAdd);
-  return parsed.toISOString().split('T')[0];
 }
 
 function uniqueId(prefix: string): string {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   X,
@@ -63,6 +63,8 @@ export const OcorrenciasModal: React.FC<OcorrenciasModalProps> = ({
   const [incSanction, setIncSanction] = useState('');
   const [incBlockVisitsUntil, setIncBlockVisitsUntil] = useState('');
 
+  const selectSeqRef = useRef(0);
+
   // Conversão para Auto Disciplinar (AUTO_NOTICIA)
   const [convertingIncidentId, setConvertingIncidentId] = useState<string | null>(null);
   const [convertLocalFatos, setConvertLocalFatos] = useState('Unidade Prisional');
@@ -78,9 +80,25 @@ export const OcorrenciasModal: React.FC<OcorrenciasModalProps> = ({
 
   useEffect(() => {
     if (!apiActive || currentUser.assignments.role === 'HEALTH_SPECIALIST') return;
+    let cancelled = false;
     fetchDisciplinaryCasesViaApi({ provinceId: operationalProvinceId })
-      .then((res) => pnapStore.upsertDisciplinaryCases(res.cases || []))
-      .catch(() => {});
+      .then((res) => {
+        if (!cancelled) pnapStore.upsertDisciplinaryCases(res.cases || []);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setFeedback({
+            type: 'err',
+            text:
+              err instanceof Error
+                ? err.message
+                : 'Falha ao sincronizar processos disciplinares.'
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [apiActive, operationalProvinceId, currentUser.assignments.role]);
 
   const incidentsFeed = pnapStore.getIncidentsAcrossFurs(currentUser);
@@ -90,15 +108,18 @@ export const OcorrenciasModal: React.FC<OcorrenciasModalProps> = ({
     currentUser.assignments.role !== 'HEALTH_SPECIALIST';
 
   const handleSelectInmate = async (item: NationalInmateIndexItem) => {
+    const seq = ++selectSeqRef.current;
     setSelectedItem(item);
+    setHydratedInmate(null);
     setFeedback(null);
     if (apiActive) {
       try {
         const res = await fetchInmateByIdViaApi(item.inmateId);
+        if (seq !== selectSeqRef.current) return;
         setHydratedInmate(res.inmate);
         pnapStore.upsertLiveInmate(res.inmate);
       } catch {
-        setHydratedInmate(null);
+        if (seq === selectSeqRef.current) setHydratedInmate(null);
       }
     }
   };

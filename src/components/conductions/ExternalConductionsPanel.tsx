@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -119,7 +119,8 @@ export const ExternalConductionsPanel: React.FC<ExternalConductionsPanelProps> =
 }) => {
   const [subTab, setSubTab] = useState<ConductionSubTab>('daily');
   const [dailyFilter, setDailyFilter] = useState<DailyFilter>('TODAY_ACTIVE');
-  const [, setStoreTick] = useState(0);
+  const [storeTick, setStoreTick] = useState(0);
+  const refreshSeqRef = useRef(0);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -198,17 +199,28 @@ export const ExternalConductionsPanel: React.FC<ExternalConductionsPanelProps> =
   }, []);
 
   const refreshConductions = async () => {
+    const seq = ++refreshSeqRef.current;
     if (!apiActive) return;
     setLoading(true);
     try {
       const res = await fetchExternalConductionsViaApi({
         ...(currentUser.assignments.role === 'CENTRAL_ADMIN' ? { provinceId } : {})
       });
+      if (seq !== refreshSeqRef.current) return;
       pnapStore.syncLiveExternalConductions(res.conductions);
-    } catch {
-      // fallback transparente para cache local em pnapStore
+    } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
+      setFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao carregar conduções externas do servidor.'
+      });
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -221,7 +233,7 @@ export const ExternalConductionsPanel: React.FC<ExternalConductionsPanelProps> =
 
   const staffCandidates = useMemo(
     () => pnapStore.getEscortStaffCandidates(provinceId, effectiveEstablishmentId),
-    [provinceId, effectiveEstablishmentId]
+    [provinceId, effectiveEstablishmentId, storeTick]
   );
 
   useEffect(() => {

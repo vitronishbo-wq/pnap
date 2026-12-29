@@ -5,7 +5,8 @@ import type { AddressInfo } from 'node:net';
 import { pnapStore } from '../../src/services/pnapStore';
 import {
   OfflineSyncWorker,
-  type OfflineMutationExecutionResult
+  type OfflineMutationExecutionResult,
+  type OfflineSyncWorkerStoreBinding
 } from '../../src/services/offlineSyncWorker';
 import {
   buildNonPiiOfflineSummaryLabel,
@@ -14,7 +15,6 @@ import {
   computeOfflineRetryDelayMs,
   minimizeOfflineMutationPayload,
   sanitizeOfflineSyncSummaryLabel,
-  summarizeOfflineQueueForSessionGuard,
   validateOfflineMutationResponseContract,
   type OfflineQueueStorageAdapter
 } from '../../src/utils/offlineSyncPolicy';
@@ -882,3 +882,114 @@ test('Fase B.6: Servidor HTTP devolvendo 200 HTML/vazio não passa silenciosamen
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('Fase B.7: OfflineSyncWorker coalesce chamadas pré-lock (isAcquirePending) e aborta re-drain após troca de UID', async () => {
+  const { adapter: idbAdapter } = createMemoryAsyncOfflineQueueAdapter();
+  pnapStore.setOfflineQueueAsyncAdapter(idbAdapter);
+
+  try {
+    pnapStore.resetSessionState({ clearOfflineQueues: true });
+    await pnapStore.flushOfflineQueuePersistence();
+
+    const uidA = 'uid-prelock-a';
+    const uidB = 'uid-prelock-b';
+    pnapStore.setActiveSessionUid(uidA);
+    await pnapStore.ensureOfflineQueueHydrated(uidA);
+
+    const op1 = 'op-prelock-1';
+    pnapStore.enqueueOfflineMutation({
+      uid: uidA,
+      operationId: op1,
+      operationType: 'RETURN_ORIGIN',
+      summaryLabel: buildNonPiiOfflineSummaryLabel('RETURN_ORIGIN', { orderRef: 'DESP-PRE-1' }),
+      requestPayload: {
+        kind: 'RETURN_ORIGIN',
+        body: { operationId: op1, directorReturnOrderRef: 'DESP-PRE-1' }
+      }
+    });
+
+    const originalHydrate = pnapStore.ensureOfflineQueueHydrated.bind(pnapStore);
+    let releaseHydrate!: () => void;
+    const hydrateGate = new Promise<void>((resolve) => {
+      releaseHydrate = resolve;
+    });
+
+    let activeUid: string | null = uidA;
+    let hydrateCalls = 0;
+    const wrappedStore: OfflineSyncWorkerStoreBinding = {
+      getActiveSessionUid: () => activeUid,
+      getOfflineSyncRecords: (u) => pnapStore.getOfflineSyncRecords(u),
+      ensureOfflineQueueHydrated: async (u) => {
+        hydrateCalls += 1;
+        if (hydrateCalls === 1) {
+          await hydrateGate;
+        }
+        return originalHydrate(u);
+      },
+      isOfflineQueueMigrationBlocked: (u) => pnapStore.isOfflineQueueMigrationBlocked(u),
+      getOfflineQueueMigrationStatus: (u) => pnapStore.getOfflineQueueMigrationStatus(u),
+      getOfflineQueueAsyncAdapter: () => pnapStore.getOfflineQueueAsyncAdapter(),
+      markOfflineOperationSynced: (id, target, u) =>
+        pnapStore.markOfflineOperationSynced(id, target, u),
+      recordApiMutationOutcomeFailure: (params) =>
+        pnapStore.recordApiMutationOutcomeFailure(params),
+      prepareOfflineOperationForManualRetry: (id, opts, u) =>
+        pnapStore.prepareOfflineOperationForManualRetry(id, opts, u),
+      discardOfflineOperation: (id, u) => pnapStore.discardOfflineOperation(id, u),
+      upsertLiveInmate: (inm) => pnapStore.upsertLiveInmate(inm),
+      upsertLiveAdmission: (adm) => pnapStore.upsertLiveAdmission(adm)
+    };
+
+    let executedCount = 0;
+    const executedOps: string[] = [];
+    const worker = new OfflineSyncWorker({
+      store: wrappedStore,
+      refreshIdToken: async () => 'valid-token',
+      isOnline: () => true,
+      isApiReady: () => true,
+      scheduleTimeout: () => setTimeout(() => {}, 100_000),
+      clearScheduledTimeout: (h) => clearTimeout(h),
+      executeMutation: async (payload: OfflineSerializedMutationPayload) => {
+        executedCount += 1;
+        const opId = String(payload.body.operationId || '');
+        executedOps.push(opId);
+        // While executing op1, switch session to uidB so any pending drainRequestedWhileBusy aborts cleanly
+        if (executedCount === 1) {
+          activeUid = uidB;
+          pnapStore.setActiveSessionUid(uidB);
+        }
+        return {
+          success: true,
+          admission: {
+            admissionId: `adm-${opId}`,
+            stage: 'DEVOLVIDO_PROCEDENCIA',
+            lastOperationId: opId,
+            processedOperationIds: [opId],
+            integrityCheck: { returnedToOrigin: true, directorReturnOrderRef: 'DESP-PRE-1' }
+          } as unknown as OfflineMutationExecutionResult['admission']
+        };
+      }
+    });
+
+    // Two overlapping drainQueue calls before hydration finishes
+    const p1 = worker.drainQueue({ forceDue: true });
+    const p2 = worker.drainQueue({ forceDue: true });
+    await Promise.resolve();
+    releaseHydrate();
+    await Promise.all([p1, p2]);
+    // Flush queued microtask from drainRequestedWhileBusy
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(hydrateCalls, 1);
+    assert.equal(executedCount, 1);
+    assert.deepEqual(executedOps, [op1]);
+    assert.equal(pnapStore.getOfflineSyncStatus(op1, uidA), 'SYNCED');
+    worker.resetWorkerState();
+  } finally {
+    pnapStore.resetSessionState({ clearOfflineQueues: true });
+    await pnapStore.flushOfflineQueuePersistence();
+    pnapStore.setOfflineQueueAsyncAdapter(null);
+    pnapStore.restoreLocalTestDemoSeed();
+  }
+});
+

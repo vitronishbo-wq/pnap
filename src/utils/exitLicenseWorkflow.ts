@@ -176,14 +176,6 @@ export function canManageLicenseOverdueOrRevoke(
   };
 }
 
-function addDaysIso(dateStr: string, daysToAdd: number): string {
-  const baseMs = new Date(`${dateStr.slice(0, 10)}T00:00:00Z`).getTime();
-  if (Number.isNaN(baseMs)) {
-    return new Date(Date.now() + daysToAdd * 86400000).toISOString().split('T')[0];
-  }
-  return new Date(baseMs + daysToAdd * 86400000).toISOString().split('T')[0];
-}
-
 function daysBetweenIso(startIso: string, endIso: string): number {
   const s = new Date(`${startIso.slice(0, 10)}T00:00:00Z`).getTime();
   const e = new Date(`${endIso.slice(0, 10)}T00:00:00Z`).getTime();

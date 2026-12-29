@@ -26,7 +26,6 @@ import type {
   JudicialProcess,
   MatriculaEnsinoFormacao,
   MovementRecord,
-  NationalInmateIndexItem,
   OperationalEvent,
   OperationalEventAck,
   OperationalEventCategory,
@@ -81,7 +80,6 @@ import {
 import {
   RDPA_2024_PROVINCES,
   canAccessClinicalRecords,
-  canAuthorizePhysicalTransfer,
   canDecideDisciplinaryProcess,
   canManagePenalControl,
   canManageRehabilitation,
@@ -343,7 +341,7 @@ function getDefaultDependencies(): ServerDependencies {
   };
 }
 
-function emptyProvinceStats(provinceId: ProvinceId): ProvinceStatistics {
+function emptyProvinceStats(_provinceId?: ProvinceId): ProvinceStatistics {
   return {
     periodId: '2024-Q4',
     activeInmates: 0,

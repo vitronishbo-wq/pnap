@@ -3118,9 +3118,6 @@ export interface TriagemEntradaSaude {
   updatedAt: string;
 }
 
-/** Alias de domínio para Visita Médica em Isolamento (consolidado com IsolationHealthTask) */
-export type VisitaMedicaIsolamento = IsolationHealthTask;
-
 export type TipoAtendimentoClinico =
   | 'CONSULTA_ROTINA'
   | 'URGENCIA'

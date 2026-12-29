@@ -217,6 +217,8 @@ export default function App() {
   const sessionUnlockedUidRef = useRef<string | null>(null);
   const activeSessionUidRef = useRef<string | null>(null);
   const justSignedInViaGoogleRef = useRef<boolean>(false);
+  const authEventSeqRef = useRef(0);
+  const lockTerminalRef = useRef<(options?: { skipQueuePrompt?: boolean }) => void>(() => {});
 
   const resetClientUiAndStoreSession = (options?: {
     preserveBannerNotice?: boolean;
@@ -387,7 +389,7 @@ export default function App() {
     const resetTimer = () => {
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
-        handleLockTerminal({ skipQueuePrompt: true });
+        lockTerminalRef.current({ skipQueuePrompt: true });
         setBannerNotice('Terminal bloqueado automaticamente por inatividade (15 min).');
       }, IDLE_TIMEOUT_MS);
     };
@@ -534,6 +536,7 @@ export default function App() {
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      const seq = ++authEventSeqRef.current;
       setFirebaseUser(user);
       if (!user) {
         setIsOfficialSession(false);
@@ -557,9 +560,13 @@ export default function App() {
         }
         return prev;
       });
+      if (seq !== authEventSeqRef.current) return;
       await syncFirebaseUserSession(user);
     });
-    return () => unsubscribe();
+    return () => {
+      authEventSeqRef.current += 1;
+      unsubscribe();
+    };
   }, []);
 
   const apiActive = Boolean(
@@ -739,6 +746,7 @@ export default function App() {
       setSessionStage('LOGIN_PORTAL');
     }
   };
+  lockTerminalRef.current = handleLockTerminal;
 
   const handleSubmitPinSetup = async (newPin: string, currentPin?: string) => {
     setAuthBusy(true);
@@ -863,7 +871,12 @@ export default function App() {
           setAuthError(offlineRes.error || 'PIN incorreto.');
           return;
         }
-        if (auth.currentUser && currentUser.uid) {
+        if (
+          auth.currentUser &&
+          currentUser.uid &&
+          auth.currentUser.uid === boundProfile.uid &&
+          currentUser.uid === boundProfile.uid
+        ) {
           pnapStore.setActiveSessionUid(currentUser.uid);
           activeSessionUidRef.current = currentUser.uid;
           sessionUnlockedUidRef.current = currentUser.uid;

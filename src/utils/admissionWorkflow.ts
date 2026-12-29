@@ -10,16 +10,13 @@ import type {
   DetentionLegalCategory,
   IdDocumentType,
   LegitimatingTitleStatus,
-  PenalClassificationStatus,
   PhysicalIntegrityLegacyDisplayStatus,
-  PhysicalPlacementStatus,
   PnapUser,
   ProvinceId,
   PsychicStateClassification,
   UrgentCommunicationRecord,
   UrgentCommunicationTrigger,
   UserRole,
-  WarrantEndorsementStatus,
   WarrantIssuerType
 } from '../types/pnap';
 import { computeSentenceLiquidation } from './penalDeadlinesEngine';
@@ -42,10 +39,6 @@ export const ALTERNATIVE_ID_DOCUMENT_TYPES: readonly IdDocumentType[] = [
 
 export function isValidIdDocumentType(value: unknown): value is IdDocumentType {
   return typeof value === 'string' && (VALID_ID_DOCUMENT_TYPES as readonly string[]).includes(value);
-}
-
-export function isAlternativeIdDocumentType(value: unknown): value is IdDocumentType {
-  return typeof value === 'string' && (ALTERNATIVE_ID_DOCUMENT_TYPES as readonly string[]).includes(value);
 }
 
 export const ADMISSION_MODALITY_LABELS: Record<AdmissionModality, string> = {

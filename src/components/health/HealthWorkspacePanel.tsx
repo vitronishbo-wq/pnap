@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -22,7 +22,6 @@ import {
   X
 } from 'lucide-react';
 import type {
-  AtendimentoClinico,
   DeathApparentCause,
   HealthOperationalCounters,
   HealthRecord,
@@ -41,7 +40,6 @@ import type {
   SanitaryInspectionChecklist,
   SanitaryInspectionChecklistItemStatus,
   SanitaryInspectionRecord,
-  SolicitacaoSaidaMedica,
   TipoAtendimentoClinico,
   TipoSolicitacaoSaidaMedica,
   TriagemEntradaSaude,
@@ -154,7 +152,8 @@ export const HealthWorkspacePanel: React.FC<HealthWorkspacePanelProps> = ({
   onOpenInmateDossierTab
 }) => {
   const isClinician = isClinicalHealthRole(currentUser);
-  const [, setStoreTick] = useState(0);
+  const [storeTick, setStoreTick] = useState(0);
+  const loadSeqRef = useRef(0);
   const [activeTab, setActiveTab] = useState<HealthTab>('TRIAGEM_72H');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -328,6 +327,7 @@ export const HealthWorkspacePanel: React.FC<HealthWorkspacePanelProps> = ({
   ].includes(currentUser.assignments.role);
 
   const loadData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     if (!apiActive) {
       if (isClinician) {
         setPendingDeaths(pnapStore.getPendingHealthDeaths(currentUser, provinceId));
@@ -340,24 +340,35 @@ export const HealthWorkspacePanel: React.FC<HealthWorkspacePanelProps> = ({
         const [countersRes, inspectionsRes] = await Promise.all([
           fetchHealthOperationalCountersViaApi(provinceId),
           canViewSanitaryInspections
-            ? fetchSanitaryInspectionsViaApi(provinceId).catch(() => ({ inspections: [] }))
+            ? fetchSanitaryInspectionsViaApi(provinceId)
             : Promise.resolve({ inspections: [] as SanitaryInspectionRecord[] })
         ]);
+        if (seq !== loadSeqRef.current) return;
         setLiveCounters(countersRes.counters);
         if (canViewSanitaryInspections) {
           pnapStore.syncLiveSanitaryInspections(inspectionsRes.inspections || []);
         }
       } else {
         const res = await fetchHealthWorkspaceViaApi(provinceId);
+        if (seq !== loadSeqRef.current) return;
         pnapStore.syncLiveHealthWorkspace(res);
         setLiveCounters(res.counters);
         setPendingDeaths(res.pendingDeaths || []);
         setLiveWorkFitnessQueue(res.workFitnessQueue || null);
       }
-    } catch {
-      // fallback transparente para cache local
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setFeedback({
+        type: 'err',
+        text:
+          err instanceof ApiClientError
+            ? err.message
+            : 'Falha ao sincronizar painel clínico com o servidor.'
+      });
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [apiActive, isClinician, canViewSanitaryInspections, provinceId, currentUser]);
 
@@ -368,50 +379,50 @@ export const HealthWorkspacePanel: React.FC<HealthWorkspacePanelProps> = ({
   // Dados locais/sincronizados — estritamente vazios para perfis não-clínicos
   const triagens72h = useMemo(
     () => (isClinician ? pnapStore.getHealthTriages(currentUser, provinceId) : []),
-    [isClinician, currentUser, provinceId]
+    [isClinician, currentUser, provinceId, storeTick]
   );
   const isolationTasks = useMemo(
     () => (isClinician ? pnapStore.getIsolationHealthTasks(currentUser) : []),
-    [isClinician, currentUser]
+    [isClinician, currentUser, storeTick]
   );
   const atendimentos = useMemo(
     () => (isClinician ? pnapStore.getHealthConsultations(currentUser, provinceId) : []),
-    [isClinician, currentUser, provinceId]
+    [isClinician, currentUser, provinceId, storeTick]
   );
   const prescricoes = useMemo(
     () => (isClinician ? pnapStore.getHealthPrescriptions(currentUser, provinceId) : []),
-    [isClinician, currentUser, provinceId]
+    [isClinician, currentUser, provinceId, storeTick]
   );
   const saidasMedicas = useMemo(
     () => (isClinician ? pnapStore.getHealthExitRequests(currentUser, provinceId) : []),
-    [isClinician, currentUser, provinceId]
+    [isClinician, currentUser, provinceId, storeTick]
   );
   const clinicalSummaries = useMemo(
     () => (isClinician ? pnapStore.getHealthClinicalSummaries(currentUser, provinceId) : []),
-    [isClinician, currentUser, provinceId]
+    [isClinician, currentUser, provinceId, storeTick]
   );
   const priorityFollowUps = useMemo(
     () => (isClinician ? pnapStore.getPriorityFollowUps(currentUser, provinceId) : []),
-    [isClinician, currentUser, provinceId]
+    [isClinician, currentUser, provinceId, storeTick]
   );
   const sanitaryInspections = useMemo(
     () =>
       canViewSanitaryInspections
         ? pnapStore.getSanitaryInspections(currentUser, provinceId)
         : [],
-    [canViewSanitaryInspections, currentUser, provinceId]
+    [canViewSanitaryInspections, currentUser, provinceId, storeTick]
   );
 
   const unitEstablishments = useMemo(
     () => pnapStore.getEstablishments(provinceId),
-    [provinceId]
+    [provinceId, storeTick]
   );
 
   const workFitnessQueue = useMemo<WorkFitnessQueueItem[]>(() => {
     if (!isClinician) return [];
     if (apiActive && liveWorkFitnessQueue) return liveWorkFitnessQueue;
     return pnapStore.getWorkFitnessQueueOffline(currentUser, provinceId);
-  }, [isClinician, apiActive, liveWorkFitnessQueue, currentUser, provinceId]);
+  }, [isClinician, apiActive, liveWorkFitnessQueue, currentUser, provinceId, storeTick]);
 
   const workFitnessPendingCount = useMemo(
     () =>
@@ -1076,6 +1087,8 @@ export const HealthWorkspacePanel: React.FC<HealthWorkspacePanelProps> = ({
       setExitHospital('');
       setExitEspecialidade('');
       setExitGuiaRef('');
+      setExitSaidaAt('');
+      setExitRetornoAt('');
       setExitJustificativa('');
       setExitUrgencia(false);
       setActiveTab('ENCAMINHAMENTO_EXTERNO');
@@ -3289,13 +3302,26 @@ export const HealthWorkspacePanel: React.FC<HealthWorkspacePanelProps> = ({
                 placeholder="Ref. Guia Médica (auto se vazio)"
                 className="bg-[#081220] border border-blue-900 rounded-lg px-2.5 py-2 text-white"
               />
-              <input
-                type="datetime-local"
-                value={exitSaidaAt}
-                onChange={(e) => setExitSaidaAt(e.target.value)}
-                aria-label="Data/hora sugerida saída"
-                className="bg-[#081220] border border-blue-900 rounded-lg px-2.5 py-2 text-white"
-              />
+              <label className="space-y-1 text-[11px] text-slate-300">
+                <span className="block">Data/Hora Sugerida de Saída</span>
+                <input
+                  type="datetime-local"
+                  value={exitSaidaAt}
+                  onChange={(e) => setExitSaidaAt(e.target.value)}
+                  aria-label="Data/hora sugerida saída"
+                  className="w-full bg-[#081220] border border-blue-900 rounded-lg px-2.5 py-2 text-white"
+                />
+              </label>
+              <label className="space-y-1 text-[11px] text-slate-300">
+                <span className="block">Retorno Previsto (opcional)</span>
+                <input
+                  type="datetime-local"
+                  value={exitRetornoAt}
+                  onChange={(e) => setExitRetornoAt(e.target.value)}
+                  aria-label="Data/hora prevista de retorno"
+                  className="w-full bg-[#081220] border border-blue-900 rounded-lg px-2.5 py-2 text-white"
+                />
+              </label>
             </div>
 
             <textarea

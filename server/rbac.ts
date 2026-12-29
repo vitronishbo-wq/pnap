@@ -1,17 +1,14 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import type {
-  Inmate,
   PnapUser,
   ProvinceId,
   UserRole,
   UserSecurityRecord
 } from '../src/types/pnap';
 import {
-  isInmateInUserScope,
   isPhysicalLocationInUserScope,
-  sanitizePnapUserForClient,
-  type PhysicalLocationTarget
+  sanitizePnapUserForClient
 } from '../src/utils/scopePolicy';
 
 export const RDPA_2024_PROVINCES: readonly ProvinceId[] = [
@@ -75,33 +72,6 @@ export interface SubUnitScopeTarget {
   pavilionId?: string;
   blockId?: string;
   cellId?: string;
-}
-
-export function canOperatePhysicalLocation(
-  user: PnapUser,
-  target: PhysicalLocationTarget
-): boolean {
-  if (!isValidProvinceId(target.provinceId)) return false;
-  if (user.assignments.role === 'AUDITOR_INSPECTOR') {
-    return false;
-  }
-  return isPhysicalLocationInUserScope(user, target);
-}
-
-export function canReadPhysicalLocation(
-  user: PnapUser,
-  target: PhysicalLocationTarget
-): boolean {
-  if (!isValidProvinceId(target.provinceId)) return false;
-  return isPhysicalLocationInUserScope(user, target);
-}
-
-export function canAccessInmateRecord(
-  user: PnapUser,
-  inmate: Pick<Inmate, 'provinceId' | 'establishmentId' | 'pavilionId' | 'blockId' | 'cellId'>
-): boolean {
-  if (!isValidProvinceId(inmate.provinceId)) return false;
-  return isInmateInUserScope(user, inmate);
 }
 
 export function canOperateEstablishment(
@@ -216,15 +186,6 @@ export function canRegisterPhysicalMovement(
   ];
   if (!allowed.includes(user.assignments.role)) return false;
   return canOperateEstablishment(user, provinceId, establishmentId, subUnit);
-}
-
-export function canAuthorizePhysicalTransfer(user: PnapUser, originProvinceId: string): boolean {
-  if (!isValidProvinceId(originProvinceId)) return false;
-  if (user.assignments.role === 'CENTRAL_ADMIN') return true;
-  if (user.assignments.role === 'AUDITOR_INSPECTOR' || user.assignments.role === 'HEALTH_SPECIALIST') {
-    return false;
-  }
-  return user.assignments.assignedProvinceId === originProvinceId;
 }
 
 export function canViewAuditLogs(user: PnapUser): boolean {

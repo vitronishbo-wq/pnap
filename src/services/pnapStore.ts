@@ -45,7 +45,6 @@ import {
   TransferOriginCheckoutData,
   TransferRouteIncident,
   AdmissionCourtRequestTask,
-  AdmissionIndividualPlan,
   AdmissionIntakeProperty,
   AdmissionMedicalTriage72h,
   AdmissionModality,
@@ -56,12 +55,10 @@ import {
   AdmissionPsychologyInterview,
   AdmissionRehabilitationIntake,
   AdmissionSpecialMedicalCondition,
-  AdmissionStageHistoryEntry,
   AdmissionStateIssuance,
   AdmissionWorkflowStage,
   AdministrativeFieldStatus,
   AgeVerificationStatus,
-  ConfidentialityAckStatus,
   JuvenileJurisdictionalReferralRecord,
   LegitimatingTitleStatus,
   PenalClassificationStatus,
@@ -78,7 +75,6 @@ import {
   EscapeIncidentData,
   ExitChecklistData,
   ExitLicenseRequestData,
-  ExitLicenseUsageRecord,
   ExitLicenseWorkflowStatus,
   ExtrapenalPassInfo,
   HealthRecord,
@@ -252,8 +248,7 @@ import {
 import {
   classifyPrecheckCandidates,
   inmateToNationalIndexItem,
-  normalizeCompactCode,
-  normalizeSearchText
+  normalizeCompactCode
 } from '../utils/inmateSearch';
 import { allocateCellOrProvisional } from '../utils/cellAllocation';
 import {
@@ -320,7 +315,6 @@ import {
   isValidIdDocumentType,
   isWarrantEndorsementApplicable,
   normalizeAdmissionModality,
-  resolveDefinitiveBlockByCrimeFamily,
   validateAdmissionTitleByModality,
   validateMinimumAdmissionAge16
 } from '../utils/admissionWorkflow';
@@ -341,8 +335,7 @@ import {
   hasValidDetentionTitle,
   isAutopsyMandatoryForDeath,
   validateChainReleaseLock,
-  validateConditionalParoleEligibilityForExit,
-  validateWarrantRequirementForRelease
+  validateConditionalParoleEligibilityForExit
 } from '../utils/exitWorkflow';
 import {
   canApproveExitLicenseAsDirector,
@@ -404,12 +397,7 @@ import {
   evaluateFurTransition,
   toCanonicalFurStatus
 } from '../utils/furStateMachine';
-import {
-  filterEstablishmentSubtreeForUser,
-  isInmateInUserScope,
-  isPhysicalLocationInUserScope,
-  type PhysicalLocationTarget
-} from '../utils/scopePolicy';
+import { filterEstablishmentSubtreeForUser } from '../utils/scopePolicy';
 
 function vacateCellOnlyOffline(
   est: EstablishmentProfile | undefined,
@@ -2488,18 +2476,6 @@ class PnapStoreService {
     return user.assignments.assignedProvinceId === provinceId;
   }
 
-  canOperatePhysicalLocation(
-    user: PnapUser,
-    target: PhysicalLocationTarget,
-    options?: { allowUnallocatedEstablishment?: boolean }
-  ): boolean {
-    return isPhysicalLocationInUserScope(user, target, options);
-  }
-
-  canOperateInmate(user: PnapUser, inmate: Inmate): boolean {
-    return isInmateInUserScope(user, inmate);
-  }
-
   canProvision(user: PnapUser): boolean {
     return user.assignments.role === 'CENTRAL_ADMIN';
   }
@@ -2622,38 +2598,10 @@ class PnapStoreService {
     this.notify();
   }
 
-  getHealthRecordsForInmateOffline(user: PnapUser, inmateId: string): HealthRecord[] {
-    if (user.assignments.role !== 'HEALTH_SPECIALIST') return [];
-    const inmate = this.inmates.find((i) => i.inmateId === inmateId);
-    if (!inmate || !this.canOperateProvince(user, inmate.provinceId)) return [];
-    return this.healthRecordsByInmate[inmateId] || [];
-  }
-
-  syncLiveAuditLogs(logs: AuditLogEvent[]) {
-    this.auditLogs = logs;
-    this.notify();
-  }
-
   syncLiveProvinceStats(statsMap: Record<string, ProvinceStatistics>, replaceAll = false) {
     this.provinceStats = replaceAll
       ? { ...statsMap }
       : { ...this.provinceStats, ...statsMap };
-    this.notify();
-  }
-
-  restoreDemoStats() {
-    if (
-      isApiConfigured() ||
-      (isProductionRuntime() && !this.sandboxDemoModeActive) ||
-      (!isDevLabEnvironment() && !isEvaluationModeEnabled())
-    ) {
-      return;
-    }
-    const restored: Record<string, ProvinceStatistics> = {};
-    Object.keys(PROVINCE_STATISTICS).forEach((provKey) => {
-      restored[provKey] = { ...PROVINCE_STATISTICS[provKey] };
-    });
-    this.provinceStats = restored;
     this.notify();
   }
 
@@ -2670,10 +2618,6 @@ class PnapStoreService {
     return (this.establishments[provinceId] || [])
       .map((est) => filterEstablishmentSubtreeForUser(user, est))
       .filter((est): est is EstablishmentProfile => Boolean(est));
-  }
-
-  getAllEstablishments(): Record<string, EstablishmentProfile[]> {
-    return this.establishments;
   }
 
   getProvinceStats(provinceId: string): ProvinceStatistics {
@@ -2696,10 +2640,6 @@ class PnapStoreService {
       ...stats,
       occupancyRate: Math.round(Number(stats.occupancyRate) || 0)
     };
-  }
-
-  getAllProvinceStats(): Record<string, ProvinceStatistics> {
-    return this.provinceStats;
   }
 
   getLegalTransitions(): LegalTransitionRecord[] {
@@ -3333,56 +3273,7 @@ class PnapStoreService {
     };
   }
 
-  // --- 5. TRANSFERÊNCIA FÍSICA (LUANDA → HUAMBO / ENTRE ESTABELECIMENTOS) ---
-  registerPhysicalTransfer(
-    user: PnapUser,
-    transferData: Omit<TransferRecord, 'transferId' | 'requestDate' | 'status'>
-  ): { success: boolean; message: string; record?: TransferRecord } {
-    const isCentral = user.assignments.role === 'CENTRAL_ADMIN';
-    const isOrigin = user.assignments.assignedProvinceId === transferData.originProvinceId;
-
-    if (!isCentral && !isOrigin) {
-      return {
-        success: false,
-        message: 'Acesso Negado: Apenas o comando da província de origem ou o Administrador Central podem emitir Guias de Transferência.'
-      };
-    }
-
-    const newTransfer: TransferRecord = {
-      ...transferData,
-      transferId: `trf-${Date.now()}`,
-      requestDate: new Date().toISOString().split('T')[0],
-      status: isCentral ? 'AUTORIZADO_CENTRAL' : 'PENDENTE'
-    };
-
-    this.physicalTransfers.unshift(newTransfer);
-
-    // Auditoria
-    this.auditLogs.unshift({
-      eventId: `evt-trf-${Date.now()}`,
-      timestamp: new Date().toISOString(),
-      userId: user.uid,
-      userName: user.profile.fullName,
-      userRole: user.assignments.role,
-      userScopeProvince: user.assignments.assignedProvinceId,
-      action: 'INMATE_PHYSICAL_TRANSFER_REQUEST',
-      targetResource: `pnap/transfers/${newTransfer.transferId}`,
-      details: `Guia de Transferência Física: ${newTransfer.inmateName} de ${newTransfer.originProvinceId.toUpperCase()} para ${newTransfer.destinationProvinceId.toUpperCase()}. Escolta: ${newTransfer.securityEscort}.`,
-      ipAddress: '10.0.0.1 (Terminal PNAP)',
-      jurisdictionStatus: 'AUTHORIZED'
-    });
-
-    this.notify();
-    return {
-      success: true,
-      message: isCentral 
-        ? `Guia de Transferência Autorizada pelo Director Geral: ${newTransfer.inmateName} pronto para escolta para ${newTransfer.destinationProvinceId.toUpperCase()}.`
-        : `Solicitação de Guia de Transferência enviada para autorização central da Direcção Geral.`,
-      record: newTransfer
-    };
-  }
-
-  // --- 6. REGISTO DE SAÍDA, PASSE EXTRAPENAL, EVASÃO & ÓBITO TERMINAL (NEP) ---
+  // --- 5. REGISTO DE SAÍDA, PASSE EXTRAPENAL, EVASÃO & ÓBITO TERMINAL (NEP) ---
   registerInmateExit(
     user: PnapUser,
     exitData: {

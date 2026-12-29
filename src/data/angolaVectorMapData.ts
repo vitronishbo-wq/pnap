@@ -17,8 +17,6 @@ export interface ProjectedProvince {
   pathD: string;
 }
 
-export const ANGOLA_VIEWBOX = "0 0 500 550";
-
 export const ANGOLA_PROJECTED_PROVINCES: ProjectedProvince[] = [
   {
     "provinceId": "zaire",

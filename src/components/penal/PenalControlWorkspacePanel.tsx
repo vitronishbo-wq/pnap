@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calculator,
   ExternalLink,
@@ -51,7 +51,7 @@ import {
   todayIsoDate
 } from '../../utils/penalDeadlinesEngine';
 import { resolveCustodyFromInmate } from '../../utils/furStateMachine';
-import { inmateToNationalIndexItem, normalizeSearchText } from '../../utils/inmateSearch';
+import { normalizeSearchText } from '../../utils/inmateSearch';
 import { InmateSmartFinder } from '../shared/InmateSmartFinder';
 import { CpaCrimeCombobox } from '../shared/CpaCrimeCombobox';
 import {
@@ -143,7 +143,8 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
     'PENAL_CONTROL'
   ].includes(role);
 
-  const [, setStoreTick] = useState(0);
+  const [storeTick, setStoreTick] = useState(0);
+  const loadSeqRef = useRef(0);
   const [activeTab, setActiveTab] = useState<PenalControlTab>(initialTab || 'PREVENTIVOS');
   const [searchTerm, setSearchTerm] = useState('');
   const [onlyCritical, setOnlyCritical] = useState(false);
@@ -321,6 +322,7 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
 
   const loadWorkspace = useCallback(
     async (customPrepDays?: number) => {
+      const seq = ++loadSeqRef.current;
       if (isHealthBlocked) return;
       const effectiveDays = customPrepDays ?? lcPrepDays;
       if (!apiActive) {
@@ -332,14 +334,16 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
       setLoading(true);
       try {
         const res = await fetchPenalControlWorkspaceViaApi(provinceId, effectiveDays);
+        if (seq !== loadSeqRef.current) return;
         pnapStore.hydratePenalControlWorkspaceFromApi(res);
         setLiveKpis(res.kpis);
       } catch (err) {
-        if (err instanceof ApiClientError) {
-          setFeedback({ type: 'err', text: err.message });
-        }
+        if (seq !== loadSeqRef.current) return;
+        handleApiError(err, 'Erro ao carregar painel de controlo penal.');
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [apiActive, currentUser, isHealthBlocked, lcPrepDays, provinceId]
@@ -351,7 +355,7 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
 
   const workspace = useMemo(() => {
     return pnapStore.getPenalControlWorkspaceOffline(currentUser, provinceId, lcPrepDays);
-  }, [currentUser, provinceId, lcPrepDays]);
+  }, [currentUser, provinceId, lcPrepDays, storeTick]);
 
   const kpis = liveKpis || workspace.kpis;
   const todayIso = todayIsoDate();
@@ -595,10 +599,27 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
       expectedVersion: addInmate.version
     };
 
+    const resetAddProcessModal = () => {
+      setShowAddProcModal(false);
+      setAddSelectedIdx(null);
+      setAddInmate(null);
+      setAddProcNum('');
+      setAddJudge('');
+      setAddCrime('');
+      setAddArticle('');
+      setAddSelectedCpaOption(null);
+      setAddScreenBlock('');
+      setAddDetentionTitleRef('');
+      setAddComplexRef('');
+      setAddAcrescimo4mRef('');
+      setAddGuiaRef('');
+      setAddTransitDate('');
+    };
+
     if (!apiActive) {
       const res = pnapStore.addJudicialProcessOffline(currentUser, addInmate.inmateId, payload);
       setFeedback({ type: res.success ? 'ok' : 'err', text: res.message });
-      if (res.success) setShowAddProcModal(false);
+      if (res.success) resetAddProcessModal();
       return;
     }
 
@@ -608,7 +629,7 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
       pnapStore.upsertLiveInmate(res.inmate);
       await loadWorkspace();
       setFeedback({ type: 'ok', text: `Processo ${res.process.processNumber} registado.` });
-      setShowAddProcModal(false);
+      resetAddProcessModal();
     } catch (err) {
       handleApiError(err, 'Erro ao registar processo.');
     } finally {
@@ -1632,6 +1653,14 @@ export const PenalControlWorkspacePanel: React.FC<PenalControlWorkspacePanelProp
                 placeholder="Tribunal / Secção *"
                 className="bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white"
                 required
+              />
+              <input
+                type="text"
+                value={addJudge}
+                onChange={(e) => setAddJudge(e.target.value)}
+                placeholder="Juiz / Magistrado Titular (opcional)"
+                aria-label="Juiz ou Magistrado Titular"
+                className="bg-[#10233f] border border-blue-800 rounded-xl px-3 py-2 text-white sm:col-span-2"
               />
               <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-2 items-start">
                 <select

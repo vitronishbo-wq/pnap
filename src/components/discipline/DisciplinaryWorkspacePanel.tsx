@@ -22,7 +22,6 @@ import type {
   IsolationHealthTask,
   NationalInmateIndexItem,
   PnapUser,
-  ProcessoDisciplinar,
   ProvinceId
 } from '../../types/pnap';
 import { pnapStore } from '../../services/pnapStore';
@@ -206,12 +205,14 @@ export const DisciplinaryWorkspacePanel: React.FC<DisciplinaryWorkspacePanelProp
       return;
     }
 
+    let cancelled = false;
     Promise.all([
       fetchProvinceEstablishmentsViaApi(selectedCase.provinceId),
       fetchProvinceInmatesViaApi(selectedCase.provinceId),
       fetchIsolationHealthTasksViaApi({ processoId: selectedCase.id })
     ])
       .then(([estRes, inmRes, tRes]) => {
+        if (cancelled) return;
         setUnitEstablishments(estRes.establishments || []);
         setUnitInmates(
           (inmRes.inmates || []).filter((i) => i.establishmentId === selectedCase.estabelecimentoId)
@@ -219,12 +220,16 @@ export const DisciplinaryWorkspacePanel: React.FC<DisciplinaryWorkspacePanelProp
         setHealthTasks(tRes.tasks || []);
       })
       .catch(() => {
+        if (cancelled) return;
         setUnitEstablishments(pnapStore.getEstablishments(selectedCase.provinceId));
         setUnitInmates(
           pnapStore.getInmates().filter((i) => i.establishmentId === selectedCase.estabelecimentoId)
         );
         setHealthTasks(pnapStore.getIsolationHealthTasks(currentUser, selectedCase.furId, selectedCase.id));
       });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedCase?.id, apiActive, currentUser]);
 
   // KPIs exatos da spec

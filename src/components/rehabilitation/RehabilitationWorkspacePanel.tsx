@@ -1,9 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
   Briefcase,
-  CheckCircle2,
   ClipboardCheck,
   Clock,
   ExternalLink,
@@ -17,7 +16,6 @@ import {
   RefreshCw,
   Scale,
   Search,
-  ShieldAlert,
   X
 } from 'lucide-react';
 import type {
@@ -26,7 +24,6 @@ import type {
   MatriculaEnsinoFormacao,
   ModalidadeEnsinoFormacao,
   NationalInmateIndexItem,
-  ParecerReabilitacao,
   ParecerReabilitacaoEstado,
   PlanoIndividualReabilitacao,
   PnapUser,
@@ -118,7 +115,8 @@ export const RehabilitationWorkspacePanel: React.FC<RehabilitationWorkspacePanel
   const role = currentUser.assignments.role;
   const isHealthBlocked = role === 'HEALTH_SPECIALIST';
 
-  const [, setStoreTick] = useState(0);
+  const [storeTick, setStoreTick] = useState(0);
+  const loadSeqRef = useRef(0);
   const [activeTab, setActiveTab] = useState<RehabWorkspaceTab>(initialTab || 'OBSERVACAO');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -266,26 +264,40 @@ export const RehabilitationWorkspacePanel: React.FC<RehabilitationWorkspacePanel
   }, [initialFurId]);
 
   const loadData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     if (isHealthBlocked || !apiActive) return;
     setLoading(true);
     try {
-      const [wsRes, admRes, inmRes] = await Promise.all([
+      const [wsRes, admRes, inmRes] = await Promise.allSettled([
         fetchRehabilitationWorkspaceViaApi(provinceId),
-        fetchAdmissionsViaApi().catch(() => null),
-        fetchProvinceInmatesViaApi(provinceId).catch(() => null)
+        fetchAdmissionsViaApi(),
+        fetchProvinceInmatesViaApi(provinceId)
       ]);
-      pnapStore.syncLiveRehabWorkspace(wsRes);
-      setLiveKpis(wsRes.kpis);
-      if (admRes?.admissions) {
-        pnapStore.syncLiveAdmissions(admRes.admissions);
+      if (seq !== loadSeqRef.current) return;
+      if (wsRes.status !== 'fulfilled') {
+        throw wsRes.reason;
       }
-      if (inmRes?.inmates) {
-        pnapStore.syncLiveInmates(provinceId, inmRes.inmates);
+      pnapStore.syncLiveRehabWorkspace(wsRes.value);
+      setLiveKpis(wsRes.value.kpis);
+      if (admRes.status === 'fulfilled' && admRes.value?.admissions) {
+        pnapStore.syncLiveAdmissions(admRes.value.admissions);
       }
-    } catch {
-      // Fallback para pnapStore local
+      if (inmRes.status === 'fulfilled' && inmRes.value?.inmates) {
+        pnapStore.syncLiveInmates(provinceId, inmRes.value.inmates);
+      }
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setFeedback({
+        type: 'err',
+        text:
+          err instanceof ApiClientError
+            ? err.message
+            : 'Falha ao sincronizar painel de reabilitação com o servidor.'
+      });
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [apiActive, isHealthBlocked, provinceId]);
 
@@ -295,8 +307,7 @@ export const RehabilitationWorkspacePanel: React.FC<RehabilitationWorkspacePanel
 
   const workspace = useMemo(
     () => pnapStore.getRehabilitationWorkspaceOffline(currentUser, provinceId),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [currentUser, provinceId, loading]
+    [currentUser, provinceId, storeTick]
   );
 
   const scopedInmates = useMemo(() => {
@@ -309,16 +320,14 @@ export const RehabilitationWorkspacePanel: React.FC<RehabilitationWorkspacePanel
         return custody !== 'LIBERTADO' && custody !== 'FALECIDO' && !inm.isTerminalClosure;
       })
       .filter((inm) => canConsultRehabRecords(currentUser, inm.provinceId, inm.establishmentId).allowed);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser, provinceId, isHealthBlocked, loading]);
+  }, [currentUser, provinceId, isHealthBlocked, storeTick]);
 
   const scopedAdmissions = useMemo(() => {
     if (isHealthBlocked) return [];
     return pnapStore
       .getAdmissions()
       .filter((a) => canConsultRehabRecords(currentUser, a.provinceId, a.establishmentId).allowed);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser, provinceId, isHealthBlocked, loading]);
+  }, [currentUser, isHealthBlocked, storeTick]);
 
   const latestAdmissionByFur = useMemo(() => {
     const map = new Map<string, AdmissionRecord>();

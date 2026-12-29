@@ -464,10 +464,18 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
       return;
     }
 
+    let cancelled = false;
+
     if (activeTab === 'legal' && !isHealthSpecialist) {
       fetchInmateProcessesViaApi(inmate.inmateId)
-        .then((res) => setProcesses(res.processes))
-        .catch(() => {});
+        .then((res) => {
+          if (!cancelled) setProcesses(res.processes);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setProcesses(pnapStore.getProcessesForInmateOffline(inmate.inmateId));
+          }
+        });
     } else if (activeTab === 'health') {
       if (!isHealthSpecialist) {
         setClinicalDenied(true);
@@ -481,6 +489,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
       } else {
         fetchHealthRecordsViaApi(inmate.inmateId)
           .then((res) => {
+            if (cancelled) return;
             setClinicalDenied(false);
             setHealthRecords(res.records);
             const wfList = res.workFitnessRecords || [];
@@ -499,6 +508,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
             );
           })
           .catch((err) => {
+            if (cancelled) return;
             if (err instanceof ApiClientError && err.status === 403) {
               setClinicalDenied(true);
             } else {
@@ -512,12 +522,14 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
           });
         fetchHealthWorkspaceViaApi(inmate.provinceId)
           .then((res) => {
+            if (cancelled) return;
             pnapStore.syncLiveHealthWorkspace(res);
             setClinicalTriages(res.triagens72h.filter((t) => t.furId === inmate.inmateId));
             setClinicalConsults(res.atendimentos.filter((a) => a.furId === inmate.inmateId));
             setClinicalPrescriptions(res.prescricoes.filter((p) => p.furId === inmate.inmateId));
           })
           .catch(() => {
+            if (cancelled) return;
             setClinicalTriages(pnapStore.getHealthTriages(currentUser, undefined, inmate.inmateId));
             setClinicalConsults(
               pnapStore.getHealthConsultations(currentUser, undefined, inmate.inmateId)
@@ -527,19 +539,28 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
             );
           });
         fetchIsolationHealthTasksViaApi({ furId: inmate.inmateId })
-          .then((res) => setIsolationHealthTasks(res.tasks || []))
-          .catch(() =>
-            setIsolationHealthTasks(
-              pnapStore.getIsolationHealthTasks(currentUser, inmate.inmateId)
-            )
-          );
+          .then((res) => {
+            if (!cancelled) setIsolationHealthTasks(res.tasks || []);
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setIsolationHealthTasks(
+                pnapStore.getIsolationHealthTasks(currentUser, inmate.inmateId)
+              );
+            }
+          });
       }
     } else if (activeTab === 'rehabilitation' && !isHealthSpecialist) {
       fetchInmateMovementsViaApi(inmate.inmateId)
-        .then((res) => setMovements(res.movements))
-        .catch(() => {});
+        .then((res) => {
+          if (!cancelled) setMovements(res.movements);
+        })
+        .catch(() => {
+          if (!cancelled) setMovements(pnapStore.getMovementsForInmate(inmate.inmateId));
+        });
       fetchRehabilitationWorkspaceViaApi(inmate.provinceId)
         .then((res) => {
+          if (cancelled) return;
           pnapStore.syncLiveRehabWorkspace(res);
           const r = pnapStore.getRehabRecordsForFur(inmate.inmateId);
           setRehabPlans(r.plans);
@@ -548,6 +569,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
           setRehabOpinions(r.opinions);
         })
         .catch(() => {
+          if (cancelled) return;
           const r = pnapStore.getRehabRecordsForFur(inmate.inmateId);
           setRehabPlans(r.plans);
           setRehabEducations(r.educations);
@@ -556,6 +578,7 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
         });
       fetchAdmissionsViaApi()
         .then((res) => {
+          if (cancelled) return;
           pnapStore.syncLiveAdmissions(res.admissions);
           setFurAdmissions(
             res.admissions
@@ -563,19 +586,21 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
               .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
           );
         })
-        .catch(() =>
+        .catch(() => {
+          if (cancelled) return;
           setFurAdmissions(
             pnapStore
               .getAdmissions()
               .filter((a) => a.inmateId === inmate.inmateId)
               .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-          )
-        );
+          );
+        });
       Promise.all([
         fetchProvinceEstablishmentsViaApi(inmate.provinceId),
         fetchProvinceInmatesViaApi(inmate.provinceId)
       ])
         .then(([estRes, inmRes]) => {
+          if (cancelled) return;
           const foundEst = estRes.establishments.find(
             (e) => e.establishmentId === inmate.establishmentId
           );
@@ -584,16 +609,26 @@ export const InmateDossierModal: React.FC<InmateDossierModalProps> = ({
             inmRes.inmates.filter((item) => item.establishmentId === inmate.establishmentId)
           );
         })
-        .catch(() => loadOfflineUnitContext());
+        .catch(() => {
+          if (!cancelled) loadOfflineUnitContext();
+        });
     } else if (activeTab === 'disciplinary' && !isHealthSpecialist) {
       fetchDisciplinaryCasesViaApi({ furId: inmate.inmateId })
-        .then((res) => setFormalDisciplinaryCases(res.cases || []))
-        .catch(() =>
-          setFormalDisciplinaryCases(
-            pnapStore.getDisciplinaryCases(currentUser, undefined, inmate.inmateId)
-          )
-        );
+        .then((res) => {
+          if (!cancelled) setFormalDisciplinaryCases(res.cases || []);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setFormalDisciplinaryCases(
+              pnapStore.getDisciplinaryCases(currentUser, undefined, inmate.inmateId)
+            );
+          }
+        });
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeTab, apiActive, inmate.inmateId, inmate.provinceId, inmate.establishmentId, isHealthSpecialist, currentUser]);
 
   const handleError = (err: unknown, fallback: string) => {

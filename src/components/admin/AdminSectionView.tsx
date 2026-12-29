@@ -183,33 +183,59 @@ export const AdminSectionView: React.FC<AdminSectionViewProps> = ({
   useEffect(() => {
     setActionNotice(null);
     if (!apiActive) return;
+    let cancelled = false;
     if (sectionId === 'auditoria_historico' || sectionId === 'seguranca_sessoes') {
       fetchAuditLogsViaApi()
-        .then((res) => setAuditLogs(res.logs))
-        .catch(() => setAuditLogs([]));
+        .then((res) => {
+          if (!cancelled) setAuditLogs(res.logs);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setAuditLogs([]);
+          setActionNotice({
+            type: 'err',
+            text:
+              err instanceof Error ? err.message : 'Falha ao carregar registos de auditoria.'
+          });
+        });
     } else if (sectionId === 'catalogos_institucionais') {
       fetchCatalogsViaApi()
-        .then((res) => setCatalogs(res.catalogs))
-        .catch(() => setCatalogs([]));
+        .then((res) => {
+          if (!cancelled) setCatalogs(res.catalogs);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setCatalogs([]);
+          setActionNotice({
+            type: 'err',
+            text:
+              err instanceof Error ? err.message : 'Falha ao carregar catálogos institucionais.'
+          });
+        });
     } else if (sectionId === 'integracoes') {
       checkApiHealth()
-        .then((res) =>
+        .then((res) => {
+          if (cancelled) return;
           setApiHealth({
             checked: true,
             ok: res.status === 'ok',
             firebaseAdmin: res.configured?.firebaseAdmin,
             gemini: res.configured?.gemini,
             timestamp: res.timestamp
-          })
-        )
-        .catch((err) =>
+          });
+        })
+        .catch((err) => {
+          if (cancelled) return;
           setApiHealth({
             checked: true,
             ok: false,
             error: err instanceof Error ? err.message : 'API inacessível'
-          })
-        );
+          });
+        });
     }
+    return () => {
+      cancelled = true;
+    };
   }, [apiActive, sectionId]);
 
   const meta = ADMIN_SECTIONS.find((s) => s.id === sectionId);

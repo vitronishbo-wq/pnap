@@ -105,8 +105,7 @@ import {
   evaluatePreventiveDetentionSla,
   isAutopsyMandatoryForDeath,
   validateChainReleaseLock,
-  validateConditionalParoleEligibilityForExit,
-  validateWarrantRequirementForRelease
+  validateConditionalParoleEligibilityForExit
 } from '../utils/exitWorkflow';
 import { evaluateInmatePenalDeadlinesSummary } from '../utils/penalDeadlinesEngine';
 import {
@@ -165,7 +164,6 @@ import {
   Truck,
   RotateCcw,
   RefreshCw,
-  ShieldCheck,
   Search,
   UserCheck,
   Clock,
@@ -919,11 +917,16 @@ export const EntradaSaidaModal: React.FC<EntradaSaidaModalProps> = ({
   useEffect(() => {
     if (!presetExitTransferInmate) return;
     setExitSelectedItem(presetExitTransferInmate);
-    if (apiActive) {
-      fetchInmateByIdViaApi(presetExitTransferInmate.inmateId)
-        .then((res) => setExitHydratedInmate(res.inmate))
-        .catch(() => {});
-    }
+    if (!apiActive) return;
+    let cancelled = false;
+    fetchInmateByIdViaApi(presetExitTransferInmate.inmateId)
+      .then((res) => {
+        if (!cancelled) setExitHydratedInmate(res.inmate);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [presetExitTransferInmate, apiActive]);
 
   const selectedModalityMeta = EXIT_MODALITIES.find((m) => m.id === exitModality);

@@ -10,7 +10,6 @@ import type {
   PlanoIndividualReabilitacao,
   PnapUser,
   Prescricao,
-  PriorityClinicalFollowUp,
   PriorityFollowUpCategory,
   PriorityFollowUpLevel,
   PriorityFollowUpStatus,

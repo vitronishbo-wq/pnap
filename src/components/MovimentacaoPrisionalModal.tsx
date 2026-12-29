@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   LogIn,
@@ -122,6 +122,9 @@ export const MovimentacaoPrisionalModal: React.FC<MovimentacaoPrisionalModalProp
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Base Única de Movimentações
+  const movementsSeqRef = useRef(0);
+  const extSelectSeqRef = useRef(0);
+  const relocSelectSeqRef = useRef(0);
   const [apiMovements, setApiMovements] = useState<MovementRecord[] | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<MovementOperationCategory | 'ALL'>('ALL');
   const [ledgerQuery, setLedgerQuery] = useState('');
@@ -179,20 +182,33 @@ export const MovimentacaoPrisionalModal: React.FC<MovimentacaoPrisionalModalProp
   }, []);
 
   const loadApiMovements = async () => {
+    const seq = ++movementsSeqRef.current;
     if (!apiActive) return;
     try {
       const res = await fetchMovementsViaApi({
         ...(currentUser.assignments.role === 'CENTRAL_ADMIN' ? { provinceId } : {}),
         limit: 120
       });
+      if (seq !== movementsSeqRef.current) return;
       setApiMovements(res.movements);
-    } catch {
+    } catch (err) {
+      if (seq !== movementsSeqRef.current) return;
       setApiMovements(null);
+      setFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao carregar movimentações do servidor (a apresentar cache local).'
+      });
     }
   };
 
   useEffect(() => {
     void loadApiMovements();
+    return () => {
+      movementsSeqRef.current += 1;
+    };
   }, [apiActive, provinceId]);
 
   const operationalProvinceId: ProvinceId =
@@ -416,7 +432,9 @@ export const MovimentacaoPrisionalModal: React.FC<MovimentacaoPrisionalModalProp
   );
 
   const handleSelectExternalInmate = async (item: NationalInmateIndexItem) => {
+    const seq = ++extSelectSeqRef.current;
     setExtSelectedItem(item);
+    setExtHydratedInmate(null);
     setFeedback(null);
     if (focusPanel === 'returns_regularization') {
       const st = resolveIndexCustodyState(item);
@@ -431,16 +449,19 @@ export const MovimentacaoPrisionalModal: React.FC<MovimentacaoPrisionalModalProp
     if (apiActive) {
       try {
         const res = await fetchInmateByIdViaApi(item.inmateId);
+        if (seq !== extSelectSeqRef.current) return;
         setExtHydratedInmate(res.inmate);
         pnapStore.upsertLiveInmate(res.inmate);
       } catch {
-        setExtHydratedInmate(null);
+        if (seq === extSelectSeqRef.current) setExtHydratedInmate(null);
       }
     }
   };
 
   const handleSelectRelocInmate = async (item: NationalInmateIndexItem) => {
+    const seq = ++relocSelectSeqRef.current;
     setRelocSelectedItem(item);
+    setRelocHydratedInmate(null);
     setFeedback(null);
     if (apiActive) {
       try {
@@ -450,6 +471,7 @@ export const MovimentacaoPrisionalModal: React.FC<MovimentacaoPrisionalModalProp
           fetchProvinceEstablishmentsViaApi(item.provinceId).catch(() => ({ establishments: [] })),
           fetchAdmissionsViaApi().catch(() => ({ admissions: [] }))
         ]);
+        if (seq !== relocSelectSeqRef.current) return;
         const hydrated = inmRes.inmate;
         setRelocHydratedInmate(hydrated);
         pnapStore.upsertLiveInmate(hydrated);
@@ -466,7 +488,7 @@ export const MovimentacaoPrisionalModal: React.FC<MovimentacaoPrisionalModalProp
           setIsolationAction('ENTRADA');
         }
       } catch {
-        setRelocHydratedInmate(null);
+        if (seq === relocSelectSeqRef.current) setRelocHydratedInmate(null);
       }
     } else {
       const localInm = pnapStore.getInmates().find((i) => i.inmateId === item.inmateId);

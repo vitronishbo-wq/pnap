@@ -23,7 +23,6 @@ import type {
   MovementRecord,
   MovementType,
   PnapUser,
-  PrecheckCandidateMatch,
   PrecheckRecommendedFlow,
   ProfileFieldAuditEntry,
   ProvinceId,

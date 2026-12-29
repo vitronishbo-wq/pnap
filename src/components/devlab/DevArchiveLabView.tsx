@@ -782,7 +782,7 @@ export const DevArchiveLabView: React.FC<DevArchiveLabViewProps> = ({
                     </div>
 
                     {/* Parâmetros da Operação */}
-                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 text-xs">
                       <select
                         value={targetProvince}
                         onChange={(e) => setTargetProvince(e.target.value as ProvinceId)}
@@ -807,6 +807,14 @@ export const DevArchiveLabView: React.FC<DevArchiveLabViewProps> = ({
                         value={courtInput}
                         onChange={(e) => setCourtInput(e.target.value)}
                         placeholder="Tribunal"
+                        className="bg-[#081220] border border-blue-900/70 rounded-lg px-2 py-1.5 text-white"
+                      />
+                      <input
+                        type="text"
+                        value={crimeInput}
+                        onChange={(e) => setCrimeInput(e.target.value)}
+                        placeholder="Tipologia Criminal"
+                        aria-label="Tipologia Criminal"
                         className="bg-[#081220] border border-blue-900/70 rounded-lg px-2 py-1.5 text-white"
                       />
                       <input

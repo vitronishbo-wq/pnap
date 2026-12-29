@@ -6,7 +6,6 @@ import type {
   Inmate,
   MatriculaEnsinoFormacao,
   ModalidadeEnsinoFormacao,
-  ParecerReabilitacao,
   PlanoIndividualReabilitacao,
   PnapUser,
   ProvinceId,
@@ -504,12 +503,3 @@ export function buildBoundedOperationIds(existing: string[] | undefined, operati
   return [...list, trimmed].slice(-25);
 }
 
-export function getLatestOpinionForInmate(
-  opinions: ParecerReabilitacao[],
-  furId: string,
-  internamentoId?: string
-): ParecerReabilitacao | undefined {
-  return opinions
-    .filter((o) => o.furId === furId && (!internamentoId || o.internamentoId === internamentoId))
-    .sort((a, b) => b.dataParecer.localeCompare(a.dataParecer))[0];
-}

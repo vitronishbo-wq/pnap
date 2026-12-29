@@ -80,6 +80,7 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [exitBusyVisitId, setExitBusyVisitId] = useState<string | null>(null);
   const exitOpIdsRef = useRef<Map<string, string>>(new Map());
+  const aggregatesSeqRef = useRef(0);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Sub-formulário inline: adicionar visitante na FUR
@@ -111,6 +112,7 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
   }, []);
 
   const refreshUnitAggregates = () => {
+    const seq = ++aggregatesSeqRef.current;
     if (!apiActive) {
       setUnitVisitors(pnapStore.getVisitorsFromFursOffline(currentUser));
       setUnitVisits(pnapStore.getVisitsFromFursOffline(currentUser));
@@ -118,14 +120,27 @@ export const VisitantesModal: React.FC<VisitantesModalProps> = ({
     }
     Promise.all([fetchVisitorsViaApi(), fetchVisitsViaApi()])
       .then(([vRes, vstRes]) => {
+        if (seq !== aggregatesSeqRef.current) return;
         setUnitVisitors(vRes.visitors);
         setUnitVisits(vstRes.visits);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (seq !== aggregatesSeqRef.current) return;
+        setFeedback({
+          type: 'err',
+          text:
+            err instanceof Error
+              ? err.message
+              : 'Falha ao carregar visitantes e visitas da unidade.'
+        });
+      });
   };
 
   useEffect(() => {
     refreshUnitAggregates();
+    return () => {
+      aggregatesSeqRef.current += 1;
+    };
   }, [apiActive, provinceId, currentUser.uid]);
 
   const role = currentUser.assignments.role;
