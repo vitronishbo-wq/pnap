@@ -9,6 +9,12 @@ export function isDevLabEnvironment(): boolean {
   if (import.meta.env?.PROD === true) {
     return false;
   }
+  if (
+    import.meta.env?.MODE === 'test' ||
+    (typeof process !== 'undefined' && process.env?.NODE_ENV === 'test')
+  ) {
+    return false;
+  }
   return import.meta.env?.DEV === true;
 }
 

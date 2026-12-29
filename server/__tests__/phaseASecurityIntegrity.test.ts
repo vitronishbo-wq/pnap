@@ -542,8 +542,12 @@ test('Fase A.1 (HTTP & Audit): writeAuditLog e respostas de erro HTTP nunca exp�
 });
 
 test('Fase A.2: resetSessionState() limpa RAM entre sessões e isola fila offline por UID', () => {
+  const prevEvalMode = process.env.VITE_ENABLE_EVALUATION_MODE;
+  const prevNodeEnv = process.env.NODE_ENV;
   try {
     // Em runtime sem DEV/Eval ativo, enterSandboxDemoMode não semeia dados mock
+    delete process.env.VITE_ENABLE_EVALUATION_MODE;
+    process.env.NODE_ENV = 'test';
     pnapStore.resetSessionState({ clearOfflineQueues: true });
     pnapStore.enterSandboxDemoMode('usr-uid-a');
     assert.equal(pnapStore.getInmates().length, 0);
@@ -609,6 +613,10 @@ test('Fase A.2: resetSessionState() limpa RAM entre sessões e isola fila offlin
     assert.equal(recordsA.some((r) => r.operationId === opA && r.uid === actorA.uid), true);
     assert.equal(pnapStore.getOfflineSyncStatus(opA), 'PENDING_SYNC');
   } finally {
+    if (prevEvalMode === undefined) delete process.env.VITE_ENABLE_EVALUATION_MODE;
+    else process.env.VITE_ENABLE_EVALUATION_MODE = prevEvalMode;
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
     pnapStore.resetSessionState({ clearOfflineQueues: true });
     pnapStore.restoreLocalTestDemoSeed();
   }
