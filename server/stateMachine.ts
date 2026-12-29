@@ -12624,6 +12624,44 @@ export async function resolveAdmissionPendencyTransactional(
       const prevMatLockKey = buildIdentityLockKey('', inmate.profile.matricula);
       const prevCompactMatLockKey = buildCompactMatriculaLockKey(inmate.profile.matricula);
 
+      const lockKeysToDelete: string[] = [];
+
+      if (targetDocType === 'BI') {
+        if (oldLockKey && oldLockKey !== targetLockKey && oldLockKey.startsWith('mat-')) {
+          lockKeysToDelete.push(oldLockKey);
+        }
+        const readKeys: string[] = [];
+        if (prevMatLockKey !== targetLockKey && prevMatLockKey !== oldLockKey) {
+          readKeys.push(prevMatLockKey);
+        }
+        if (
+          prevCompactMatLockKey !== targetLockKey &&
+          prevCompactMatLockKey !== oldLockKey &&
+          prevCompactMatLockKey !== prevMatLockKey
+        ) {
+          readKeys.push(prevCompactMatLockKey);
+        }
+        if (oldAltLockKey && oldAltLockKey !== targetLockKey && !readKeys.includes(oldAltLockKey)) {
+          readKeys.push(oldAltLockKey);
+        }
+        const readSnaps = await Promise.all(
+          readKeys.map((key) => tx.get(db.collection('pnap_identity_locks').doc(key)))
+        );
+        readSnaps.forEach((snap, idx) => {
+          if (snap.exists && (snap.data() as IdentityLock).inmateId === inmate.inmateId) {
+            lockKeysToDelete.push(readKeys[idx]);
+          }
+        });
+        if (oldAltLockKey && oldAltLockKey !== targetLockKey) {
+          delete updatedInmate.alternativeDocLockKey;
+        }
+      } else if (oldAltLockKey && oldAltLockKey !== targetLockKey) {
+        const oldAltSnap = await tx.get(db.collection('pnap_identity_locks').doc(oldAltLockKey));
+        if (oldAltSnap.exists && (oldAltSnap.data() as IdentityLock).inmateId === inmate.inmateId) {
+          lockKeysToDelete.push(oldAltLockKey);
+        }
+      }
+
       const promotedLock: IdentityLock = {
         lockKey: targetLockKey,
         inmateId: inmate.inmateId,
@@ -12637,41 +12675,8 @@ export async function resolveAdmissionPendencyTransactional(
         lastUpdated: nowIso
       };
       tx.set(db.collection('pnap_identity_locks').doc(targetLockKey), cleanUndefined(promotedLock));
-
-      if (targetDocType === 'BI') {
-        if (oldLockKey && oldLockKey !== targetLockKey && oldLockKey.startsWith('mat-')) {
-          tx.delete(db.collection('pnap_identity_locks').doc(oldLockKey));
-        }
-        if (prevMatLockKey !== targetLockKey && prevMatLockKey !== oldLockKey) {
-          const matSnap = await tx.get(db.collection('pnap_identity_locks').doc(prevMatLockKey));
-          if (matSnap.exists && (matSnap.data() as IdentityLock).inmateId === inmate.inmateId) {
-            tx.delete(db.collection('pnap_identity_locks').doc(prevMatLockKey));
-          }
-        }
-        if (
-          prevCompactMatLockKey !== targetLockKey &&
-          prevCompactMatLockKey !== oldLockKey &&
-          prevCompactMatLockKey !== prevMatLockKey
-        ) {
-          const cMatSnap = await tx.get(
-            db.collection('pnap_identity_locks').doc(prevCompactMatLockKey)
-          );
-          if (cMatSnap.exists && (cMatSnap.data() as IdentityLock).inmateId === inmate.inmateId) {
-            tx.delete(db.collection('pnap_identity_locks').doc(prevCompactMatLockKey));
-          }
-        }
-        if (oldAltLockKey && oldAltLockKey !== targetLockKey) {
-          const oldAltSnap = await tx.get(db.collection('pnap_identity_locks').doc(oldAltLockKey));
-          if (oldAltSnap.exists && (oldAltSnap.data() as IdentityLock).inmateId === inmate.inmateId) {
-            tx.delete(db.collection('pnap_identity_locks').doc(oldAltLockKey));
-          }
-          delete updatedInmate.alternativeDocLockKey;
-        }
-      } else if (oldAltLockKey && oldAltLockKey !== targetLockKey) {
-        const oldAltSnap = await tx.get(db.collection('pnap_identity_locks').doc(oldAltLockKey));
-        if (oldAltSnap.exists && (oldAltSnap.data() as IdentityLock).inmateId === inmate.inmateId) {
-          tx.delete(db.collection('pnap_identity_locks').doc(oldAltLockKey));
-        }
+      for (const delKey of lockKeysToDelete) {
+        tx.delete(db.collection('pnap_identity_locks').doc(delKey));
       }
 
       updatedInmate.profile = {
