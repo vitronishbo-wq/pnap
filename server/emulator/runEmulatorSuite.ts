@@ -637,7 +637,7 @@ async function main() {
       assert.equal(httpAdmJson.admission.lastOperationId, httpOpId);
 
       // Listagem HTTP pelo operador penal devolve zero dados clínicos sensíveis
-      const listRes = await fetch(`${baseUrl}/api/pnap/inmates`, {
+      const listRes = await fetch(`${baseUrl}/api/pnap/provinces/luanda/inmates`, {
         headers: { Authorization: `Bearer ${penalBearer}` }
       });
       assert.equal(listRes.status, 200);
