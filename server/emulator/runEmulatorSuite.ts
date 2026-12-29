@@ -168,7 +168,10 @@ function makeAdmissionPayload(overrides: {
       ...(overrides.idDocumentNumber !== undefined
         ? { idDocumentNumber: overrides.idDocumentNumber }
         : overrides.idDocumentType === 'SEM_DOCUMENTO'
-        ? {}
+        ? {
+            noDocumentReason: 'Indocumentado na captura',
+            provisionalVerificationMethod: 'Auto de verificação provisória'
+          }
         : { idDocumentNumber: overrides.biNumber || '004499112LA041' }),
       ...(overrides.biNumber !== undefined
         ? { biNumber: overrides.biNumber }
