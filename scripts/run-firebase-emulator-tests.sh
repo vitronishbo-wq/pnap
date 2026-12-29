@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if ! command -v java >/dev/null 2>&1; then
-  echo "BLOCKED — SEM JRE/JDK (o Firebase Emulator requer Java/JRE 17+)."
+  echo "BLOCKED — SEM JRE/JDK (o Firebase Emulator requer Java/JDK 25+)."
   exit 1
 fi
 

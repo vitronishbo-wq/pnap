@@ -89,11 +89,11 @@ jobs:
       - name: 1. Baixar código do repositório
         uses: actions/checkout@v4
 
-      - name: 2. Configurar Java 21 (JRE/JDK para Firebase Emulator)
-        uses: actions/setup-java@v4
+      - name: 2. Configurar Java 25 (JDK para Firebase Emulator)
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: '25'
 
       - name: 3. Configurar Node.js
         uses: actions/setup-node@v4

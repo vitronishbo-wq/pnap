@@ -119,7 +119,7 @@ test('Fase D.1: .github/workflows/deploy.yml alinha todos os gates obrigatórios
     'bun audit',
     'bun run build',
     'bun run build:render',
-    'actions/setup-java@v4',
+    'actions/setup-java@v5',
     'bash scripts/run-firebase-emulator-tests.sh',
     'firestore:rules,firestore:indexes',
     '"firebaseAdmin":true',
