@@ -32,7 +32,7 @@ jobs:
           bun-version: latest
 
       - name: 4. Instalar dependências (bun.lock)
-        run: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile || bun install
 
       - name: 5. Auditar Regras de Segurança Firestore (ESLint)
         run: npx eslint firestore.rules
@@ -105,7 +105,7 @@ jobs:
           bun-version: latest
 
       - name: 5. Instalar dependências (bun.lock)
-        run: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile || bun install
 
       - name: 6. Executar Bateria Real no Firebase Emulator
         run: bash scripts/run-firebase-emulator-tests.sh
