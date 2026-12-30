@@ -7,7 +7,7 @@ import type {
   ProvinceProfile,
   UserRole
 } from '../types/pnap';
-import { PROVINCES_DATA } from '../data/mockPnapData';
+import { ESTABLISHMENTS_DATA, PROVINCES_DATA } from '../data/mockPnapData';
 import { pnapStore } from '../services/pnapStore';
 
 /**
@@ -158,7 +158,8 @@ export function getEvaluationProvincesList(): ProvinceProfile[] {
 }
 
 export function getEvaluationEstablishments(provinceId: ProvinceId): EstablishmentProfile[] {
-  return pnapStore.getEstablishments(provinceId);
+  const fromStore = pnapStore.getEstablishments(provinceId);
+  return fromStore.length > 0 ? fromStore : ESTABLISHMENTS_DATA[provinceId] || [];
 }
 
 export function getEvaluationPavilions(est: EstablishmentProfile | null): Pavilion[] {

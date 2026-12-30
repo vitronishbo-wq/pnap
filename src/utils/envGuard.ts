@@ -31,15 +31,32 @@ export function isProductionRuntime(): boolean {
 }
 
 /**
+ * Período ativo de avaliação técnica sem credencial (Direcção Geral do Serviço Penitenciário).
+ * Enquanto `true`, o navegador abre diretamente em "Login/Teste" sem palavra-passe, Google ou PIN
+ * (com o Portal Administrativo CENTRAL_ADMIN mantido bloqueado).
+ * Para reativar autenticação obrigatória ao fim dos testes, alterar para `false`.
+ */
+export const PASSWORDLESS_TRIAL_ENABLED = true;
+
+/**
  * Flag única centralizada de controlo do Modo de Avaliação Técnica (Sem Senha).
- * Assume `false` por omissão (fail-closed em produção) e só ativa quando
- * `VITE_ENABLE_EVALUATION_MODE === "true"` de forma explícita.
+ * Assume `false` por omissão fora do período de testes (fail-closed) e só ativa
+ * quando `PASSWORDLESS_TRIAL_ENABLED` está ativo no navegador ou `VITE_ENABLE_EVALUATION_MODE === "true"`.
  */
 export function isEvaluationModeEnabled(rawOverride?: unknown): boolean {
+  if (rawOverride !== undefined) {
+    if (rawOverride === null) {
+      return false;
+    }
+    return String(rawOverride).trim().toLowerCase() === 'true';
+  }
+  if (PASSWORDLESS_TRIAL_ENABLED && typeof window !== 'undefined') {
+    return true;
+  }
   const raw =
-    rawOverride !== undefined
-      ? rawOverride
-      : import.meta.env?.VITE_ENABLE_EVALUATION_MODE;
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_ENABLE_EVALUATION_MODE
+      : undefined;
   if (raw === undefined || raw === null) {
     return false;
   }
