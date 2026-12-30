@@ -12,6 +12,7 @@ import type { EstablishmentProfile, PnapUser, ProvinceId } from '../../types/pna
 import { PROVINCES_DATA } from '../../data/mockPnapData';
 import { canEnterAdminPanel } from '../../navigation/pnapNavigation';
 import { formatScopeBreadcrumb } from '../../utils/scopePolicy';
+import { PWAInstallButton } from '../shared/PWAInstallButton';
 
 export type WorkspaceArea = 'operational' | 'admin';
 
@@ -128,6 +129,7 @@ export const PnapHeader: React.FC<PnapHeaderProps> = ({
 
       {/* Área de Sessão Operacional e Bloqueio Rápido / Entrada Administrativa Restrita */}
       <div className="flex items-center gap-1.5 shrink-0">
+        <PWAInstallButton />
         {activeArea === 'operational' ? (
           <>
             <button
