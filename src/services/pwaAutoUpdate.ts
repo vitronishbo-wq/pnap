@@ -60,6 +60,20 @@ export function initPwaAutoUpdate(): void {
   }
   initialized = true;
 
+  if (import.meta.env?.DEV) {
+    void navigator.serviceWorker
+      .getRegistrations()
+      .then((registrations) => {
+        registrations.forEach((registration) => {
+          void registration.unregister();
+        });
+      })
+      .catch(() => {
+        // ignora erros ao limpar SW de desenvolvimento
+      });
+    return;
+  }
+
   // Apenas recarrega automaticamente se já existia um controller ativo antes (evita reload no 1.º acesso)
   const hadInitialController = Boolean(navigator.serviceWorker.controller);
 

@@ -96,9 +96,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
-          navigateFallbackAllowlist: [/^\/$/],
+          enabled: false,
         },
       }),
     ],

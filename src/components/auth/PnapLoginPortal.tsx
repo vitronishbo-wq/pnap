@@ -964,7 +964,9 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                     </div>
                   ) : (
                     <p className="text-xs sm:text-sm text-slate-300 mt-1 truncate">
-                      1.º vínculo com Google · Acesso seguinte por PIN
+                      {evaluationEnabled
+                        ? 'Acesso direto sem palavra-passe · Período de testes DGSP'
+                        : '1.º vínculo com Google · Acesso seguinte por PIN'}
                     </p>
                   )}
                 </div>
@@ -1317,6 +1319,21 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                     <span>{busy ? 'A validar...' : 'Aceder'}</span>
                   </button>
 
+                  {evaluationEnabled && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setLocalError(null);
+                        setTerminalTab('EVALUATION');
+                      }}
+                      className="w-full py-3 px-4 rounded-xl bg-gradient-to-b from-[#fde047] via-[#f5b82e] to-[#d97706] hover:from-[#fef08a] hover:via-[#facc15] hover:to-[#ea8c00] border border-[#fef08a]/65 text-[#041229] text-sm font-extrabold flex items-center justify-center gap-2 shadow-[0_10px_24px_-8px_rgba(245,184,46,0.55)] transition-all cursor-pointer disabled:opacity-50"
+                    >
+                      <LogIn className="w-4 h-4 shrink-0 stroke-[2.4]" />
+                      <span>Login/Teste (Sem Credencial)</span>
+                    </button>
+                  )}
+
                   {showTouchKeypad && (
                     <div className="grid grid-cols-3 gap-1.5 pt-1 tabular-nums">
                       {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
@@ -1437,6 +1454,21 @@ export const PnapLoginPortal: React.FC<PnapLoginPortalProps> = ({
                       )}
                       <span>Autenticar com Google Institucional</span>
                     </button>
+
+                    {evaluationEnabled && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setLocalError(null);
+                          setTerminalTab('EVALUATION');
+                        }}
+                        className="w-full py-3 px-4 rounded-xl bg-gradient-to-b from-[#fde047] via-[#f5b82e] to-[#d97706] hover:from-[#fef08a] hover:via-[#facc15] hover:to-[#ea8c00] border border-[#fef08a]/65 text-[#041229] text-sm font-extrabold flex items-center justify-center gap-2 shadow-[0_10px_24px_-8px_rgba(245,184,46,0.55)] transition-all cursor-pointer disabled:opacity-50"
+                      >
+                        <LogIn className="w-4 h-4 shrink-0 stroke-[2.4]" />
+                        <span>Login/Teste (Sem Credencial)</span>
+                      </button>
+                    )}
 
                     {boundProfile && onReturnToPinLock && (
                       <button

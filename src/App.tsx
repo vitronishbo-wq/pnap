@@ -86,8 +86,11 @@ import { ProvisionamentoModal } from './components/ProvisionamentoModal';
 import { OfflineSyncQueuePanel } from './components/shared/OfflineSyncQueuePanel';
 import {
   isDevLabEnvironment,
-  isEvaluationModeEnabled
+  isEvaluationModeEnabled,
+  PASSWORDLESS_TRIAL_ENABLED
 } from './utils/envGuard';
+
+const shouldBypassPinLock = () => PASSWORDLESS_TRIAL_ENABLED && isEvaluationModeEnabled();
 import {
   buildEvaluationPnapUser,
   EVALUATION_ROLE_DEFINITIONS,
@@ -424,7 +427,9 @@ export default function App() {
       setSessionAlert(msg);
       const saved = loadBoundOfficerProfile();
       setBoundProfile(saved);
-      setSessionStage(saved && !saved.isDemoBinding ? 'PIN_LOCKED' : 'LOGIN_PORTAL');
+      setSessionStage(
+        !shouldBypassPinLock() && saved && !saved.isDemoBinding ? 'PIN_LOCKED' : 'LOGIN_PORTAL'
+      );
     });
   }, []);
 
@@ -516,7 +521,7 @@ export default function App() {
       } else {
         pnapStore.resetSessionState({ clearOfflineQueues: false });
         pnapStore.setActiveSessionUid(null);
-        setSessionStage('PIN_LOCKED');
+        setSessionStage(shouldBypassPinLock() ? 'LOGIN_PORTAL' : 'PIN_LOCKED');
       }
     } catch (err) {
       setIsOfficialSession(false);
@@ -544,7 +549,7 @@ export default function App() {
         resetClientUiAndStoreSession();
         const saved = loadBoundOfficerProfile();
         setBoundProfile(saved);
-        if (saved && !saved.isDemoBinding) {
+        if (!shouldBypassPinLock() && saved && !saved.isDemoBinding) {
           setSessionStage('PIN_LOCKED');
         } else {
           setSessionStage('LOGIN_PORTAL');
@@ -704,7 +709,7 @@ export default function App() {
       setIsEvaluationSession(false);
       setSessionAlert(null);
       resetClientUiAndStoreSession();
-      setSessionStage(clearDeviceBinding ? 'LOGIN_PORTAL' : 'PIN_LOCKED');
+      setSessionStage(clearDeviceBinding || shouldBypassPinLock() ? 'LOGIN_PORTAL' : 'PIN_LOCKED');
       setBannerNotice('Sessão terminada com segurança.');
     } finally {
       setAuthBusy(false);
@@ -739,10 +744,11 @@ export default function App() {
       return;
     }
 
-    setAuthInfo('Terminal bloqueado. Introduza o seu PIN numérico para retomar.');
-    if (boundProfile || wasOfficial) {
+    if (!shouldBypassPinLock() && (boundProfile || wasOfficial)) {
+      setAuthInfo('Terminal bloqueado. Introduza o seu PIN numérico para retomar.');
       setSessionStage('PIN_LOCKED');
     } else {
+      setAuthInfo('Sessão terminada. Utilize Login/Teste para aceder.');
       setSessionStage('LOGIN_PORTAL');
     }
   };
